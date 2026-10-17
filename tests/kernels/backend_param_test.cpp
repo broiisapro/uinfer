@@ -66,8 +66,8 @@ double Tolerance(double magnitude) {
 
 const std::vector<std::pair<int, int>>& GemvShapes() {
   static const std::vector<std::pair<int, int>> shapes = {
-      {1, 1}, {1, 15}, {3, 17}, {15, 3}, {16, 16}, {17, 17}, {64, 64}, {896, 896}, {896, 4864},
-      {4864, 896},
+      {1, 1},   {1, 15},  {3, 17},    {15, 3},     {16, 16},
+      {17, 17}, {64, 64}, {896, 896}, {896, 4864}, {4864, 896},
   };
   return shapes;
 }
@@ -313,8 +313,7 @@ TEST_P(Kernels, SiluMul) {
   const uinfer::KernelTable& ref = uinfer::ref_kernels();
   for (const int n : {0, 1, 3, 15, 16, 17, 64, 896, 4864}) {
     SCOPED_TRACE("n=" + std::to_string(n));
-    const std::vector<float> gate =
-        RandomVector(static_cast<size_t>(n), 11000u + n, -8.0f, 8.0f);
+    const std::vector<float> gate = RandomVector(static_cast<size_t>(n), 11000u + n, -8.0f, 8.0f);
     const std::vector<float> up = RandomVector(static_cast<size_t>(n), 11100u + n, -2.0f, 2.0f);
     std::vector<float> expected(static_cast<size_t>(n));
     std::vector<float> got(static_cast<size_t>(n));
@@ -374,8 +373,7 @@ TEST_P(Kernels, Axpy) {
     std::vector<double> magnitudes(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
       magnitudes[static_cast<size_t>(i)] =
-          std::abs(static_cast<double>(y[i])) +
-          std::abs(static_cast<double>(alpha) * x[i]);
+          std::abs(static_cast<double>(y[i])) + std::abs(static_cast<double>(alpha) * x[i]);
     }
     ExpectAllNear(got, expected, magnitudes);
 
