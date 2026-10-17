@@ -1,19 +1,54 @@
 #include <gtest/gtest.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <system_error>
+#include <vector>
 
 #ifdef UINFER_BIN_DIR
 
 namespace {
 
-std::filesystem::path TempFile(const char* name) {
-  return std::filesystem::temp_directory_path() / name;
-}
+// A private temporary directory for one test run: mkdtemp under the system
+// temp directory, with the PID in the name, removed by the destructor.
+// CI jobs and several local worktrees run tests concurrently as one user, so
+// shared fixed file names in the temp directory are never safe (D-TEST-1).
+class TempDir {
+ public:
+  TempDir() {
+    const std::string pattern = (std::filesystem::temp_directory_path() /
+                                 ("uinfer_cli_test_" + std::to_string(::getpid()) + "_XXXXXX"))
+                                    .string();
+    std::vector<char> buffer(pattern.begin(), pattern.end());
+    buffer.push_back('\0');
+    const char* created = ::mkdtemp(buffer.data());
+    if (created == nullptr) {
+      throw std::runtime_error("mkdtemp failed for " + pattern);
+    }
+    path_ = created;
+  }
+
+  ~TempDir() {
+    std::error_code ignored;
+    std::filesystem::remove_all(path_, ignored);
+  }
+
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+  TempDir(TempDir&&) = delete;
+  TempDir& operator=(TempDir&&) = delete;
+
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
+};
 
 int RunWithOutput(const std::string& arguments, const std::filesystem::path& stdout_path,
                   const std::filesystem::path& stderr_path) {
@@ -36,8 +71,9 @@ std::string ReadAll(const std::filesystem::path& path) {
 }  // namespace
 
 TEST(Contract, CliVersionAndSubcommand) {
-  const std::filesystem::path out = TempFile("uinfer_cli_test_stdout.txt");
-  const std::filesystem::path err = TempFile("uinfer_cli_test_stderr.txt");
+  const TempDir dir;
+  const std::filesystem::path out = dir.path() / "stdout.txt";
+  const std::filesystem::path err = dir.path() / "stderr.txt";
 
   EXPECT_EQ(RunWithOutput("--version", out, err), 0);
   EXPECT_EQ(ReadAll(out), "uinfer 0.1.0\n");
@@ -51,10 +87,6 @@ TEST(Contract, CliVersionAndSubcommand) {
 
   EXPECT_EQ(RunWithOutput("", out, err), 2);
   EXPECT_EQ(ReadAll(err), "uinfer: missing command\n");
-
-  std::error_code ignored;
-  std::filesystem::remove(out, ignored);
-  std::filesystem::remove(err, ignored);
 }
 
 #else
