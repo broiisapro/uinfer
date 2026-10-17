@@ -1,0 +1,22 @@
+{
+  "char_range": [
+    0,
+    35871
+  ],
+  "join_string": "\n\n",
+  "n_tokens_used": 8192,
+  "source": {
+    "file": "wikitext-2-raw-v1/test-00000-of-00001.parquet",
+    "repo": "Salesforce/wikitext",
+    "revision": "b08601e04326c79dfdd32d625aee71d232d685c3",
+    "sha256": "5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91"
+  },
+  "text_sha256": "04c1df01a6263998c4de884465267c4b68fec6bf57cad30ea4495d5ad24079b5",
+  "tokenizer": {
+    "file": "tokenizer.json",
+    "repo": "Qwen/Qwen2.5-0.5B",
+    "revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
+    "sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
+  },
+  "total_tokens": 8193
+}

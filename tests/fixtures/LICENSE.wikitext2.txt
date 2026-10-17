@@ -1,0 +1,19 @@
+WikiText-2-raw-v1 test excerpt
+==============================
+
+Source: Salesforce/wikitext
+Revision: b08601e04326c79dfdd32d625aee71d232d685c3
+File: wikitext-2-raw-v1/test-00000-of-00001.parquet
+URL: https://huggingface.co/datasets/Salesforce/wikitext/resolve/b08601e04326c79dfdd32d625aee71d232d685c3/wikitext-2-raw-v1/test-00000-of-00001.parquet
+
+wikitext2_test_excerpt.txt is a prefix of the WikiText-2-raw-v1 test split. Dataset
+rows are joined with "
+
+" and the prefix ends at a line boundary
+after at least 8192 tokens. It is used for perplexity evaluation
+only; the train split is never written by this script.
+
+WikiText-2 is distributed under the Creative Commons Attribution-ShareAlike
+3.0 Unported license (CC BY-SA 3.0) and the GNU Free Documentation License
+(GFDL). See https://creativecommons.org/licenses/by-sa/3.0/ for the full
+license text.
