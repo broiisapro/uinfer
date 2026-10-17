@@ -1,0 +1,20 @@
+# build outputs
+build*/
+# local model weights, benchmark baselines, profiler traces (never committed)
+models/
+third_party_bench/
+profiles/
+# orchestration files and agent worktrees (never committed)
+.orchestration/
+.worktrees/
+# local secrets
+.env
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
