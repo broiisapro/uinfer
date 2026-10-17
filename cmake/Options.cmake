@@ -1,0 +1,85 @@
+# Build options and backend availability detection (included from the top level).
+
+option(UINFER_OPENMP "Use OpenMP (Homebrew libomp on macOS) behind the thread pool interface" OFF)
+option(UINFER_BUILD_TESTS "Build the unit tests" ON)
+option(UINFER_BUILD_BENCH "Build the microbenchmarks" ON)
+option(UINFER_WERROR "Treat compiler warnings as errors" OFF)
+option(UINFER_METAL "Reserved: Metal backend (Phase 6); not implemented in Phase 1" OFF)
+option(UINFER_X86_FMA "Compile the AVX2 backend with -mfma" ON)
+
+if(UINFER_METAL)
+  message(FATAL_ERROR "UINFER_METAL is reserved for Phase 6 and cannot be enabled in Phase 1.")
+endif()
+
+set(UINFER_COMPILE_DEFINITIONS "")
+
+# Backend availability. NEON on arm64, AVX2 on x86_64, Accelerate on Apple.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+  set(UINFER_HAVE_NEON ON)
+else()
+  set(UINFER_HAVE_NEON OFF)
+endif()
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  set(UINFER_HAVE_AVX2 ON)
+else()
+  set(UINFER_HAVE_AVX2 OFF)
+endif()
+
+if(APPLE)
+  set(UINFER_HAVE_ACCELERATE ON)
+else()
+  set(UINFER_HAVE_ACCELERATE OFF)
+endif()
+
+if(NOT UINFER_HAVE_NEON AND NOT UINFER_HAVE_AVX2)
+  message(WARNING
+    "uinfer: processor '${CMAKE_SYSTEM_PROCESSOR}' has no SIMD backend; only ref is built.")
+endif()
+
+if(UINFER_HAVE_NEON)
+  list(APPEND UINFER_COMPILE_DEFINITIONS UINFER_HAVE_NEON=1)
+endif()
+if(UINFER_HAVE_ACCELERATE)
+  list(APPEND UINFER_COMPILE_DEFINITIONS UINFER_HAVE_ACCELERATE=1)
+endif()
+if(UINFER_HAVE_AVX2)
+  list(APPEND UINFER_COMPILE_DEFINITIONS UINFER_HAVE_AVX2=1)
+endif()
+
+if(UINFER_OPENMP)
+  if(APPLE)
+    # Apple clang ships no OpenMP runtime and Homebrew libomp is keg-only, so
+    # FindOpenMP needs explicit flags and library hints (Kitware issue #24097).
+    set(UINFER_LIBOMP_ROOT "" CACHE PATH
+      "Prefix of the libomp installation used when UINFER_OPENMP=ON")
+    if(NOT UINFER_LIBOMP_ROOT)
+      find_program(UINFER_BREW_EXECUTABLE brew)
+      if(UINFER_BREW_EXECUTABLE)
+        execute_process(
+          COMMAND "${UINFER_BREW_EXECUTABLE}" --prefix libomp
+          OUTPUT_VARIABLE UINFER_LIBOMP_ROOT
+          OUTPUT_STRIP_TRAILING_WHITESPACE
+          ERROR_QUIET
+          RESULT_VARIABLE UINFER_BREW_RESULT)
+        if(NOT UINFER_BREW_RESULT EQUAL 0)
+          set(UINFER_LIBOMP_ROOT "")
+        endif()
+      endif()
+    endif()
+    if(NOT UINFER_LIBOMP_ROOT OR NOT EXISTS "${UINFER_LIBOMP_ROOT}/include/omp.h")
+      message(FATAL_ERROR
+        "UINFER_OPENMP=ON requires Homebrew libomp (brew install libomp); no omp.h found "
+        "under '${UINFER_LIBOMP_ROOT}'. Set -DUINFER_LIBOMP_ROOT=<prefix> to override.")
+    endif()
+    set(OpenMP_CXX_FLAGS "-Xpreprocessor -fopenmp -I${UINFER_LIBOMP_ROOT}/include")
+    set(OpenMP_CXX_LIB_NAMES omp)
+    set(OpenMP_omp_LIBRARY "${UINFER_LIBOMP_ROOT}/lib/libomp.dylib")
+  endif()
+  find_package(OpenMP REQUIRED COMPONENTS CXX)
+  list(APPEND UINFER_COMPILE_DEFINITIONS UINFER_HAVE_OPENMP=1)
+endif()
+
+message(STATUS "uinfer: processor ${CMAKE_SYSTEM_PROCESSOR}; "
+  "NEON=${UINFER_HAVE_NEON} Accelerate=${UINFER_HAVE_ACCELERATE} AVX2=${UINFER_HAVE_AVX2} "
+  "OpenMP=${UINFER_OPENMP} WERROR=${UINFER_WERROR}")

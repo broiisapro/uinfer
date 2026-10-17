@@ -1,0 +1,4 @@
+file(GLOB UINFER_QUANT_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
+if(UINFER_QUANT_TEST_SOURCES)
+  uinfer_add_test(uinfer_quant_tests SOURCES ${UINFER_QUANT_TEST_SOURCES} LIBS uinfer::uinfer)
+endif()

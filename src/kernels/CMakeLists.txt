@@ -1,0 +1,11 @@
+if(UINFER_HAVE_NEON)
+  add_subdirectory(neon)
+endif()
+if(UINFER_HAVE_ACCELERATE)
+  add_subdirectory(accelerate)
+endif()
+if(UINFER_HAVE_AVX2)
+  add_subdirectory(avx2)
+endif()
+
+add_subdirectory(ref)
