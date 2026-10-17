@@ -216,9 +216,9 @@ TEST(ThreadPool, PropagatesException) {
   EXPECT_EQ(completed.load(), 4);
 
   // The pool stays usable after an exception.
-  int64_t sum = 0;
-  pool.parallel_for(0, 64, 16, [&](int64_t begin, int64_t end) { sum += end - begin; });
-  EXPECT_EQ(sum, 64);
+  std::atomic<int64_t> sum{0};
+  pool.parallel_for(0, 64, 16, [&](int64_t begin, int64_t end) { sum.fetch_add(end - begin); });
+  EXPECT_EQ(sum.load(), 64);
 }
 
 TEST(ThreadPool, NestedExceptionPropagates) {
