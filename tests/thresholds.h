@@ -7,6 +7,12 @@ namespace uinfer::thresholds {
 // FR-1.18 logit parity: max |uinfer - HF| difference over all positions and backend runs, f32.
 inline constexpr double PARITY_MAX_ABS_F32 = 0.001;
 
+// Tiny-model parity, stricter than FR-1.18: max |uinfer - golden| logit difference.
+inline constexpr double TINY_LOGITS_MAX_ABS = 0.0001;
+
+// Tiny-model parity, stricter than FR-1.18: max |uinfer - golden| hidden difference per layer.
+inline constexpr double TINY_HIDDEN_MAX_ABS = 0.0001;
+
 // FR-1.18 logit parity: required top-1 agreement with the HF fp32 distribution, percent.
 inline constexpr double PARITY_TOP1_PCT = 100.0;
 
