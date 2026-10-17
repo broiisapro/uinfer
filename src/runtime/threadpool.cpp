@@ -28,6 +28,8 @@ int ValidateThreadCount(int n_threads) {
   return n_threads;
 }
 
+#if !defined(UINFER_HAVE_OPENMP)
+// Bounded spin hint used by the std::thread workers before they park.
 void CpuPause() {
 #if defined(__x86_64__) || defined(__i386__)
   __builtin_ia32_pause();
@@ -37,6 +39,7 @@ void CpuPause() {
   std::this_thread::yield();
 #endif
 }
+#endif
 
 struct Chunk {
   int64_t begin = 0;
@@ -191,26 +194,22 @@ struct ThreadPool::Impl {
       generation_.fetch_add(1, std::memory_order_release);
     }
     cv_work_.notify_all();
-    RunChunk(0);
-    {
-      std::unique_lock<std::mutex> lock(mutex_);
-      cv_done_.wait(lock, [&] { return completed_ >= workers_needed; });
-      if (exception_) {
-        std::rethrow_exception(exception_);
-      }
-    }
-  }
 
-  void RunChunk(int64_t index) {
     InsidePoolGuard guard;
-    const Chunk chunk = partition_.chunk(index);
+    const Chunk chunk = partition.chunk(0);
     try {
-      (*fn_)(chunk.begin, chunk.end);
+      fn(chunk.begin, chunk.end);
     } catch (...) {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!exception_) {
         exception_ = std::current_exception();
       }
+    }
+
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_done_.wait(lock, [&] { return completed_ >= workers_needed; });
+    if (exception_) {
+      std::rethrow_exception(exception_);
     }
   }
 
@@ -222,19 +221,39 @@ struct ThreadPool::Impl {
         CpuPause();
         generation = generation_.load(std::memory_order_acquire);
       }
-      if (generation == last_generation) {
+
+      // Take this generation's chunk (or the decision to skip it) while
+      // holding the mutex, so a late worker can never read a partition or
+      // callback that a newer call has already replaced.
+      Chunk chunk;
+      std::optional<FunctionRef<void(int64_t, int64_t)> > fn;
+      {
         std::unique_lock<std::mutex> lock(mutex_);
-        cv_work_.wait(lock, [&] {
-          return stop_ || generation_.load(std::memory_order_acquire) != last_generation;
-        });
-        if (stop_) {
-          return;
+        if (generation_.load(std::memory_order_acquire) == last_generation) {
+          cv_work_.wait(lock, [&] {
+            return stop_ || generation_.load(std::memory_order_acquire) != last_generation;
+          });
+          if (stop_) {
+            return;
+          }
         }
-        generation = generation_.load(std::memory_order_acquire);
+        last_generation = generation_.load(std::memory_order_acquire);
+        if (index < partition_.count()) {
+          chunk = partition_.chunk(index);
+          fn = fn_;
+        }
       }
-      last_generation = generation;
-      if (index < partition_.count()) {
-        RunChunk(index);
+
+      if (fn) {
+        InsidePoolGuard guard;
+        try {
+          (*fn)(chunk.begin, chunk.end);
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (!exception_) {
+            exception_ = std::current_exception();
+          }
+        }
         {
           std::lock_guard<std::mutex> lock(mutex_);
           ++completed_;
