@@ -1,8 +1,9 @@
-#include <gtest/gtest.h>
 #include <uinfer/cpu_info.h>
 
 #include <string>
 #include <type_traits>
+
+#include <gtest/gtest.h>
 
 static_assert(std::is_same_v<decltype(uinfer::CpuInfo::get()), const uinfer::CpuInfo&>);
 

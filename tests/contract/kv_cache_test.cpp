@@ -1,10 +1,12 @@
-#include <gtest/gtest.h>
-#include <uinfer/config.h>
-#include <uinfer/error.h>
 #include <uinfer/kv_cache.h>
 
 #include <type_traits>
 #include <utility>
+
+#include <gtest/gtest.h>
+
+#include <uinfer/config.h>
+#include <uinfer/error.h>
 
 static_assert(std::is_same_v<decltype(std::declval<uinfer::KVCache&>().k(0, 0, 0)), float*>);
 static_assert(std::is_same_v<decltype(std::declval<uinfer::KVCache&>().v(0, 0, 0)), float*>);

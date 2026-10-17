@@ -1,6 +1,8 @@
-#include <gtest/gtest.h>
-#include <uinfer/error.h>
 #include <uinfer/model.h>
+
+#include <gtest/gtest.h>
+
+#include <uinfer/error.h>
 
 TEST(Contract, Model) {
   const uinfer::LoadOptions options;

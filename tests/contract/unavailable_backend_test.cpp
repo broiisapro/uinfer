@@ -1,7 +1,8 @@
-#include <gtest/gtest.h>
 #include <uinfer/kernels.h>
 
 #include "../../src/kernels/backends.h"
+
+#include <gtest/gtest.h>
 
 namespace {
 

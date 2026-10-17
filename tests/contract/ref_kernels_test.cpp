@@ -1,5 +1,7 @@
-#include <gtest/gtest.h>
 #include <uinfer/kernels.h>
+
+#include <gtest/gtest.h>
+
 #include <uinfer/threadpool.h>
 
 TEST(Contract, RefKernelsTableComplete) {

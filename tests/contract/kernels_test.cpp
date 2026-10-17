@@ -1,10 +1,12 @@
-#include <gtest/gtest.h>
 #include <uinfer/kernels.h>
-#include <uinfer/tensor.h>
-#include <uinfer/threadpool.h>
 
 #include <optional>
 #include <string_view>
+
+#include <gtest/gtest.h>
+
+#include <uinfer/tensor.h>
+#include <uinfer/threadpool.h>
 
 TEST(Contract, Kernels) {
   EXPECT_STREQ(uinfer::backend_name(uinfer::Backend::Ref), "ref");

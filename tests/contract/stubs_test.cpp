@@ -1,4 +1,7 @@
 #include <gtest/gtest.h>
+
+#include <string>
+
 #include <uinfer/config.h>
 #include <uinfer/cpu_info.h>
 #include <uinfer/error.h>
@@ -9,8 +12,6 @@
 #include <uinfer/safetensors.h>
 #include <uinfer/sampler.h>
 #include <uinfer/tokenizer.h>
-
-#include <string>
 
 namespace {
 

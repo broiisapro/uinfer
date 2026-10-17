@@ -1,7 +1,8 @@
-#include <gtest/gtest.h>
 #include <uinfer/rng.h>
 
 #include <cstdint>
+
+#include <gtest/gtest.h>
 
 TEST(Contract, Rng) {
   // xoshiro256** seeded through SplitMix64, reference values for seed 12345.

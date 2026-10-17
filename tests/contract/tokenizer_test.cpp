@@ -1,5 +1,3 @@
-#include <gtest/gtest.h>
-#include <uinfer/error.h>
 #include <uinfer/tokenizer.h>
 
 #include <cstdint>
@@ -8,6 +6,10 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include <gtest/gtest.h>
+
+#include <uinfer/error.h>
 
 static_assert(!std::is_copy_constructible_v<uinfer::Tokenizer>);
 static_assert(std::is_move_constructible_v<uinfer::Tokenizer>);

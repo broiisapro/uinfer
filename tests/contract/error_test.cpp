@@ -1,8 +1,9 @@
-#include <gtest/gtest.h>
 #include <uinfer/error.h>
 
 #include <stdexcept>
 #include <string>
+
+#include <gtest/gtest.h>
 
 TEST(Contract, Error) {
   const uinfer::Error error("boom");

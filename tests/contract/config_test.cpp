@@ -1,5 +1,7 @@
-#include <gtest/gtest.h>
 #include <uinfer/config.h>
+
+#include <gtest/gtest.h>
+
 #include <uinfer/error.h>
 
 TEST(Contract, Config) {

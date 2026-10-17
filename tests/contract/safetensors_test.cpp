@@ -1,11 +1,13 @@
-#include <gtest/gtest.h>
-#include <uinfer/error.h>
 #include <uinfer/safetensors.h>
 
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
 #include <vector>
+
+#include <gtest/gtest.h>
+
+#include <uinfer/error.h>
 
 static_assert(!std::is_copy_constructible_v<uinfer::SafetensorsFile>);
 static_assert(!std::is_copy_assignable_v<uinfer::SafetensorsFile>);

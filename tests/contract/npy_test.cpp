@@ -1,8 +1,10 @@
-#include <gtest/gtest.h>
-#include <uinfer/error.h>
 #include <uinfer/npy.h>
 
 #include <vector>
+
+#include <gtest/gtest.h>
+
+#include <uinfer/error.h>
 
 TEST(Contract, Npy) {
   uinfer::NpyF32 array;

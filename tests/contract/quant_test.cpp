@@ -1,9 +1,11 @@
-#include <gtest/gtest.h>
-#include <uinfer/error.h>
 #include <uinfer/quant.h>
 
 #include <cstdint>
 #include <vector>
+
+#include <gtest/gtest.h>
+
+#include <uinfer/error.h>
 
 TEST(Contract, Quant) {
   uinfer::Q8Matrix matrix;

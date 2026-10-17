@@ -1,11 +1,13 @@
-#include <gtest/gtest.h>
-#include <uinfer/error.h>
 #include <uinfer/threadpool.h>
 
 #include <atomic>
 #include <cstdint>
 #include <type_traits>
 #include <vector>
+
+#include <gtest/gtest.h>
+
+#include <uinfer/error.h>
 
 static_assert(std::is_same_v<decltype(std::declval<const uinfer::ThreadPool&>().size()), int>);
 

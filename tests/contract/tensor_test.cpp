@@ -1,4 +1,3 @@
-#include <gtest/gtest.h>
 #include <uinfer/tensor.h>
 
 #include <cstddef>
@@ -6,6 +5,8 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 static_assert(std::is_same_v<decltype(std::declval<const uinfer::TensorView&>().numel()), int64_t>);
 static_assert(std::is_standard_layout_v<uinfer::QMatrix8>);

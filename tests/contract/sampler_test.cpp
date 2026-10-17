@@ -1,10 +1,11 @@
-#include <gtest/gtest.h>
 #include <uinfer/sampler.h>
 
 #include <cstdint>
 #include <span>
 #include <type_traits>
 #include <utility>
+
+#include <gtest/gtest.h>
 
 static_assert(std::is_same_v<decltype(std::declval<uinfer::Sampler&>().sample(
                                  std::declval<std::span<const float>>())),
