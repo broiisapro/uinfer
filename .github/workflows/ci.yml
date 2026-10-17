@@ -1,0 +1,123 @@
+name: ci
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build-test
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure runner environment
+        run: |
+          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
+          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+      - name: Build and test (release)
+        run: bash scripts/ci/build-test.sh
+
+  sanitizers:
+    name: sanitizers
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure runner environment
+        run: |
+          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
+          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+      - name: Build and test (ASan + UBSan)
+        run: bash scripts/ci/sanitizers.sh
+
+  tsan:
+    name: tsan
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure runner environment
+        run: |
+          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
+          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+      - name: Build and test (ThreadSanitizer)
+        run: bash scripts/ci/tsan.sh
+
+  avx2-x86_64:
+    name: avx2-x86_64
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure runner environment
+        run: |
+          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
+          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+      - name: Cross-build and test x86_64 under Rosetta
+        run: bash scripts/ci/avx2-x86_64.sh
+
+  linux-arm64:
+    name: linux-arm64
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure runner environment
+        run: |
+          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
+          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+      - name: Build and test in arm64 Ubuntu 24.04
+        run: bash scripts/ci/linux-arm64.sh
+
+  python:
+    name: python
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.13.1"
+          enable-cache: false
+      - name: Configure runner environment
+        run: |
+          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
+          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+      - name: Sync and run pytest
+        run: bash scripts/ci/python.sh
+
+  lint:
+    name: lint
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.13.1"
+          enable-cache: false
+      - name: Configure runner environment
+        run: |
+          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
+          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+      - name: Run lint checks
+        run: bash scripts/ci/lint.sh

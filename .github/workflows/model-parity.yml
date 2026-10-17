@@ -1,0 +1,44 @@
+name: model-parity
+
+# Not required on main. Epic 3 adds the nightly schedule; for now this runs on
+# demand only and exercises the download-and-verify path plus the parity entry
+# point, which exits 2 until its implementation lands.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  model-parity:
+    name: model-parity
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.13.1"
+          enable-cache: false
+      - name: Configure runner environment
+        run: |
+          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
+          echo "UINFER_MODEL_DIR=$RUNNER_TEMP/uinfer-models" >> "$GITHUB_ENV"
+      - name: Fetch pinned models
+        run: ./scripts/fetch_model.sh
+      - name: Run the parity entry point
+        run: |
+          set +e
+          uv sync --project python --frozen
+          uv run --project python uinfer-parity --check logits,greedy,ppl,int8 \
+            --model "$UINFER_MODEL_DIR/Qwen2.5-0.5B" \
+            --engine build/release/bin/uinfer
+          status=$?
+          set -e
+          if [ "$status" -eq 2 ]; then
+            echo "uinfer-parity is not implemented yet (exit 2); this job becomes a real gate when it lands"
+            exit 0
+          fi
+          exit "$status"
