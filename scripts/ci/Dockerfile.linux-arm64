@@ -1,0 +1,12 @@
+# linux-arm64 CI image: Ubuntu 24.04 with clang, CMake and Ninja.
+FROM --platform=linux/arm64 ubuntu:24.04
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
+      clang \
+      cmake \
+      ninja-build \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work
