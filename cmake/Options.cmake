@@ -13,14 +13,27 @@ endif()
 
 set(UINFER_COMPILE_DEFINITIONS "")
 
+# Target architecture. On macOS CMAKE_SYSTEM_PROCESSOR describes the host, so a
+# cross build (CMAKE_OSX_ARCHITECTURES=x86_64 on Apple silicon) must override it.
+set(UINFER_TARGET_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+  list(LENGTH CMAKE_OSX_ARCHITECTURES UINFER_OSX_ARCH_COUNT)
+  if(NOT UINFER_OSX_ARCH_COUNT EQUAL 1)
+    message(FATAL_ERROR
+      "uinfer builds one architecture at a time; got CMAKE_OSX_ARCHITECTURES="
+      "'${CMAKE_OSX_ARCHITECTURES}'.")
+  endif()
+  set(UINFER_TARGET_ARCH "${CMAKE_OSX_ARCHITECTURES}")
+endif()
+
 # Backend availability. NEON on arm64, AVX2 on x86_64, Accelerate on Apple.
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+if(UINFER_TARGET_ARCH MATCHES "^(arm64|aarch64)$")
   set(UINFER_HAVE_NEON ON)
 else()
   set(UINFER_HAVE_NEON OFF)
 endif()
 
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+if(UINFER_TARGET_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
   set(UINFER_HAVE_AVX2 ON)
 else()
   set(UINFER_HAVE_AVX2 OFF)
@@ -34,7 +47,7 @@ endif()
 
 if(NOT UINFER_HAVE_NEON AND NOT UINFER_HAVE_AVX2)
   message(WARNING
-    "uinfer: processor '${CMAKE_SYSTEM_PROCESSOR}' has no SIMD backend; only ref is built.")
+    "uinfer: target architecture '${UINFER_TARGET_ARCH}' has no SIMD backend; only ref is built.")
 endif()
 
 if(UINFER_HAVE_NEON)
@@ -80,6 +93,6 @@ if(UINFER_OPENMP)
   list(APPEND UINFER_COMPILE_DEFINITIONS UINFER_HAVE_OPENMP=1)
 endif()
 
-message(STATUS "uinfer: processor ${CMAKE_SYSTEM_PROCESSOR}; "
+message(STATUS "uinfer: target architecture ${UINFER_TARGET_ARCH}; "
   "NEON=${UINFER_HAVE_NEON} Accelerate=${UINFER_HAVE_ACCELERATE} AVX2=${UINFER_HAVE_AVX2} "
   "OpenMP=${UINFER_OPENMP} WERROR=${UINFER_WERROR}")
