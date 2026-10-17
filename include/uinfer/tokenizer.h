@@ -21,8 +21,8 @@ namespace uinfer {
 /// pre-tokenization with the Qwen2 pattern (case-insensitive contractions,
 /// `\p{L}+`/`\p{N}` runs, " ?" prefixed punctuation runs, newline runs, and
 /// trailing-whitespace lookahead) implemented as a hand-written matcher; the
-/// GPT-2 byte-to-unicode mapping; then BPE merges by rank. Token ids must
-/// equal HF `tokenizers` output exactly.
+/// byte-level byte-to-unicode mapping from the tokenizer's vocabulary; then
+/// BPE merges by rank. Token ids must equal HF `tokenizers` output exactly.
 ///
 /// Ids are int32 because the Qwen2.5 vocabulary (151,936) exceeds int16.
 /// Text arguments are UTF-8; invalid UTF-8 is passed through byte-wise.
