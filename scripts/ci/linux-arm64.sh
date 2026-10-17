@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# linux-arm64 job: build and test in an arm64 Ubuntu 24.04 container.
+#
+# The image is built from scripts/ci/Dockerfile.linux-arm64 and tagged by the
+# Dockerfile's sha256, so it is reused across runs. The checkout is mounted
+# read-only and copied inside the container, so the job leaves no root-owned
+# files in the workspace; the container is removed with --rm. The per-runner
+# FetchContent cache is mounted so dependency builds are reused.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$REPO_ROOT"
+
+command -v docker >/dev/null 2>&1 || {
+  echo "ERROR: docker is required" >&2
+  exit 1
+}
+
+if command -v shasum >/dev/null 2>&1; then
+  DOCKERFILE_HASH="$(shasum -a 256 scripts/ci/Dockerfile.linux-arm64 | awk '{print $1}')"
+else
+  DOCKERFILE_HASH="$(sha256sum scripts/ci/Dockerfile.linux-arm64 | awk '{print $1}')"
+fi
+IMAGE="uinfer-linux-arm64:${DOCKERFILE_HASH:0:16}"
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  docker build \
+    --platform linux/arm64 \
+    --file scripts/ci/Dockerfile.linux-arm64 \
+    --tag "$IMAGE" \
+    scripts/ci
+fi
+
+CACHE_DIR="${UINFER_FETCHCONTENT_DIR:-$HOME/.cache/uinfer-fetchcontent/docker-$(hostname -s)}"
+mkdir -p "$CACHE_DIR"
+
+docker run --rm --platform linux/arm64 \
+  --volume "$REPO_ROOT":/src:ro \
+  --volume "$CACHE_DIR":/fetchcontent \
+  --env UINFER_FETCHCONTENT_DIR=/fetchcontent \
+  "$IMAGE" bash -lc '
+    set -euo pipefail
+    mkdir -p /work/src
+    for entry in CMakeLists.txt CMakePresets.json cmake include src tests tools bench; do
+      cp -a "/src/$entry" /work/src/
+    done
+    cd /work/src
+    cmake --preset linux-arm64
+    cmake --build --preset linux-arm64
+    ctest --preset linux-arm64
+  '
