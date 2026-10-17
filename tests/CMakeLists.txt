@@ -13,7 +13,8 @@ function(uinfer_add_test name)
   add_executable(${name} ${ARG_SOURCES})
   target_link_libraries(${name} PRIVATE ${ARG_LIBS} GTest::gtest_main)
   target_compile_definitions(${name} PRIVATE
-    UINFER_FIXTURES_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures")
+    UINFER_FIXTURES_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures"
+    UINFER_BIN_DIR="${CMAKE_BINARY_DIR}/bin")
   uinfer_set_warnings(${name})
   gtest_discover_tests(${name} DISCOVERY_MODE PRE_TEST)
 endfunction()

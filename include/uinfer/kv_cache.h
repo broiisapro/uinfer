@@ -1,0 +1,74 @@
+#pragma once
+
+#include <vector>
+
+#include "uinfer/config.h"
+
+namespace uinfer {
+
+/// f32 key/value cache for one sequence, laid out as
+/// `[layer][kv_head][pos][head_dim]` (pos-major inner: attention for one KV
+/// head streams contiguous positions).
+///
+/// Allocation: both K and V for `max_seq` positions are allocated at
+/// construction; there are no later reallocations. Positions are 0-based, and
+/// `k(l, h, p)` / `v(l, h, p)` return the head_dim-float row for exactly one
+/// (layer, kv_head, position) triple. Phase 1 always writes position
+/// `pos0 + i` before attending over it (the model writes K/V and then
+/// attends, so a mistake in the write offset is an off-by-one in the
+/// attention window).
+///
+/// State: `size()` is the number of valid positions [0, size); a fresh cache
+/// has size 0. `set_size(n)` and `truncate(n)` move that boundary; truncate
+/// keeps the first n positions, and both require 0 <= n <= max_seq()
+/// (Error otherwise). `clear()` is truncate(0).
+///
+/// Error behaviour: any accessor with `pos >= max_seq()` throws Error; a
+/// position >= size() is not an error at the pointer-accessor level (the
+/// memory exists) but attention must only read [0, size).
+///
+/// Ownership/thread safety: the cache owns its buffers and is not safe for
+/// concurrent mutation; a sequence's cache is used by one thread at a time.
+class KVCache {
+ public:
+  /// Allocates capacity for `max_seq` positions (must be >= 1) for the given
+  /// config (layers, kv heads, head_dim; max_pos is not consulted).
+  KVCache(const ModelConfig& config, int max_seq);
+
+  /// Pointer to the head_dim f32 values of key `layer`/`kv_head` at `pos`.
+  /// Valid until the cache is destroyed; throws Error on out-of-range
+  /// layer/kv_head/pos (callers normally pass positions they just wrote).
+  float* k(int layer, int kv_head, int pos);
+  float* v(int layer, int kv_head, int pos);
+
+  /// Number of valid positions, in [0, max_seq()].
+  int size() const;
+
+  /// Sets the valid-position boundary; requires 0 <= n <= max_seq().
+  void set_size(int n);
+
+  /// Keeps positions [0, n) and drops the rest; requires
+  /// 0 <= n <= size() (never grows the sequence).
+  void truncate(int n);
+
+  /// Equivalent to truncate(0).
+  void clear();
+
+  /// Fixed capacity given at construction.
+  int max_seq() const;
+
+  /// The model config this cache was constructed with.
+  const ModelConfig& config() const;
+
+ private:
+  ModelConfig config_;
+  int max_seq_ = 0;
+  int size_ = 0;
+  /// Row-major `[n_layers][n_kv_heads][max_seq][head_dim]` for keys and
+  /// values; element (l, h, p, d) lives at index
+  /// `((l * n_kv_heads + h) * max_seq + p) * head_dim + d`.
+  std::vector<float> k_;
+  std::vector<float> v_;
+};
+
+}  // namespace uinfer
