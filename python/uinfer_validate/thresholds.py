@@ -17,6 +17,12 @@ citing the requirement it gates.
 # FR-1.18 logit parity: max |uinfer - HF| difference over all positions and backend runs, f32.
 PARITY_MAX_ABS_F32 = 1e-3
 
+# Tiny-model parity, stricter than FR-1.18: max |uinfer - golden| logit difference.
+TINY_LOGITS_MAX_ABS = 1e-4
+
+# Tiny-model parity, stricter than FR-1.18: max |uinfer - golden| hidden difference per layer.
+TINY_HIDDEN_MAX_ABS = 1e-4
+
 # FR-1.18 logit parity: required top-1 agreement with the HF fp32 distribution, percent.
 PARITY_TOP1_PCT = 100.0
 
