@@ -25,6 +25,7 @@ jobs:
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
           echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
       - name: Build and test (release)
         run: bash scripts/ci/build-test.sh
 
@@ -39,6 +40,7 @@ jobs:
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
           echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
       - name: Build and test (ASan + UBSan)
         run: bash scripts/ci/sanitizers.sh
 
@@ -53,6 +55,7 @@ jobs:
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
           echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
       - name: Build and test (ThreadSanitizer)
         run: bash scripts/ci/tsan.sh
 
@@ -67,6 +70,7 @@ jobs:
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
           echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
       - name: Cross-build and test x86_64 under Rosetta
         run: bash scripts/ci/avx2-x86_64.sh
 
@@ -81,6 +85,7 @@ jobs:
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
           echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
       - name: Build and test in arm64 Ubuntu 24.04
         run: bash scripts/ci/linux-arm64.sh
 
@@ -100,6 +105,7 @@ jobs:
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
           echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
       - name: Sync and run pytest
         run: bash scripts/ci/python.sh
 
@@ -119,5 +125,6 @@ jobs:
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
           echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
+          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
       - name: Run lint checks
         run: bash scripts/ci/lint.sh
