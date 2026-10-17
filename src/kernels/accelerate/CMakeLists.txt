@@ -1,0 +1,7 @@
+file(GLOB UINFER_KERNELS_ACCELERATE_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
+add_library(uinfer_kernels_accelerate STATIC ${UINFER_KERNELS_ACCELERATE_SOURCES})
+target_link_libraries(uinfer_kernels_accelerate PUBLIC uinfer_build_config)
+find_library(UINFER_ACCELERATE_FRAMEWORK Accelerate REQUIRED)
+target_link_libraries(uinfer_kernels_accelerate PRIVATE ${UINFER_ACCELERATE_FRAMEWORK})
+uinfer_set_warnings(uinfer_kernels_accelerate)
