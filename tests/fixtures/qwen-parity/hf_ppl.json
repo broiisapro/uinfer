@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "value": 20.286722379274227,
+  "mean_nll": 3.009966602064159,
+  "n_scored": 8176,
+  "n_tokens": 8192,
+  "windows": 16,
+  "window_tokens": 512,
+  "stride": 512,
+  "natural_log": true,
+  "scoring": "the first token of each window is context-only and not scored",
+  "excerpt": {
+    "file": "wikitext2_test_excerpt.txt",
+    "sha256": "04c1df01a6263998c4de884465267c4b68fec6bf57cad30ea4495d5ad24079b5"
+  },
+  "model": {
+    "repo": "Qwen/Qwen2.5-0.5B",
+    "revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
+    "config_sha256": "479dcf0c5286339e41ad3992cd08ae88a467c4187587936248e2b7c96283484b",
+    "tokenizer_sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
+  },
+  "environment": {
+    "torch": "2.14.1",
+    "numpy": "2.5.4",
+    "python": "3.12.13",
+    "torch_num_threads": 4
+  }
+}
