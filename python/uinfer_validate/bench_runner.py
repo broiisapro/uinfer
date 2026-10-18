@@ -1,0 +1,442 @@
+"""End-to-end benchmark harness ``uinfer-bench`` (FR-1.27, FR-1.28).
+
+Runs prompt processing (pp=128) and decode (tg=128) for the requested engines,
+5 repetitions per point with the median reported (min/max kept), at threads
+{1, 4, 10} for the full suite, with a 10-second idle gap between engines. Every
+record follows the PRD §9 JSONL schema and carries the machine description, and
+all records are appended to ``bench/results/<YYYYMMDD>-<hostslug>.jsonl``.
+
+Engine contracts (fixed here; the engines implement them):
+
+- μInfer::
+
+      uinfer bench --model DIR --backend B --quant f32|int8 --threads K
+                   --pp 128 --tg 128 --reps R --json
+
+  prints exactly one PRD §9 record on stdout (``engine: "uinfer"``).
+- llama.cpp (via ``python/uinfer_validate/bench_llamacpp.py``)::
+
+      llama-bench -m <gguf> -p 128 -n 128 -t K -ngl 0 -r R -o json
+
+  on the F32 and Q8_0 GGUF files pinned in ``bench/llamacpp.lock``.
+- PyTorch (via ``python/uinfer_validate/bench_torch.py``)::
+
+      python -m uinfer_validate.bench_torch --model DIR --variant V
+             --pp 128 --tg 128 --reps R --threads K
+
+  with ``V`` in ``cpu-f32`` and ``mps-bf16``; the first generated token is
+  excluded from decode timing and MPS is synchronized around every timed
+  section. PyTorch is never used for goldens here.
+
+Suites: ``full`` = threads {1, 4, 10}, 5 repetitions, 10 s gap; ``quick`` =
+thread {4}, 1 repetition, no gap (the <30 s demo run). Default engines are
+``uinfer,llama.cpp,pytorch`` for ``full`` and ``uinfer`` for ``quick``.
+
+``--check-gates`` evaluates only the FR-1.28 gates from ``thresholds.py`` and
+prints ``GATE PASS/FAIL int8_tg128_t4=… (>=50)``, ``GATE PASS/FAIL
+int8_over_f32=… (>=2.0)`` and, when llama.cpp q8_0 records exist, ``INFO
+uinfer_int8 vs llama.cpp_q8_0 tg128 t4 = …%``. A failed gate exits 1. Without
+``--check-gates`` the run only records.
+
+Hygiene: the harness refuses to run (exit 2) when other runner or agent
+processes are detected busy, printing what it found, unless ``--allow-noisy``
+is given. Benchmarks are only meaningful on an idle machine (PRD §5).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from uinfer_validate import bench_llamacpp
+from uinfer_validate.thresholds import GATE_INT8_OVER_F32, GATE_INT8_TG128_T4_TOKS
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_RESULTS_DIR = REPO_ROOT / "bench" / "results"
+DEFAULT_GGUF_DIR = REPO_ROOT / "third_party_bench" / "gguf"
+
+SCHEMA = 1
+PP = 128
+TG = 128
+GATE_THREADS = 4
+
+SUITES = {
+    "full": {"threads": [1, 4, 10], "repetitions": 5, "gap_seconds": 10},
+    "quick": {"threads": [4], "repetitions": 1, "gap_seconds": 0},
+}
+
+UINFER_VARIANTS = (("f32", "neon"), ("int8", "neon"), ("f32", "accelerate"))
+LLAMACPP_VARIANTS = (("f32-gguf", "Qwen2.5-0.5B-f32.gguf"), ("q8_0", "Qwen2.5-0.5B-q8_0.gguf"))
+PYTORCH_VARIANTS = ("cpu-f32", "mps-bf16")
+
+RECORD_KEYS = {
+    "schema",
+    "engine",
+    "variant",
+    "backend",
+    "threads",
+    "pp",
+    "tg",
+    "pp_tps",
+    "tg_tps",
+    "engine_version",
+    "machine",
+    "timestamp",
+}
+
+BUSY_PATTERNS = (
+    "Runner.Listener",
+    "runsvc",
+    "opencode",
+    "cmake",
+    "ninja",
+    "ctest",
+    "clang",
+    "cc1",
+    "pytest",
+    "docker",
+)
+BUSY_CPU_PERCENT = 10.0
+
+
+def host_slug() -> str:
+    return re.sub(r"[^A-Za-z0-9-]+", "-", socket.gethostname()).strip("-") or "host"
+
+
+def results_path(directory: Path, when: datetime | None = None) -> Path:
+    when = when or datetime.now()
+    return directory / f"{when.strftime('%Y%m%d')}-{host_slug()}.jsonl"
+
+
+def validate_record(record: dict) -> None:
+    missing = RECORD_KEYS - set(record)
+    if missing:
+        raise ValueError(f"benchmark record is missing {sorted(missing)}: {record}")
+    if record["schema"] != SCHEMA:
+        raise ValueError(f"unsupported benchmark schema {record['schema']}")
+
+
+def run_uinfer(
+    engine: Path,
+    model: Path,
+    quant: str,
+    backend: str,
+    threads: int,
+    repetitions: int,
+    timeout: float = 3600.0,
+) -> tuple[dict, list[str]]:
+    command = [
+        str(engine),
+        "bench",
+        "--model",
+        str(model),
+        "--backend",
+        backend,
+        "--quant",
+        quant,
+        "--threads",
+        str(threads),
+        "--pp",
+        str(PP),
+        "--tg",
+        str(TG),
+        "--reps",
+        str(repetitions),
+        "--json",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"uinfer bench failed (exit {result.returncode}): {result.stderr.strip()[-2000:]}"
+        )
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise RuntimeError(f"uinfer bench must print exactly one JSON record, got {len(lines)}")
+    record = json.loads(lines[0])
+    validate_record(record)
+    return record, command
+
+
+def run_pytorch(
+    model: Path,
+    variant: str,
+    threads: int,
+    repetitions: int,
+    timeout: float = 3600.0,
+) -> tuple[dict, list[str]]:
+    command = [
+        sys.executable,
+        "-m",
+        "uinfer_validate.bench_torch",
+        "--model",
+        str(model),
+        "--variant",
+        variant,
+        "--pp",
+        str(PP),
+        "--tg",
+        str(TG),
+        "--reps",
+        str(repetitions),
+        "--threads",
+        str(threads),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"bench_torch failed (exit {result.returncode}): {result.stderr.strip()[-2000:]}"
+        )
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise RuntimeError(f"bench_torch must print exactly one JSON record, got {len(lines)}")
+    record = json.loads(lines[0])
+    validate_record(record)
+    return record, command
+
+
+def busy_processes(ps_text: str, own_pids: set[int] | None = None) -> list[str]:
+    """Find busy runner/agent/build processes in ``ps`` output (one line each)."""
+    own_pids = own_pids or set()
+    found = []
+    for line in ps_text.splitlines():
+        fields = line.strip().split(None, 2)
+        if len(fields) < 3 or not fields[0].isdigit():
+            continue
+        pid, cpu, command = int(fields[0]), fields[1], fields[2]
+        if pid in own_pids:
+            continue
+        try:
+            if float(cpu) < BUSY_CPU_PERCENT:
+                continue
+        except ValueError:
+            continue
+        if any(pattern in command for pattern in BUSY_PATTERNS):
+            found.append(f"pid={pid} cpu={cpu}% {command}")
+    return found
+
+
+def detect_busy_processes() -> list[str]:
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid,pcpu,command"], capture_output=True, text=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    own_pids = {os.getpid(), os.getppid()}
+    return busy_processes(result.stdout, own_pids)
+
+
+def machine() -> dict:
+    return bench_llamacpp.machine_description()
+
+
+def uinfer_records(
+    engine: Path, model: Path, threads: list[int], repetitions: int
+) -> list[dict]:
+    records = []
+    for quant, backend in UINFER_VARIANTS:
+        for thread_count in threads:
+            record, command = run_uinfer(engine, model, quant, backend, thread_count, repetitions)
+            records.append(record)
+            print(
+                f"BENCH uinfer {quant}/{backend} t{thread_count}: "
+                f"pp={record['pp_tps']['median']:.1f} tg={record['tg_tps']['median']:.1f} tok/s"
+            )
+    return records
+
+
+def llamacpp_records(
+    binary: Path, gguf_dir: Path, threads: list[int], repetitions: int
+) -> list[dict]:
+    records = []
+    for variant, filename in LLAMACPP_VARIANTS:
+        model_path = gguf_dir / filename
+        if not model_path.is_file():
+            raise RuntimeError(
+                f"missing {model_path}; run scripts/build_llamacpp.sh first"
+            )
+        for thread_count in threads:
+            variant_records, _ = bench_llamacpp.run_llama_bench(
+                binary, model_path, thread_count, pp=PP, tg=TG, repetitions=repetitions
+            )
+            for record in variant_records:
+                record["variant"] = variant
+                validate_record(record)
+                records.append(record)
+                print(
+                    f"BENCH llama.cpp {variant} t{thread_count}: "
+                    f"pp={record['pp_tps']['median']:.1f} tg={record['tg_tps']['median']:.1f} tok/s"
+                )
+    return records
+
+
+def pytorch_records(model: Path, threads: list[int], repetitions: int) -> list[dict]:
+    records = []
+    for variant in PYTORCH_VARIANTS:
+        for thread_count in threads:
+            record, _ = run_pytorch(model, variant, thread_count, repetitions)
+            validate_record(record)
+            records.append(record)
+            print(
+                f"BENCH pytorch {variant} t{thread_count}: "
+                f"pp={record['pp_tps']['median']:.1f} tg={record['tg_tps']['median']:.1f} tok/s"
+            )
+    return records
+
+
+def find_record(records: list[dict], quant: str, backend: str, threads: int) -> dict | None:
+    for record in records:
+        if (
+            record["engine"] == "uinfer"
+            and record["variant"] == quant
+            and record["backend"] == backend
+            and record["threads"] == threads
+        ):
+            return record
+    return None
+
+
+def evaluate_gates(records: list[dict]) -> tuple[bool, list[str]]:
+    lines: list[str] = []
+    ok = True
+
+    def gate(
+        name: str,
+        value: float | None,
+        threshold: float,
+        threshold_text: str,
+        fmt: str,
+        unit: str = "",
+    ) -> None:
+        nonlocal ok
+        if value is None:
+            ok = False
+            lines.append(f"GATE FAIL {name}=missing (>={threshold_text})")
+            return
+        passed = value >= threshold
+        ok = ok and passed
+        status = "PASS" if passed else "FAIL"
+        lines.append(f"GATE {status} {name}={fmt.format(value)}{unit} (>={threshold_text})")
+
+    int8 = find_record(records, "int8", "neon", GATE_THREADS)
+    f32 = find_record(records, "f32", "neon", GATE_THREADS)
+    gate(
+        "int8_tg128_t4",
+        int8["tg_tps"]["median"] if int8 else None,
+        GATE_INT8_TG128_T4_TOKS,
+        "50",
+        "{:.1f}",
+        " tok/s",
+    )
+    ratio = (
+        int8["tg_tps"]["median"] / f32["tg_tps"]["median"]
+        if int8 and f32 and f32["tg_tps"]["median"]
+        else None
+    )
+    gate("int8_over_f32", ratio, GATE_INT8_OVER_F32, "2.0", "{:.2f}")
+
+    llamacpp = None
+    for record in records:
+        if (
+            record["engine"] == "llama.cpp"
+            and record["variant"] == "q8_0"
+            and record["threads"] == GATE_THREADS
+        ):
+            llamacpp = record
+            break
+    if int8 and llamacpp and llamacpp["tg_tps"]["median"]:
+        percent = int8["tg_tps"]["median"] / llamacpp["tg_tps"]["median"] * 100.0
+        lines.append(f"INFO uinfer_int8 vs llama.cpp_q8_0 tg128 t4 = {percent:.1f}%")
+    return ok, lines
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--suite", choices=sorted(SUITES), default="quick")
+    parser.add_argument("--model", type=Path, required=True, help="model directory")
+    parser.add_argument("--engine", type=Path, default=REPO_ROOT / "build" / "release" / "bin" / "uinfer")
+    parser.add_argument("--llama-bench", type=Path, default=None, help="llama-bench binary (for the llama.cpp engine)")
+    parser.add_argument("--gguf-dir", type=Path, default=DEFAULT_GGUF_DIR)
+    parser.add_argument(
+        "--engines",
+        default=None,
+        help="comma-separated uinfer,llama.cpp,pytorch (default: full=all, quick=uinfer)",
+    )
+    parser.add_argument("--check-gates", action="store_true", help="evaluate the FR-1.28 gates and exit 1 on failure")
+    parser.add_argument("--allow-noisy", action="store_true", help="run even when other processes are busy")
+    parser.add_argument("--gap-seconds", type=float, default=None, help="idle gap between engines (default: suite)")
+    parser.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)
+    parser.add_argument("--timeout", type=float, default=3600.0, help="per-invocation timeout in seconds")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    suite = SUITES[args.suite]
+    gap = suite["gap_seconds"] if args.gap_seconds is None else args.gap_seconds
+    engines = (
+        [engine.strip() for engine in args.engines.split(",") if engine.strip()]
+        if args.engines
+        else (["uinfer", "llama.cpp", "pytorch"] if args.suite == "full" else ["uinfer"])
+    )
+    unknown = [engine for engine in engines if engine not in ("uinfer", "llama.cpp", "pytorch")]
+    if unknown:
+        print(f"uinfer-bench: unknown engine(s) {unknown}", file=sys.stderr)
+        return 2
+    if args.check_gates and "uinfer" not in engines:
+        print("uinfer-bench: --check-gates needs uinfer records; add uinfer to --engines", file=sys.stderr)
+        return 2
+    if not args.model.is_dir():
+        print(f"uinfer-bench: model directory not found: {args.model}", file=sys.stderr)
+        return 2
+
+    busy = detect_busy_processes()
+    if busy and not args.allow_noisy:
+        print("uinfer-bench: refusing to run on a busy machine; found:")
+        for line in busy:
+            print(f"  {line}")
+        print("rerun on an idle machine, or pass --allow-noisy for a smoke run")
+        return 2
+
+    records: list[dict] = []
+    try:
+        for index, engine in enumerate(engines):
+            if index > 0 and gap > 0:
+                time.sleep(gap)
+            if engine == "uinfer":
+                records += uinfer_records(args.engine, args.model, suite["threads"], suite["repetitions"])
+            elif engine == "llama.cpp":
+                if args.llama_bench is None:
+                    print("uinfer-bench: --llama-bench PATH is required for the llama.cpp engine", file=sys.stderr)
+                    return 2
+                records += llamacpp_records(args.llama_bench, args.gguf_dir, suite["threads"], suite["repetitions"])
+            elif engine == "pytorch":
+                records += pytorch_records(args.model, suite["threads"], suite["repetitions"])
+    except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError) as error:
+        print(f"uinfer-bench: engine run failed: {error}", file=sys.stderr)
+        return 2
+
+    args.results_dir.mkdir(parents=True, exist_ok=True)
+    destination = results_path(args.results_dir)
+    with destination.open("a", encoding="utf-8") as sink:
+        for record in records:
+            sink.write(json.dumps(record) + "\n")
+    print(f"RESULTS {destination} ({len(records)} records)")
+
+    if args.check_gates:
+        ok, lines = evaluate_gates(records)
+        print("\n".join(lines))
+        return 0 if ok else 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
