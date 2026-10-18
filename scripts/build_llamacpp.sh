@@ -116,7 +116,7 @@ verify_commit() {
 
 clone_pinned() {
   if [ -d "$SRC/.git" ]; then
-    git -C "$SRC" fetch --quiet --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
+    git -C "$SRC" fetch --quiet --force --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
     git -C "$SRC" checkout --quiet --detach "$COMMIT"
     return 0
   fi
@@ -127,20 +127,22 @@ clone_pinned() {
   echo "CLONE $REPO @ $TAG"
   mkdir -p "$BENCH_DIR"
   git clone --quiet --branch "$TAG" --depth 1 "$REPO" "$SRC"
-  git -C "$SRC" fetch --quiet --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
+  git -C "$SRC" fetch --quiet --force --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
   git -C "$SRC" checkout --quiet --detach "$COMMIT"
 }
 
 build_variant() {
   local build_dir="$1" label="$2"
   shift 2
-  if [ -x "$build_dir/bin/llama-bench" ] && [ -x "$build_dir/bin/llama-perplexity" ]; then
+  if [ -x "$build_dir/bin/llama-bench" ] && [ -x "$build_dir/bin/llama-perplexity" ] &&
+    [ "$(cat "$build_dir/uinfer_llamacpp_commit" 2>/dev/null || true)" = "$COMMIT" ]; then
     echo "SKIP build ($label): $build_dir/bin/llama-bench exists"
     return 0
   fi
   echo "BUILD $label -> $build_dir"
   cmake -S "$SRC" -B "$build_dir" -G Ninja $CPU_FLAGS "$@"
   cmake --build "$build_dir" --target llama-bench llama-perplexity --parallel "$BUILD_JOBS"
+  printf '%s\n' "$COMMIT" >"$build_dir/uinfer_llamacpp_commit"
 }
 
 ensure_converter_env() {
