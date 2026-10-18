@@ -1,9 +1,11 @@
 #include <uinfer/cpu_info.h>
 #include <uinfer/kernels.h>
+#include <uinfer/threadpool.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -60,16 +62,14 @@ TEST(CpuInfo, CoreCountsPositive) {
 
 TEST(CpuInfo, CachedSingleton) {
   const uinfer::CpuInfo* first = &Info();
-  constexpr int kThreads = 8;
-  std::vector<const uinfer::CpuInfo*> seen(kThreads, nullptr);
-  std::vector<std::thread> threads;
-  threads.reserve(kThreads);
-  for (int i = 0; i < kThreads; ++i) {
-    threads.emplace_back([i, &seen] { seen[i] = &uinfer::CpuInfo::get(); });
-  }
-  for (std::thread& thread : threads) {
-    thread.join();
-  }
+  constexpr int kCalls = 64;
+  std::vector<const uinfer::CpuInfo*> seen(kCalls, nullptr);
+  uinfer::ThreadPool pool(4);
+  pool.parallel_for(0, kCalls, 1, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      seen[static_cast<size_t>(i)] = &uinfer::CpuInfo::get();
+    }
+  });
   for (const uinfer::CpuInfo* info : seen) {
     EXPECT_EQ(info, first);
   }
