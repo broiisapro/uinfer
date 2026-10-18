@@ -1,8 +1,8 @@
 """Console entry points for the uinfer validation tooling.
 
-Each entry point exits with status 2 until its implementation lands in a later
-issue; the harness contract (name, exit code) is fixed now so scripts and CI can
-depend on it.
+``uinfer-parity`` is wired to its implementation; ``uinfer-bench`` and
+``uinfer-report`` exit with status 2 until their implementations land in a
+later issue, so scripts and CI can already depend on the names and exit codes.
 """
 
 from __future__ import annotations
@@ -17,7 +17,9 @@ def _not_implemented(name: str) -> int:
 
 def parity() -> int:
     """Entry point for ``uinfer-parity`` (logit/greedy/ppl/int8 checks)."""
-    return _not_implemented("uinfer-parity")
+    from uinfer_validate import parity
+
+    return parity.main(sys.argv[1:])
 
 
 def bench() -> int:
