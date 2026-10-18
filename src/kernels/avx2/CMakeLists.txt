@@ -7,4 +7,9 @@ target_compile_options(uinfer_kernels_avx2 PRIVATE -mavx2)
 if(UINFER_X86_FMA)
   target_compile_options(uinfer_kernels_avx2 PRIVATE -mfma)
 endif()
+# The kernels call ThreadPool::parallel_for, which lives in uinfer_runtime,
+# while uinfer_runtime links the kernel libraries: declare the dependency so
+# CMake orders the archives such that GNU ld (Linux x86_64) can resolve the
+# cycle; ld64 resolves it either way. Issue #60 tracks the same need for neon.
+target_link_libraries(uinfer_kernels_avx2 PRIVATE uinfer_runtime)
 uinfer_set_warnings(uinfer_kernels_avx2)
