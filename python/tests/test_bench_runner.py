@@ -157,7 +157,7 @@ def test_full_suite_uses_all_threads_and_repetitions(workspace, monkeypatch):
 
 def test_refuses_when_busy(workspace, capsys, monkeypatch):
     monkeypatch.setattr(
-        bench_runner, "detect_busy", lambda: ["pid=42 cpu=99.0% build-runner run"]
+        bench_runner, "detect_busy", lambda: ["pid=42 cpu=99.0% runsvc run"]
     )
     assert (
         bench_runner.main(
@@ -176,14 +176,14 @@ def test_refuses_when_busy(workspace, capsys, monkeypatch):
     )
     output = capsys.readouterr().out
     assert "refusing to run" in output
-    assert "pid=42 cpu=99.0% build-runner run" in output
+    assert "pid=42 cpu=99.0% runsvc run" in output
     assert not list(workspace.results.glob("*.jsonl"))
 
 
 def test_busy_processes_detection():
     ps_text = (
         "  PID %CPU COMMAND\n"
-        "    1  95.0 /usr/local/bin/build-runner run\n"
+        "    1  95.0 /usr/local/bin/runsvc run\n"
         "  123   0.5 /usr/bin/true\n"
         "  456  50.0 /usr/bin/cmake --build x\n"
         "  789  90.0 /usr/bin/python3 unrelated-script\n"
@@ -191,7 +191,7 @@ def test_busy_processes_detection():
     )
     found = bench_runner.busy_processes(ps_text, own_pids={999})
     assert len(found) == 2
-    assert any("build-runner" in line for line in found)
+    assert any("runsvc" in line for line in found)
     assert any("cmake" in line for line in found)
 
 
