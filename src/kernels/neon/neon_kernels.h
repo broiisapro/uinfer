@@ -10,6 +10,8 @@ namespace uinfer {
 
 void NeonGemvF32(const float* w, const float* x, const float* bias, float* y, int m, int k,
                  ThreadPool& pool);
+void NeonGemmF32(const float* x, const float* w, const float* bias, float* y, int n, int m, int k,
+                 ThreadPool& pool);
 void NeonRmsNorm(const float* x, const float* w, float* y, int n, float eps);
 void NeonRope(float* v, int n_heads, int head_dim, int pos, const float* cos, const float* sin);
 void NeonSoftmax(float* x, int n);

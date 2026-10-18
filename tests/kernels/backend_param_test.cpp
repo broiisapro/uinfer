@@ -391,6 +391,24 @@ TEST_P(Kernels, Axpy) {
   }
 }
 
+TEST(BackendSelection, NeonIsCompleteAndAutoSelectedOnArm64) {
+#if UINFER_HAVE_NEON
+  const uinfer::KernelTable* neon = uinfer::kernels_for(uinfer::Backend::Neon);
+  ASSERT_NE(neon, nullptr) << "all f32 entries are implemented, so neon must be available";
+  EXPECT_STREQ(neon->name, "neon");
+  EXPECT_NE(neon->gemv_f32, nullptr);
+  EXPECT_NE(neon->gemm_f32, nullptr);
+  EXPECT_NE(neon->rmsnorm, nullptr);
+  EXPECT_NE(neon->rope, nullptr);
+  EXPECT_NE(neon->softmax, nullptr);
+  EXPECT_NE(neon->silu_mul, nullptr);
+  EXPECT_NE(neon->dot, nullptr);
+  EXPECT_NE(neon->axpy, nullptr);
+  EXPECT_EQ(uinfer::resolve_auto(), uinfer::Backend::Neon);
+  EXPECT_EQ(uinfer::kernels_for(uinfer::Backend::Auto), neon);
+#endif
+}
+
 INSTANTIATE_TEST_SUITE_P(CompiledBackends, Kernels, testing::ValuesIn(CompiledBackends()),
                          [](const testing::TestParamInfo<BackendCase>& info) {
                            return std::string(info.param.name);
