@@ -1,0 +1,31 @@
+Analysis of sampling uinfer_micro_bench (pid 4242) every 1 millisecond
+Process:         uinfer_micro_bench [4242]
+Path:            /Users/example/uinfer/build/release/bin/uinfer_micro_bench
+Load Address:    0x104e00000
+Identifier:      uinfer_micro_bench
+Version:         0
+Code Type:       ARM64
+Platform:        macOS
+Parent Process:  zsh [1111]
+
+Date/Time:       2026-10-17 20:00:00.000 PDT
+Launch Time:     2026-10-17 20:00:00.000 PDT
+OS Version:      Mac OS X 27.0.1 (Build 99999)
+Report Version:  7
+Analysis Tool:   /usr/bin/sample
+
+Physical footprint:         100M
+Physical footprint (peak):  100M
+Idle exit:                  untracked
+----
+
+Call graph:
+    100 Thread_0
+
+Total number in stack (recursive counted multiple, when >=5):
+    100 Thread_0
+
+Sort by top of stack, same collapsed (when >= 5):
+        uinfer::RefGemvF32  (in uinfer_micro_bench)        60
+        uinfer::NeonGemvF32  (in uinfer_micro_bench)        30
+        std::vector<float, std::allocator<float> >::_M_fill_insert  (in libc++)        10
