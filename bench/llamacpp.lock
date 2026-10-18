@@ -1,0 +1,14 @@
+# Pinned llama.cpp baseline for FR-1.27 (CPU-only; never linked into uinfer).
+# Consumed and updated by scripts/build_llamacpp.sh, which clones the pinned
+# tag, builds the CPU-only binaries, converts the pinned HF snapshot to GGUF
+# F32 and Q8_0, and fills the sha256 fields below. Later runs verify the
+# hashes instead of rebuilding or reconverting. Fields are key=value.
+repo=https://github.com/ggml-org/llama.cpp
+tag=v0.7.0
+commit=620d2225cc436ab0b001e3200e590e3b286ef9ab
+cpu_build_flags=-DCMAKE_BUILD_TYPE=Release -DGGML_METAL=OFF -DGGML_BLAS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF
+kleidiai_build_flags=-DGGML_CPU_KLEIDIAI=ON
+cpu_status=ok
+kleidiai_status=ok
+f32_gguf_sha256=4c73ffe67a7496b923627505b2dc090d500f5b7b49b2419121d01a8e09c28a70
+q8_0_gguf_sha256=a77ce910311ffb205ce69d8870823636ee0962bea6f0289e57054e61f8126753
