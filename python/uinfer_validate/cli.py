@@ -1,18 +1,12 @@
 """Console entry points for the uinfer validation tooling.
 
-``uinfer-parity`` is wired to its implementation; ``uinfer-bench`` and
-``uinfer-report`` exit with status 2 until their implementations land in a
-later issue, so scripts and CI can already depend on the names and exit codes.
+``uinfer-parity``, ``uinfer-bench`` and ``uinfer-report`` are wired to their
+implementations in ``uinfer_validate``.
 """
 
 from __future__ import annotations
 
 import sys
-
-
-def _not_implemented(name: str) -> int:
-    print(f"{name}: not implemented", file=sys.stderr)
-    return 2
 
 
 def parity() -> int:
@@ -24,9 +18,13 @@ def parity() -> int:
 
 def bench() -> int:
     """Entry point for ``uinfer-bench`` (end-to-end benchmark suite)."""
-    return _not_implemented("uinfer-bench")
+    from uinfer_validate import bench_runner
+
+    return bench_runner.main(sys.argv[1:])
 
 
 def report() -> int:
     """Entry point for ``uinfer-report`` (render results tables and charts)."""
-    return _not_implemented("uinfer-report")
+    from uinfer_validate import report
+
+    return report.main(sys.argv[1:])
