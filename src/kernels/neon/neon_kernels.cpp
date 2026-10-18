@@ -4,15 +4,14 @@
 namespace uinfer {
 
 const KernelTable& neon_kernels() {
-  // The q8 entries are filled by a later issue; kernels_for() reports the
-  // backend as unavailable until every f32 entry is set. Never alias ref
-  // entries here.
+  // All f32 entries are filled; the q8 entries were added in issue #30. Never
+  // alias ref entries here.
   static const KernelTable table{
       .name = "neon",
       .gemv_f32 = NeonGemvF32,
       .gemm_f32 = NeonGemmF32,
-      .gemv_q8 = nullptr,
-      .gemm_q8 = nullptr,
+      .gemv_q8 = NeonGemvQ8,
+      .gemm_q8 = NeonGemmQ8,
       .rmsnorm = NeonRmsNorm,
       .rope = NeonRope,
       .softmax = NeonSoftmax,
