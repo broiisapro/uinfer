@@ -48,15 +48,15 @@ N_TOKENS = WINDOW_TOKENS * N_WINDOWS
 CHECK_RTOL = 1e-6
 
 
-def load_token_ids(model_dir: Path, excerpt: Path) -> list[int]:
-    """Tokenize the excerpt with the pinned tokenizer and cut the first 8,192 ids."""
+def load_token_ids(model_dir: Path) -> list[int]:
+    """Tokenize the committed excerpt with the pinned tokenizer and cut 8,192 ids."""
     from tokenizers import Tokenizer
 
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    if excerpt == EXCERPT_PATH and sha256_file(excerpt) != manifest["text_sha256"]:
+    if sha256_file(EXCERPT_PATH) != manifest["text_sha256"]:
         raise SystemExit("ppl_ref: committed excerpt does not match its manifest sha256")
     tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
-    ids = tokenizer.encode(excerpt.read_text(encoding="utf-8"), add_special_tokens=False).ids
+    ids = tokenizer.encode(EXCERPT_PATH.read_text(encoding="utf-8"), add_special_tokens=False).ids
     if len(ids) < N_TOKENS:
         raise SystemExit(f"ppl_ref: excerpt holds {len(ids)} tokens, need {N_TOKENS}")
     return ids[:N_TOKENS]
@@ -133,7 +133,6 @@ def compare_record(committed: dict, fresh: dict) -> list[str]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", type=Path, required=True, help="model directory (pinned revision)")
-    parser.add_argument("--file", type=Path, default=EXCERPT_PATH, help="text file to score (default: the committed excerpt)")
     parser.add_argument("--check", action="store_true", help="recompute and compare with the committed hf_ppl.json; write nothing")
     parser.add_argument("--threads", type=int, default=DEFAULT_THREADS, help="torch intra-op threads (default: %(default)s)")
     return parser.parse_args(argv)
@@ -149,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
 
     assert_environment()
     identity = verify_model(model_dir)
-    ids = load_token_ids(model_dir, args.file)
+    ids = load_token_ids(model_dir)
 
     torch.use_deterministic_algorithms(True)
     torch.set_num_threads(args.threads)

@@ -39,7 +39,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import resource
 import sys
 import time
@@ -235,7 +234,7 @@ def write_array_npy(path: Path, array: np.ndarray) -> dict:
     }
 
 
-def build_summary(model_dir: Path, identity: dict, prompts: list[dict], results: list[dict]) -> dict:
+def build_summary(model_dir: Path, identity: dict, results: list[dict]) -> dict:
     prompt_records = []
     for result in results:
         record = {key: value for key, value in result.items() if not key.endswith("_npy")}
@@ -379,7 +378,7 @@ def main(argv: list[str] | None = None) -> int:
             f"min top-2 margin={min(result['greedy_top2_margin']):.4f}"
         )
 
-    summary = build_summary(model_dir, identity, prompts, results)
+    summary = build_summary(model_dir, identity, results)
 
     elapsed = time.time() - start
     rss_mb = peak_rss_bytes() / (1 << 20)
