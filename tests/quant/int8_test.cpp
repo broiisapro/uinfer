@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -244,18 +245,25 @@ TEST(Int8, QuantizeThroughputSanity) {
     value = static_cast<float>(state >> 8) * (1.0f / 8388608.0f) - 1.0f;
   }
 
-  const auto start = std::chrono::steady_clock::now();
+  const auto wall_start = std::chrono::steady_clock::now();
+  const std::clock_t cpu_start = std::clock();
   const uinfer::Q8Matrix matrix = uinfer::quantize_rows_q8(w.data(), kRows, kCols);
-  const double seconds =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  const double wall_seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_start).count();
+  const double cpu_seconds =
+      static_cast<double>(std::clock() - cpu_start) / static_cast<double>(CLOCKS_PER_SEC);
 
-  std::printf("[int8] quantized %dx%d in %.3f s (%.1f Mweights/s)\n", kRows, kCols, seconds,
-              static_cast<double>(kRows) * kCols / seconds / 1e6);
+  std::printf("[int8] quantized %dx%d: wall %.3f s, cpu %.3f s (%.1f Mweights/s cpu)\n", kRows,
+              kCols, wall_seconds, cpu_seconds,
+              static_cast<double>(kRows) * kCols / cpu_seconds / 1e6);
   fflush(stdout);
 
   EXPECT_EQ(matrix.q.size(), w.size());
   EXPECT_EQ(matrix.scale.size(), static_cast<size_t>(kRows));
 #ifdef NDEBUG
-  EXPECT_LT(seconds, 2.0);
+  // Gated on CPU time: several test binaries and CI jobs share this machine,
+  // so wall time is not a stable property (D-TEST-1). On an idle machine the
+  // two are within a few percent of each other.
+  EXPECT_LT(cpu_seconds, 2.0);
 #endif
 }
