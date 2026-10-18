@@ -218,4 +218,118 @@ TEST(Avx2, ElementwiseLaneTailShapes) {
   }
 }
 
+namespace {
+
+struct Q8Data {
+  std::vector<int8_t> q;
+  std::vector<float> scale;
+};
+
+// Per-output-row symmetric quantization, kept local so the AVX2 test does not
+// depend on the quantization module (same format as the int8 weight storage:
+// scale[r] = max_j |W[r, j]| / 127, round half away from zero).
+Q8Data QuantizeRows(const std::vector<float>& w, int rows, int cols) {
+  Q8Data out;
+  out.q.assign(w.size(), 0);
+  out.scale.assign(rows, 0.0f);
+  for (int r = 0; r < rows; ++r) {
+    float max_abs = 0.0f;
+    for (int j = 0; j < cols; ++j) {
+      max_abs = std::max(max_abs, std::abs(w[static_cast<size_t>(r) * cols + j]));
+    }
+    const float scale = max_abs / 127.0f;
+    out.scale[r] = scale;
+    if (scale == 0.0f) {
+      continue;
+    }
+    for (int j = 0; j < cols; ++j) {
+      const float value = w[static_cast<size_t>(r) * cols + j] / scale;
+      out.q[static_cast<size_t>(r) * cols + j] = static_cast<int8_t>(std::lround(value));
+    }
+  }
+  return out;
+}
+
+std::vector<float> Dequantize(const Q8Data& data, int rows, int cols) {
+  std::vector<float> w(static_cast<size_t>(rows) * cols);
+  for (int r = 0; r < rows; ++r) {
+    for (int j = 0; j < cols; ++j) {
+      w[static_cast<size_t>(r) * cols + j] =
+          static_cast<float>(data.q[static_cast<size_t>(r) * cols + j]) * data.scale[r];
+    }
+  }
+  return w;
+}
+
+void ExpectInt8Relative(float actual, float expected, double scale, const std::string& what) {
+  EXPECT_NEAR(static_cast<double>(actual), static_cast<double>(expected),
+              uinfer::thresholds::INT8_KERNEL_REL_TOL * std::max(1.0, scale))
+      << what;
+}
+
+}  // namespace
+
+// D's parameterized suite covers q8 on representative shapes; this adds the
+// widening-load tails (cols not a multiple of 8), K = 1, a null bias and a
+// gemm token block.
+TEST(Int8, Q8LaneTailShapes) {
+  std::mt19937 gen(4321);
+  uinfer::ThreadPool pool(1);
+  for (const auto& [rows, cols] :
+       std::vector<std::pair<int, int>>{{1, 1}, {3, 9}, {5, 10}, {7, 22}, {9, 23}, {33, 1006}}) {
+    const std::vector<float> w = RandomVector(gen, static_cast<size_t>(rows) * cols, -2.0f, 2.0f);
+    const Q8Data quantized = QuantizeRows(w, rows, cols);
+    const std::vector<float> dequantized = Dequantize(quantized, rows, cols);
+    const uinfer::QMatrix8 view{quantized.q.data(), quantized.scale.data(), rows, cols, 0};
+    const std::vector<float> x = RandomVector(gen, cols);
+    const std::vector<float> bias = RandomVector(gen, rows);
+    const auto gemv_magnitude = [&](int r) {
+      double scale = 0.0;
+      for (int j = 0; j < cols; ++j) {
+        scale +=
+            std::abs(static_cast<double>(dequantized[static_cast<size_t>(r) * cols + j]) * x[j]);
+      }
+      return scale;
+    };
+    std::vector<float> expected(rows);
+    std::vector<float> actual(rows);
+    Ref().gemv_f32(dequantized.data(), x.data(), bias.data(), expected.data(), rows, cols, pool);
+    Avx2().gemv_q8(view, x.data(), bias.data(), actual.data(), pool);
+    for (int r = 0; r < rows; ++r) {
+      ExpectInt8Relative(actual[r], expected[r], gemv_magnitude(r),
+                         "gemv_q8 rows=" + std::to_string(rows) + " cols=" + std::to_string(cols));
+    }
+    std::vector<float> actual_no_bias(rows);
+    Ref().gemv_f32(dequantized.data(), x.data(), nullptr, expected.data(), rows, cols, pool);
+    Avx2().gemv_q8(view, x.data(), nullptr, actual_no_bias.data(), pool);
+    for (int r = 0; r < rows; ++r) {
+      ExpectInt8Relative(actual_no_bias[r], expected[r], gemv_magnitude(r), "gemv_q8 without bias");
+    }
+
+    const int n = 5;
+    const std::vector<float> xm = RandomVector(gen, static_cast<size_t>(n) * cols);
+    const auto gemm_magnitude = [&](int i, int r) {
+      double scale = 0.0;
+      for (int j = 0; j < cols; ++j) {
+        scale += std::abs(static_cast<double>(dequantized[static_cast<size_t>(r) * cols + j]) *
+                          xm[static_cast<size_t>(i) * cols + j]);
+      }
+      return scale;
+    };
+    std::vector<float> expected_m(static_cast<size_t>(n) * rows);
+    Ref().gemm_f32(xm.data(), dequantized.data(), bias.data(), expected_m.data(), n, rows, cols,
+                   pool);
+    std::vector<float> actual_m(static_cast<size_t>(n) * rows);
+    Avx2().gemm_q8(xm.data(), view, bias.data(), actual_m.data(), n, pool);
+    for (int i = 0; i < n; ++i) {
+      for (int r = 0; r < rows; ++r) {
+        ExpectInt8Relative(
+            actual_m[static_cast<size_t>(i) * rows + r],
+            expected_m[static_cast<size_t>(i) * rows + r], gemm_magnitude(i, r),
+            "gemm_q8 rows=" + std::to_string(rows) + " cols=" + std::to_string(cols));
+      }
+    }
+  }
+}
+
 #endif  // UINFER_HAVE_AVX2
