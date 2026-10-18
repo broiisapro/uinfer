@@ -38,12 +38,35 @@ void append_byte_level(std::string& out, std::string_view raw);
 // table are replaced by U+FFFD so malformed vocabularies cannot crash decode.
 void append_inverse_byte_level(std::string& out, std::string_view token_text);
 
+// Appends one Unicode code point as UTF-8 (used for U+FFFD replacement).
+void append_codepoint(std::string& out, std::uint32_t codepoint);
+
+// Classification of the UTF-8 unit starting at `bytes[pos]`.
+enum class Utf8Kind {
+  kComplete,    // a valid sequence of `length` bytes
+  kInvalid,     // a maximal invalid subpart of `length` bytes (>= 1)
+  kIncomplete,  // a valid prefix of a sequence cut off by the end of `bytes`
+};
+struct Utf8Step {
+  Utf8Kind kind;
+  std::size_t length;
+};
+Utf8Step classify_utf8(std::string_view bytes, std::size_t pos);
+
+// Appends `bytes` decoded as UTF-8, replacing each invalid or incomplete unit
+// with U+FFFD (the substitution-of-maximal-subparts rule, as in Rust's
+// String::from_utf8_lossy).
+void append_utf8_lossy(std::string& out, std::string_view bytes);
+
 // Base BPE vocabulary (HF `model.vocab`), plus added tokens in `id_to_token`
 // when the loader fills it for decoding.
 struct VocabIndex {
   std::vector<std::string> id_to_token;
   std::unordered_map<std::string, std::int32_t> token_to_id;
 };
+
+// The token text for `id`; throws Error when the id has no token entry.
+std::string_view token_text(const VocabIndex& vocab, std::int32_t id);
 
 // Merge ranks, keyed by the pair. Keys are joined with U+001F, which cannot
 // occur in byte-level mapped text (all mapped code points are >= U+0021).

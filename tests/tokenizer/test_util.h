@@ -1,9 +1,14 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -63,6 +68,42 @@ inline void CheckCorpusExact(const std::string& relative) {
   }
   EXPECT_EQ(mismatches, 0u) << relative << " mismatches (" << records.size() << " records)"
                             << report;
+}
+
+// The Qwen2 split pattern as it must appear inside tokenizer.json (the JSON
+// text needs a doubled backslash for every regex backslash).
+inline std::string MinimalTokenizerJson(const std::string& vocab_json,
+                                        const std::string& merges_json = "[]") {
+  static constexpr const char* kPatternJson =
+      "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}| "
+      "?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+";
+  return std::string(
+             "{\"normalizer\":{\"type\":\"NFC\"},\"pre_tokenizer\":{\"type\":\"Sequence\","
+             "\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"") +
+         kPatternJson +
+         "\"},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\","
+         "\"use_regex\":false,\"add_prefix_space\":false}]},\"model\":{\"type\":\"BPE\","
+         "\"vocab\":" +
+         vocab_json + ",\"merges\":" + merges_json + "}}";
+}
+
+// Writes `json_text` to a unique temp directory, loads a tokenizer from it and
+// removes the file again; the tokenizer keeps everything in memory.
+inline uinfer::Tokenizer LoadTokenizerJson(const std::string& json_text) {
+  static std::atomic<unsigned> counter{0};
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("uinfer-tokenizer-test-" + std::to_string(::getpid()) + "-" +
+                    std::to_string(counter.fetch_add(1)));
+  std::filesystem::create_directories(dir);
+  const auto path = dir / "tokenizer.json";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << json_text;
+  }
+  uinfer::Tokenizer tokenizer = uinfer::Tokenizer::from_file(path);
+  std::error_code error;
+  std::filesystem::remove_all(dir, error);
+  return tokenizer;
 }
 
 }  // namespace tokenizer_test
