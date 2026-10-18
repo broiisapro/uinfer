@@ -34,9 +34,9 @@ struct CorpusRecord {
   std::vector<std::int32_t> ids;
 };
 
-inline std::vector<CorpusRecord> LoadCorpus(const std::string& relative) {
-  std::ifstream input(FixturePath(relative));
-  if (!input) throw std::runtime_error("cannot open " + FixturePath(relative));
+inline std::vector<CorpusRecord> LoadCorpusFile(const std::string& path) {
+  std::ifstream input(path);
+  if (!input) throw std::runtime_error("cannot open " + path);
   std::vector<CorpusRecord> records;
   std::string line;
   while (std::getline(input, line)) {
@@ -48,12 +48,16 @@ inline std::vector<CorpusRecord> LoadCorpus(const std::string& relative) {
   return records;
 }
 
+inline std::vector<CorpusRecord> LoadCorpus(const std::string& relative) {
+  return LoadCorpusFile(FixturePath(relative));
+}
+
 // Encodes every record and reports the first 10 mismatches with the text, the
 // expected ids and the actual ids.
-inline void CheckCorpusExact(const std::string& relative) {
+inline void CheckCorpusRecordsExact(const std::vector<CorpusRecord>& records,
+                                    const std::string& label) {
   const auto& tokenizer = SharedTokenizer();
-  const auto records = LoadCorpus(relative);
-  ASSERT_FALSE(records.empty()) << relative;
+  ASSERT_FALSE(records.empty()) << label;
   std::size_t mismatches = 0;
   std::string report;
   for (const auto& record : records) {
@@ -66,8 +70,15 @@ inline void CheckCorpusExact(const std::string& relative) {
     }
     ++mismatches;
   }
-  EXPECT_EQ(mismatches, 0u) << relative << " mismatches (" << records.size() << " records)"
-                            << report;
+  EXPECT_EQ(mismatches, 0u) << label << " mismatches (" << records.size() << " records)" << report;
+}
+
+inline void CheckCorpusExact(const std::string& relative) {
+  CheckCorpusRecordsExact(LoadCorpus(relative), relative);
+}
+
+inline void CheckCorpusFileExact(const std::string& path) {
+  CheckCorpusRecordsExact(LoadCorpusFile(path), path + " (extra corpus)");
 }
 
 // The Qwen2 split pattern as it must appear inside tokenizer.json (the JSON

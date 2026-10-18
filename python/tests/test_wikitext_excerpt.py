@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 
-import pytest
 from tokenizers import Tokenizer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -121,9 +120,10 @@ def _find_pinned_tokenizer() -> Path | None:
 
 
 def test_pinned_tokenizer_reproduces_the_excerpt_token_count():
+    committed = REPO_ROOT / "tests" / "fixtures" / "qwen2.5-tokenizer" / "tokenizer.json"
     tokenizer_path = _find_pinned_tokenizer()
-    if tokenizer_path is None:
-        pytest.skip("pinned Qwen tokenizer.json is not available locally; no test downloads it")
+    assert tokenizer_path is not None, "the committed tokenizer fixture must be present"
+    assert tokenizer_path == committed, "the committed fixture must be the one used"
 
     manifest = load_manifest()
     tokenizer = Tokenizer.from_file(str(tokenizer_path))

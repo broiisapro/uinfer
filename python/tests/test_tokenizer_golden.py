@@ -22,6 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = REPO_ROOT / "tests" / "fixtures"
 GOLDEN = FIXTURES / "tokenizer" / "golden.jsonl"
 FUZZ = FIXTURES / "tokenizer" / "fuzz.jsonl"
+NAMED = FIXTURES / "tokenizer" / "named_cases.json"
 TOKENIZER_DIR = FIXTURES / "qwen2.5-tokenizer"
 TOKENIZER_JSON = TOKENIZER_DIR / "tokenizer.json"
 LICENSE = TOKENIZER_DIR / "LICENSE"
@@ -172,11 +173,56 @@ def test_fuzz_seed_8_produces_a_different_corpus_than_seed_7():
     assert len(seed7) == len(seed8) == 200
 
 
-def test_check_mode_regenerates_both_corpora_byte_identically():
+def test_named_cases_schema_and_reference_ids():
+    cases = json.loads(NAMED.read_text(encoding="utf-8"))
+    assert set(cases) == {
+        "contractions",
+        "digits",
+        "trailing_whitespace",
+        "special_tokens",
+        "nfc_before_split",
+    }
+    tokenizer = Tokenizer.from_file(str(TOKENIZER_JSON))
+    for section in ("contractions", "digits", "trailing_whitespace"):
+        assert cases[section], section
+        for entry in cases[section]:
+            assert_record_schema(entry)
+            expected = list(tokenizer.encode(entry["text"], add_special_tokens=False).ids)
+            assert expected == entry["ids"], entry["text"]
+
+    assert cases["special_tokens"]
+    for entry in cases["special_tokens"]:
+        assert set(entry) == {"text", "ids_special", "ids_plain"}
+        assert entry["ids_special"] != entry["ids_plain"], (
+            f"special parsing does not change the ids of {entry['text']!r}"
+        )
+        expected = list(tokenizer.encode(entry["text"], add_special_tokens=False).ids)
+        assert expected == entry["ids_special"], entry["text"]
+
+    assert cases["nfc_before_split"]
+    for entry in cases["nfc_before_split"]:
+        assert set(entry) == {"text", "nfc", "ids"}
+        assert entry["text"] != entry["nfc"], "the pair must actually be a normalization change"
+        for spelling in (entry["text"], entry["nfc"]):
+            expected = list(tokenizer.encode(spelling, add_special_tokens=False).ids)
+            assert expected == entry["ids"], spelling
+
+
+def test_named_cases_use_the_named_classic_bug_inputs():
+    cases = json.loads(NAMED.read_text(encoding="utf-8"))
+    contractions = {entry["text"] for entry in cases["contractions"]}
+    assert {"DON'T", "We'Ll", "I'M"} <= contractions
+    digits = {entry["text"] for entry in cases["digits"]}
+    assert {"2026", "3.14159"} <= digits
+    whitespace = {entry["text"] for entry in cases["trailing_whitespace"]}
+    assert {"a   b", "x  \n"} <= whitespace
+
+
+def test_check_mode_regenerates_all_committed_files_byte_identically():
     tokenizer = Tokenizer.from_file(str(TOKENIZER_JSON))
     assert tg.check_committed(tokenizer) == 0
 
 
-def test_fuzz_and_golden_texts_are_valid_utf8():
-    for path in (GOLDEN, FUZZ):
+def test_committed_texts_are_valid_utf8():
+    for path in (GOLDEN, FUZZ, NAMED):
         path.read_bytes().decode("utf-8")
