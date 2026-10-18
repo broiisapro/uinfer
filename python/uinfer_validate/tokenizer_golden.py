@@ -6,9 +6,13 @@ several scripts, and the non-empty lines and paragraphs of the committed
 WikiText-2 test excerpt. The fuzz corpus
 (``tests/fixtures/tokenizer/fuzz.jsonl``) is a seeded random mix of the
 same character classes (ASCII, Latin-1, CJK, Arabic, Devanagari, emoji,
-combining marks, ``\\r\\n`` runs and digits).
+combining marks, ``\\r\\n`` runs and digits). ``named_cases.json`` holds
+the classic-bug cases (case-insensitive contractions, individually split
+digits, the trailing-whitespace lookahead, special tokens with and
+without ``parse_special``, and NFC-before-split pairs) with explicit
+reference ids.
 
-Both corpora store one ``{"text": ..., "ids": [...]}`` record per line,
+The corpora store one ``{"text": ..., "ids": [...]}`` record per line,
 UTF-8. The ids come from Hugging Face ``tokenizers`` loading the committed
 Qwen2.5 ``tokenizer.json`` with ``encode(text, add_special_tokens=False)``;
 special/added tokens inside the text are parsed (that is the library's
@@ -17,11 +21,12 @@ behavior at any ``add_special_tokens`` value).
 Usage:
   uv run --project python python python/uinfer_validate/tokenizer_golden.py --corpus
   uv run --project python python python/uinfer_validate/tokenizer_golden.py --fuzz --seed 7 --n 5000
+  uv run --project python python python/uinfer_validate/tokenizer_golden.py --named
   uv run --project python python python/uinfer_validate/tokenizer_golden.py --check
 
-``--check`` regenerates both corpora in memory and fails if they differ
-from the committed files (byte for byte). No test or check downloads
-anything: the pinned tokenizer is the committed fixture.
+``--check`` regenerates every committed file in memory and fails if it
+differs from the committed bytes. No test or check downloads anything:
+the pinned tokenizer is the committed fixture.
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ TOKENIZER_DIR = FIXTURES_DIR / "qwen2.5-tokenizer"
 CORPUS_DIR = FIXTURES_DIR / "tokenizer"
 GOLDEN_PATH = CORPUS_DIR / "golden.jsonl"
 FUZZ_PATH = CORPUS_DIR / "fuzz.jsonl"
+NAMED_PATH = CORPUS_DIR / "named_cases.json"
 EXCERPT_PATH = FIXTURES_DIR / "wikitext2_test_excerpt.txt"
 
 TOKENIZER_REPO = "Qwen/Qwen2.5-0.5B"
@@ -1531,6 +1537,111 @@ def fuzz_texts(seed: int, n: int) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Classic-bug cases (named_cases.json)
+# ---------------------------------------------------------------------------
+
+_NAMED_CONTRACTIONS = [
+    "DON'T",
+    "We'Ll",
+    "I'M",
+    "don't stop",
+    "DON'T STOP",
+    "It'S Here",
+    "You'Re",
+    "SHE'D",
+    "we've",
+    "o'clock",
+]
+
+_NAMED_DIGITS = [
+    "2026",
+    "3.14159",
+    "0",
+    "42",
+    "1,234.56",
+    "1234567890",
+    "\u0661\u0662\u0663",
+    "\u0967\u0968\u0969",
+    "v1.2.3",
+]
+
+_NAMED_TRAILING_WHITESPACE = [
+    "a   b",
+    "x  \n",
+    "trailing   ",
+    "a  b",
+    "x ",
+    "x\t",
+    "\t\t",
+    "a\t\tb",
+    "x \n ",
+    "  ",
+]
+
+# ChatML strings (Qwen2.5's chat template) and other added-token spellings.
+_NAMED_SPECIAL_TOKENS = [
+    "<|im_start|>user\nhello<|im_end|>",
+    "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful "
+    "assistant.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+    "abc<|endoftext|>def",
+    "<|endoftext|>",
+    'a<tool_call>{"name": "f"}</tool_call>b',
+]
+
+# Strings whose NFC form differs, so normalization must happen before the
+# split regex and BPE (canonical composition and canonical reordering).
+_NAMED_NFC_BEFORE_SPLIT = [
+    "cafe\u0301",
+    "q\u0307\u0323",
+    "A\u030a",
+    "e\u0301",
+    "\u1100\u1161",
+    "n\u0303",
+    "de\u0301ja\u0300 vu",
+]
+
+
+def load_tokenizer_without_added(path: Path) -> Tokenizer:
+    """The pinned tokenizer with its added-token list removed.
+
+    Encoding with this instance is the reference for ``parse_special=false``:
+    the added-token spellings go through the ordinary BPE path.
+    """
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["added_tokens"] = []
+    return Tokenizer.from_str(json.dumps(data, ensure_ascii=False))
+
+
+def named_cases(tokenizer: Tokenizer) -> dict:
+    without_added = load_tokenizer_without_added(find_tokenizer_path())
+
+    def simple(texts: list[str]) -> list[dict]:
+        return [{"text": text, "ids": encode_ids(tokenizer, text)} for text in texts]
+
+    return {
+        "contractions": simple(_NAMED_CONTRACTIONS),
+        "digits": simple(_NAMED_DIGITS),
+        "trailing_whitespace": simple(_NAMED_TRAILING_WHITESPACE),
+        "special_tokens": [
+            {
+                "text": text,
+                "ids_special": encode_ids(tokenizer, text),
+                "ids_plain": encode_ids(without_added, text),
+            }
+            for text in _NAMED_SPECIAL_TOKENS
+        ],
+        "nfc_before_split": [
+            {
+                "text": text,
+                "nfc": unicodedata.normalize("NFC", text),
+                "ids": encode_ids(tokenizer, text),
+            }
+            for text in _NAMED_NFC_BEFORE_SPLIT
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
 # Serialization
 # ---------------------------------------------------------------------------
 
@@ -1570,25 +1681,34 @@ def build_fuzz_bytes(tokenizer: Tokenizer, seed: int, n: int) -> bytes:
     return _jsonl_bytes(_records(fuzz_texts(seed, n), tokenizer))
 
 
+def build_named_bytes(tokenizer: Tokenizer) -> bytes:
+    text = json.dumps(named_cases(tokenizer), ensure_ascii=False, indent=2)
+    for char, escaped in _LINE_BOUNDARY_ESCAPES.items():
+        text = text.replace(char, escaped)
+    return (text + "\n").encode("utf-8")
+
+
+def _check_file(path: Path, expected: bytes) -> int:
+    if not path.is_file():
+        print(f"MISSING {path.relative_to(REPO_ROOT)}", file=sys.stderr)
+        return 1
+    if path.read_bytes() != expected:
+        print(f"DRIFT {path.relative_to(REPO_ROOT)}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def check_committed(tokenizer: Tokenizer) -> int:
     failures = 0
-    expected_golden = build_golden_bytes(tokenizer)
-    if not GOLDEN_PATH.is_file():
-        print(f"MISSING {GOLDEN_PATH.relative_to(REPO_ROOT)}", file=sys.stderr)
-        failures += 1
-    elif GOLDEN_PATH.read_bytes() != expected_golden:
-        print(f"DRIFT {GOLDEN_PATH.relative_to(REPO_ROOT)}", file=sys.stderr)
-        failures += 1
-    expected_fuzz = build_fuzz_bytes(tokenizer, DEFAULT_FUZZ_SEED, DEFAULT_FUZZ_N)
-    if not FUZZ_PATH.is_file():
-        print(f"MISSING {FUZZ_PATH.relative_to(REPO_ROOT)}", file=sys.stderr)
-        failures += 1
-    elif FUZZ_PATH.read_bytes() != expected_fuzz:
-        print(f"DRIFT {FUZZ_PATH.relative_to(REPO_ROOT)}", file=sys.stderr)
-        failures += 1
+    failures += _check_file(GOLDEN_PATH, build_golden_bytes(tokenizer))
+    failures += _check_file(FUZZ_PATH, build_fuzz_bytes(tokenizer, DEFAULT_FUZZ_SEED, DEFAULT_FUZZ_N))
+    failures += _check_file(NAMED_PATH, build_named_bytes(tokenizer))
     if failures:
         return 1
-    print(f"OK {GOLDEN_PATH.relative_to(REPO_ROOT)} and {FUZZ_PATH.relative_to(REPO_ROOT)}")
+    print(
+        f"OK {GOLDEN_PATH.relative_to(REPO_ROOT)}, {FUZZ_PATH.relative_to(REPO_ROOT)} "
+        f"and {NAMED_PATH.relative_to(REPO_ROOT)}"
+    )
     return 0
 
 
@@ -1596,14 +1716,20 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--corpus", action="store_true", help="write the golden corpus")
     parser.add_argument("--fuzz", action="store_true", help="write the fuzz corpus")
+    parser.add_argument("--named", action="store_true", help="write the named classic-bug cases")
     parser.add_argument("--seed", type=int, default=DEFAULT_FUZZ_SEED, help="fuzz seed")
     parser.add_argument("--n", type=int, default=DEFAULT_FUZZ_N, help="fuzz string count")
-    parser.add_argument("--check", action="store_true", help="verify the committed corpora byte for byte")
+    parser.add_argument("--out", type=Path, default=None, help="write --fuzz output to this path")
+    parser.add_argument(
+        "--check", action="store_true", help="verify the committed files byte for byte"
+    )
     parser.add_argument("--tokenizer", type=Path, default=None, help="path to the pinned tokenizer.json")
     args = parser.parse_args(argv)
 
-    if not (args.corpus or args.fuzz or args.check):
-        parser.error("pick at least one of --corpus, --fuzz, --check")
+    if not (args.corpus or args.fuzz or args.named or args.check):
+        parser.error("pick at least one of --corpus, --fuzz, --named, --check")
+    if args.out is not None and not args.fuzz:
+        parser.error("--out requires --fuzz")
 
     tokenizer = load_tokenizer(find_tokenizer_path(args.tokenizer))
 
@@ -1619,8 +1745,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote {GOLDEN_PATH.relative_to(REPO_ROOT)} ({len(texts)} strings)")
 
     if args.fuzz:
-        FUZZ_PATH.write_bytes(build_fuzz_bytes(tokenizer, args.seed, args.n))
-        print(f"wrote {FUZZ_PATH.relative_to(REPO_ROOT)} ({args.n} strings, seed {args.seed})")
+        target = args.out if args.out is not None else FUZZ_PATH
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(build_fuzz_bytes(tokenizer, args.seed, args.n))
+        shown = target if args.out is not None else target.relative_to(REPO_ROOT)
+        print(f"wrote {shown} ({args.n} strings, seed {args.seed})")
+
+    if args.named:
+        CORPUS_DIR.mkdir(parents=True, exist_ok=True)
+        NAMED_PATH.write_bytes(build_named_bytes(tokenizer))
+        print(f"wrote {NAMED_PATH.relative_to(REPO_ROOT)}")
 
     return 0
 
