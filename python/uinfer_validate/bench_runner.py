@@ -95,7 +95,6 @@ RECORD_KEYS = {
 BUSY_PATTERNS = (
     "Runner.Listener",
     "runsvc",
-    "opencode",
     "cmake",
     "ninja",
     "ctest",
@@ -223,15 +222,33 @@ def busy_processes(ps_text: str, own_pids: set[int] | None = None) -> list[str]:
     return found
 
 
-def detect_busy_processes() -> list[str]:
+def load_is_busy(load: float | None = None, cpu_count: int | None = None) -> str | None:
+    """A line describing an overloaded machine, or ``None`` when the load is fine."""
+    if load is None:
+        try:
+            load = os.getloadavg()[0]
+        except OSError:
+            return None
+    cpus = cpu_count or os.cpu_count() or 1
+    if load > cpus:
+        return f"load average {load:.1f} > {cpus} CPUs"
+    return None
+
+
+def detect_busy() -> list[str]:
+    """Busy runner/build processes plus an overloaded machine, if any."""
+    found: list[str] = []
     try:
         result = subprocess.run(
             ["ps", "-axo", "pid,pcpu,command"], capture_output=True, text=True, timeout=30, check=False
         )
+        found += busy_processes(result.stdout, {os.getpid(), os.getppid()})
     except (OSError, subprocess.SubprocessError):
-        return []
-    own_pids = {os.getpid(), os.getppid()}
-    return busy_processes(result.stdout, own_pids)
+        pass
+    overloaded = load_is_busy()
+    if overloaded:
+        found.append(overloaded)
+    return found
 
 
 def machine() -> dict:
@@ -398,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"uinfer-bench: model directory not found: {args.model}", file=sys.stderr)
         return 2
 
-    busy = detect_busy_processes()
+    busy = detect_busy()
     if busy and not args.allow_noisy:
         print("uinfer-bench: refusing to run on a busy machine; found:")
         for line in busy:

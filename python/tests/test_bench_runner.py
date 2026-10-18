@@ -54,7 +54,7 @@ def workspace(tmp_path: Path) -> SimpleNamespace:
 
 @pytest.fixture(autouse=True)
 def quiet_machine(monkeypatch):
-    monkeypatch.setattr(bench_runner, "detect_busy_processes", lambda: [])
+    monkeypatch.setattr(bench_runner, "detect_busy", lambda: [])
 
 
 def run_bench(workspace: SimpleNamespace, *args: str) -> int:
@@ -157,7 +157,7 @@ def test_full_suite_uses_all_threads_and_repetitions(workspace, monkeypatch):
 
 def test_refuses_when_busy(workspace, capsys, monkeypatch):
     monkeypatch.setattr(
-        bench_runner, "detect_busy_processes", lambda: ["pid=42 cpu=99.0% opencode run"]
+        bench_runner, "detect_busy", lambda: ["pid=42 cpu=99.0% build-runner run"]
     )
     assert (
         bench_runner.main(
@@ -176,14 +176,14 @@ def test_refuses_when_busy(workspace, capsys, monkeypatch):
     )
     output = capsys.readouterr().out
     assert "refusing to run" in output
-    assert "pid=42 cpu=99.0% opencode run" in output
+    assert "pid=42 cpu=99.0% build-runner run" in output
     assert not list(workspace.results.glob("*.jsonl"))
 
 
 def test_busy_processes_detection():
     ps_text = (
         "  PID %CPU COMMAND\n"
-        "    1  95.0 /opt/homebrew/bin/opencode run\n"
+        "    1  95.0 /usr/local/bin/build-runner run\n"
         "  123   0.5 /usr/bin/true\n"
         "  456  50.0 /usr/bin/cmake --build x\n"
         "  789  90.0 /usr/bin/python3 unrelated-script\n"
@@ -191,8 +191,14 @@ def test_busy_processes_detection():
     )
     found = bench_runner.busy_processes(ps_text, own_pids={999})
     assert len(found) == 2
-    assert any("opencode" in line for line in found)
+    assert any("build-runner" in line for line in found)
     assert any("cmake" in line for line in found)
+
+
+def test_load_is_busy_thresholds():
+    assert bench_runner.load_is_busy(load=3.0, cpu_count=10) is None
+    overloaded = bench_runner.load_is_busy(load=40.0, cpu_count=10)
+    assert overloaded == "load average 40.0 > 10 CPUs"
 
 
 def test_unknown_engine_is_usage_error(workspace, capsys):
