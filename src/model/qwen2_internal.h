@@ -1,0 +1,43 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
+
+#include "uinfer/model.h"
+
+namespace uinfer::detail {
+
+/// Forward-pass state owned by Qwen2Model: the validated weights, the kernel
+/// table chosen at construction, the worker pool and the RoPE tables. It is
+/// defined in qwen2.cpp and is opaque here.
+///
+/// Tests use BuildForwardState + RunForward directly so they can capture the
+/// residual stream (the model's public forward() does not expose it); the
+/// production forward() path is the same code.
+struct ForwardState;
+
+/// Builds a validated state: checks weight shapes and option ranges, resolves
+/// the backend through kernels_for(), creates a pool of `options.threads`
+/// workers (0 means ThreadPool::default_threads()) and the RoPE tables for
+/// `config.max_pos`.
+std::shared_ptr<ForwardState> BuildForwardState(Weights weights, const LoadOptions& options);
+
+/// Runs the forward pass described by FR-1.8 over `tokens[0..n-1]` at
+/// positions [pos0, pos0+n). When `hidden_states` is not null it is resized
+/// and filled with `[n_layers + 1][n][hidden]` in the Hugging Face
+/// hidden_states layout: the embedding output, the residual stream after each
+/// layer except the last, and the post-final-norm hidden state (the last
+/// entry, matching the tiny fixture's golden_hidden.npy and its
+/// tie_last_hidden_states behaviour).
+void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, KVCache& cache,
+                std::span<float> logits, bool all_logits, std::vector<float>* hidden_states);
+
+/// Accessors for the state's config, kernel table and pool (the same values
+/// Qwen2Model exposes publicly).
+const ModelConfig& ForwardStateConfig(const ForwardState& state);
+const KernelTable& ForwardStateKernels(const ForwardState& state);
+ThreadPool& ForwardStatePool(ForwardState& state);
+
+}  // namespace uinfer::detail
