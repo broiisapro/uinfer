@@ -57,11 +57,15 @@ std::vector<float> RandomVector(size_t n, uint32_t seed, float low = -1.0f, floa
   return values;
 }
 
-// D-WAVE-2.6 scale-aware relative tolerance: |a - b| <= KERNEL_REL_TOL *
+// D-WAVE-2.6 scale-aware relative tolerance: |a - b| <= tol *
 // max(1, sum_k |w_k x_k|). A dot that is small only through cancellation is
 // therefore tested against the magnitude of the terms, not against zero.
 double Tolerance(double magnitude) {
   return uinfer::thresholds::KERNEL_REL_TOL * std::max(1.0, magnitude);
+}
+
+double Int8Tolerance(double magnitude) {
+  return uinfer::thresholds::INT8_KERNEL_REL_TOL * std::max(1.0, magnitude);
 }
 
 const std::vector<std::pair<int, int>>& GemvShapes() {
@@ -80,11 +84,12 @@ const std::vector<std::pair<int, int>>& GemmShapes() {
 }
 
 void ExpectAllNear(const std::vector<float>& got, const std::vector<float>& want,
-                   const std::vector<double>& magnitudes) {
+                   const std::vector<double>& magnitudes, bool int8 = false) {
   ASSERT_EQ(got.size(), want.size());
   ASSERT_EQ(got.size(), magnitudes.size());
   for (size_t i = 0; i < got.size(); ++i) {
-    EXPECT_NEAR(got[i], want[i], Tolerance(magnitudes[i])) << "element " << i;
+    const double tolerance = int8 ? Int8Tolerance(magnitudes[i]) : Tolerance(magnitudes[i]);
+    EXPECT_NEAR(got[i], want[i], tolerance) << "element " << i;
   }
 }
 
@@ -409,9 +414,185 @@ TEST(BackendSelection, NeonIsCompleteAndAutoSelectedOnArm64) {
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Int8 weight-only kernels: q8 rows with per-row f32 scales (W8A32).
+// ---------------------------------------------------------------------------
+
+struct Q8Data {
+  std::vector<int8_t> q;
+  std::vector<float> scale;
+  int rows = 0;
+  int cols = 0;
+  int group = 0;
+
+  uinfer::QMatrix8 view() const {
+    return uinfer::QMatrix8{q.data(), scale.data(), rows, cols, group};
+  }
+};
+
+Q8Data MakeRandomQ8(int rows, int cols, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::uniform_int_distribution<int> qdist(-127, 127);
+  std::uniform_real_distribution<float> sdist(1e-3f, 2.0f);
+  Q8Data data;
+  data.rows = rows;
+  data.cols = cols;
+  data.q.resize(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+  data.scale.resize(static_cast<size_t>(rows));
+  for (int8_t& value : data.q) {
+    value = static_cast<int8_t>(qdist(rng));
+  }
+  for (float& value : data.scale) {
+    value = sdist(rng);
+  }
+  return data;
+}
+
+// The dequantize-then-f32 reference: W[r,j] = q[r,j] * scale[r].
+std::vector<float> DequantizeQ8(const Q8Data& data) {
+  std::vector<float> wd(static_cast<size_t>(data.rows) * static_cast<size_t>(data.cols));
+  for (int r = 0; r < data.rows; ++r) {
+    const float scale = data.scale[static_cast<size_t>(r)];
+    for (int j = 0; j < data.cols; ++j) {
+      wd[static_cast<size_t>(r) * data.cols + j] =
+          static_cast<float>(data.q[static_cast<size_t>(r) * data.cols + j]) * scale;
+    }
+  }
+  return wd;
+}
+
+const std::vector<std::pair<int, int>>& Q8GemvShapes() {
+  static const std::vector<std::pair<int, int>> shapes = {
+      {1, 1},     {1, 15},     {3, 17},     {17, 17},    {64, 64},
+      {896, 896}, {4096, 896}, {896, 4864}, {4864, 896},
+  };
+  return shapes;
+}
+
+const std::vector<std::pair<int, int>>& Q8GemmShapes() {
+  static const std::vector<std::pair<int, int>> shapes = {
+      {1, 1}, {3, 15}, {17, 17}, {896, 896}, {4096, 896}, {896, 4864},
+  };
+  return shapes;
+}
+
+class Int8 : public testing::TestWithParam<BackendCase> {
+ protected:
+  const uinfer::KernelTable& table() const { return GetParam().table(); }
+};
+
+TEST_P(Int8, KernelMatchesDequantRef) {
+  const uinfer::KernelTable& kernel = table();
+  if (kernel.gemv_q8 == nullptr) {
+    GTEST_SKIP() << "gemv_q8 is null for backend " << kernel.name;
+  }
+  const uinfer::KernelTable& ref = uinfer::ref_kernels();
+  uinfer::ThreadPool pool_one(1);
+  uinfer::ThreadPool pool_four(4);
+
+  for (const auto& [rows, cols] : Q8GemvShapes()) {
+    SCOPED_TRACE("rows=" + std::to_string(rows) + " cols=" + std::to_string(cols));
+    const Q8Data data = MakeRandomQ8(rows, cols, 20000u + 131u * rows + cols);
+    const std::vector<float> wd = DequantizeQ8(data);
+    const std::vector<float> x =
+        RandomVector(static_cast<size_t>(cols), 21000u + 131u * rows + cols);
+    const std::vector<float> bias = RandomVector(static_cast<size_t>(rows), 22000u + rows);
+    std::vector<float> expected(static_cast<size_t>(rows));
+    std::vector<float> got_one(static_cast<size_t>(rows));
+    std::vector<float> got_four(static_cast<size_t>(rows));
+    ref.gemv_f32(wd.data(), x.data(), bias.data(), expected.data(), rows, cols, pool_one);
+    const uinfer::QMatrix8 view = data.view();
+    kernel.gemv_q8(view, x.data(), bias.data(), got_one.data(), pool_one);
+    kernel.gemv_q8(view, x.data(), bias.data(), got_four.data(), pool_four);
+
+    EXPECT_EQ(std::memcmp(got_one.data(), got_four.data(), got_one.size() * sizeof(float)), 0)
+        << "result changed with the thread count";
+
+    std::vector<double> magnitudes(static_cast<size_t>(rows), 0.0);
+    for (int r = 0; r < rows; ++r) {
+      for (int j = 0; j < cols; ++j) {
+        magnitudes[static_cast<size_t>(r)] +=
+            std::abs(static_cast<double>(wd[static_cast<size_t>(r) * cols + j]) * x[j]);
+      }
+    }
+    ExpectAllNear(got_one, expected, magnitudes, /*int8=*/true);
+  }
+
+  // group != 0 is rejected before any work happens.
+  {
+    Q8Data data = MakeRandomQ8(17, 17, 23000u);
+    data.group = 8;
+    const std::vector<float> x = RandomVector(17, 23001u);
+    std::vector<float> y(17);
+    const uinfer::QMatrix8 view = data.view();
+    EXPECT_THROW(kernel.gemv_q8(view, x.data(), nullptr, y.data(), pool_one), uinfer::Error);
+  }
+}
+
+TEST_P(Int8, GemmMatchesDequantRef) {
+  const uinfer::KernelTable& kernel = table();
+  if (kernel.gemm_q8 == nullptr) {
+    GTEST_SKIP() << "gemm_q8 is null for backend " << kernel.name;
+  }
+  const uinfer::KernelTable& ref = uinfer::ref_kernels();
+  uinfer::ThreadPool pool_one(1);
+  uinfer::ThreadPool pool_four(4);
+
+  for (const int n : {1, 3}) {
+    for (const auto& [rows, cols] : Q8GemmShapes()) {
+      SCOPED_TRACE("N=" + std::to_string(n) + " rows=" + std::to_string(rows) +
+                   " cols=" + std::to_string(cols));
+      const Q8Data data = MakeRandomQ8(rows, cols, 24000u + 131u * rows + cols + n);
+      const std::vector<float> wd = DequantizeQ8(data);
+      const std::vector<float> x = RandomVector(static_cast<size_t>(n) * static_cast<size_t>(cols),
+                                                25000u + rows + cols + n);
+      const std::vector<float> bias = RandomVector(static_cast<size_t>(rows), 26000u + rows);
+      const size_t output_count = static_cast<size_t>(n) * static_cast<size_t>(rows);
+      std::vector<float> expected(output_count);
+      std::vector<float> got_one(output_count);
+      std::vector<float> got_four(output_count);
+      ref.gemm_f32(x.data(), wd.data(), bias.data(), expected.data(), n, rows, cols, pool_one);
+      const uinfer::QMatrix8 view = data.view();
+      kernel.gemm_q8(x.data(), view, bias.data(), got_one.data(), n, pool_one);
+      kernel.gemm_q8(x.data(), view, bias.data(), got_four.data(), n, pool_four);
+
+      EXPECT_EQ(std::memcmp(got_one.data(), got_four.data(), got_one.size() * sizeof(float)), 0)
+          << "result changed with the thread count";
+
+      std::vector<double> magnitudes(output_count, 0.0);
+      for (int i = 0; i < n; ++i) {
+        for (int r = 0; r < rows; ++r) {
+          double magnitude = 0.0;
+          for (int j = 0; j < cols; ++j) {
+            magnitude += std::abs(static_cast<double>(wd[static_cast<size_t>(r) * cols + j]) *
+                                  x[static_cast<size_t>(i) * cols + j]);
+          }
+          magnitudes[static_cast<size_t>(i) * rows + r] = magnitude;
+        }
+      }
+      ExpectAllNear(got_one, expected, magnitudes, /*int8=*/true);
+    }
+  }
+
+  // group != 0 is rejected before any work happens.
+  {
+    Q8Data data = MakeRandomQ8(17, 17, 27000u);
+    data.group = 8;
+    const std::vector<float> x = RandomVector(17, 27001u);
+    std::vector<float> y(17);
+    const uinfer::QMatrix8 view = data.view();
+    EXPECT_THROW(kernel.gemm_q8(x.data(), view, nullptr, y.data(), 1, pool_one), uinfer::Error);
+  }
+}
+
+std::string BackendCaseName(const testing::TestParamInfo<BackendCase>& info) {
+  return std::string(info.param.name);
+}
+
 INSTANTIATE_TEST_SUITE_P(CompiledBackends, Kernels, testing::ValuesIn(CompiledBackends()),
-                         [](const testing::TestParamInfo<BackendCase>& info) {
-                           return std::string(info.param.name);
-                         });
+                         BackendCaseName);
+
+INSTANTIATE_TEST_SUITE_P(CompiledBackends, Int8, testing::ValuesIn(CompiledBackends()),
+                         BackendCaseName);
 
 }  // namespace
