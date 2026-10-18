@@ -295,6 +295,100 @@ void Axpy(float a, const float* x, float* y, int n) {
   }
 }
 
+// Widens 8 int8 weights to 8 f32 lanes.
+inline __m256 Load8Q8(const int8_t* q) {
+  const __m128i bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q));
+  return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
+}
+
+float DotQ8F32(const int8_t* q, const float* x, int n) {
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  __m256 acc2 = _mm256_setzero_ps();
+  __m256 acc3 = _mm256_setzero_ps();
+  int i = 0;
+  for (; i + 32 <= n; i += 32) {
+    acc0 = _mm256_fmadd_ps(Load8Q8(q + i), _mm256_loadu_ps(x + i), acc0);
+    acc1 = _mm256_fmadd_ps(Load8Q8(q + i + 8), _mm256_loadu_ps(x + i + 8), acc1);
+    acc2 = _mm256_fmadd_ps(Load8Q8(q + i + 16), _mm256_loadu_ps(x + i + 16), acc2);
+    acc3 = _mm256_fmadd_ps(Load8Q8(q + i + 24), _mm256_loadu_ps(x + i + 24), acc3);
+  }
+  for (; i + 8 <= n; i += 8) {
+    acc0 = _mm256_fmadd_ps(Load8Q8(q + i), _mm256_loadu_ps(x + i), acc0);
+  }
+  float sum = HorizontalSum(_mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3)));
+  for (; i < n; ++i) {
+    sum += static_cast<float>(q[i]) * x[i];
+  }
+  return sum;
+}
+
+void GemvQ8(const QMatrix8& w, const float* x, const float* bias, float* y, ThreadPool& pool) {
+  if (w.group != 0) {
+    throw Error("avx2 gemv_q8: group != 0 is not supported (Phase 2), got group=" +
+                std::to_string(w.group));
+  }
+  pool.parallel_for(0, w.rows, kRowGrain, [&](int64_t begin, int64_t end) {
+    for (int64_t r = begin; r < end; ++r) {
+      const float acc = DotQ8F32(w.q + r * w.cols, x, w.cols) * w.scale[r];
+      y[r] = bias != nullptr ? acc + bias[r] : acc;
+    }
+  });
+}
+
+void GemmQ8(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
+            ThreadPool& pool) {
+  if (w.group != 0) {
+    throw Error("avx2 gemm_q8: group != 0 is not supported (Phase 2), got group=" +
+                std::to_string(w.group));
+  }
+  pool.parallel_for(0, w.rows, kRowGrain, [&](int64_t begin, int64_t end) {
+    for (int64_t r = begin; r < end; ++r) {
+      const int8_t* row = w.q + r * w.cols;
+      const float scale = w.scale[r];
+      const float b = bias != nullptr ? bias[r] : 0.0f;
+      int i = 0;
+      for (; i + 4 <= n; i += 4) {
+        const float* x0 = x + static_cast<int64_t>(i) * w.cols;
+        const float* x1 = x0 + w.cols;
+        const float* x2 = x1 + w.cols;
+        const float* x3 = x2 + w.cols;
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps();
+        __m256 acc3 = _mm256_setzero_ps();
+        int j = 0;
+        for (; j + 8 <= w.cols; j += 8) {
+          const __m256 qv = Load8Q8(row + j);
+          acc0 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(x0 + j), acc0);
+          acc1 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(x1 + j), acc1);
+          acc2 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(x2 + j), acc2);
+          acc3 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(x3 + j), acc3);
+        }
+        float s0 = HorizontalSum(acc0);
+        float s1 = HorizontalSum(acc1);
+        float s2 = HorizontalSum(acc2);
+        float s3 = HorizontalSum(acc3);
+        for (; j < w.cols; ++j) {
+          const float qj = static_cast<float>(row[j]);
+          s0 += qj * x0[j];
+          s1 += qj * x1[j];
+          s2 += qj * x2[j];
+          s3 += qj * x3[j];
+        }
+        y[static_cast<int64_t>(i) * w.rows + r] = s0 * scale + b;
+        y[static_cast<int64_t>(i + 1) * w.rows + r] = s1 * scale + b;
+        y[static_cast<int64_t>(i + 2) * w.rows + r] = s2 * scale + b;
+        y[static_cast<int64_t>(i + 3) * w.rows + r] = s3 * scale + b;
+      }
+      for (; i < n; ++i) {
+        const float dot = DotQ8F32(row, x + static_cast<int64_t>(i) * w.cols, w.cols);
+        y[static_cast<int64_t>(i) * w.rows + r] = dot * scale + b;
+      }
+    }
+  });
+}
+
 }  // namespace
 
 const KernelTable& avx2_kernels() {
@@ -302,8 +396,8 @@ const KernelTable& avx2_kernels() {
       .name = "avx2",
       .gemv_f32 = GemvF32,
       .gemm_f32 = GemmF32,
-      .gemv_q8 = nullptr,
-      .gemm_q8 = nullptr,
+      .gemv_q8 = GemvQ8,
+      .gemm_q8 = GemmQ8,
       .rmsnorm = RmsNorm,
       .rope = Rope,
       .softmax = Softmax,
