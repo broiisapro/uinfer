@@ -396,6 +396,26 @@ TEST_P(Kernels, Axpy) {
   }
 }
 
+#if UINFER_HAVE_ACCELERATE
+TEST(AccelerateBackend, CompleteF32TableAndNoQ8Entries) {
+  const uinfer::KernelTable* accelerate = uinfer::kernels_for(uinfer::Backend::Accelerate);
+  ASSERT_NE(accelerate, nullptr) << "macOS always compiles the Accelerate backend";
+  EXPECT_STREQ(accelerate->name, "accelerate");
+  // The kernel table is the gate for `--quant int8 --backend accelerate`: the
+  // q8 entries are null, so int8 callers must reject the combination.
+  EXPECT_EQ(accelerate->gemv_q8, nullptr);
+  EXPECT_EQ(accelerate->gemm_q8, nullptr);
+  EXPECT_NE(accelerate->gemv_f32, nullptr);
+  EXPECT_NE(accelerate->gemm_f32, nullptr);
+  EXPECT_NE(accelerate->rmsnorm, nullptr);
+  EXPECT_NE(accelerate->rope, nullptr);
+  EXPECT_NE(accelerate->softmax, nullptr);
+  EXPECT_NE(accelerate->silu_mul, nullptr);
+  EXPECT_NE(accelerate->dot, nullptr);
+  EXPECT_NE(accelerate->axpy, nullptr);
+}
+#endif
+
 TEST(BackendSelection, NeonIsCompleteAndAutoSelectedOnArm64) {
 #if UINFER_HAVE_NEON
   const uinfer::KernelTable* neon = uinfer::kernels_for(uinfer::Backend::Neon);
