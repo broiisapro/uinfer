@@ -25,6 +25,11 @@ CORRUPTION_FILES = (
     "unknown_dtype.safetensors",
 )
 
+# Matches tests/io/npy_test.cpp: i * 0.25 - 1.5, reshaped [3, 4].
+CANONICAL_F32 = (
+    np.arange(12, dtype=np.float32) * np.float32(0.25) - np.float32(1.5)
+).reshape(3, 4)
+
 
 def test_fixtures_regenerate_byte_identically(tmp_path):
     regenerated = tmp_path / "io"
@@ -65,3 +70,20 @@ def test_bf16_table_is_the_exact_bit_shift():
     assert table.dtype == np.uint32
     assert table.shape == (65536,)
     assert np.array_equal(table, np.arange(65536, dtype=np.uint32) << 16)
+
+
+def test_cpp_written_npy_loads_with_numpy():
+    array = np.load(FIXTURES / "cpp_written_f32.npy")
+    assert array.dtype == np.float32
+    assert array.shape == (3, 4)
+    assert np.array_equal(array, CANONICAL_F32)
+
+
+def test_numpy_written_npy_variants_are_loadable():
+    expected = io_fixtures.numpy_f32_array()
+    assert np.array_equal(np.load(FIXTURES / "numpy_f32.npy"), expected)
+    assert np.array_equal(np.load(FIXTURES / "numpy_f32_v2.npy"), expected)
+    fortran = np.load(FIXTURES / "numpy_fortran.npy")
+    assert fortran.flags.f_contiguous
+    assert np.array_equal(fortran, expected)
+    assert np.load(FIXTURES / "numpy_f64.npy").dtype == np.float64

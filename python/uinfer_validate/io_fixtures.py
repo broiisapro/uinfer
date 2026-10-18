@@ -11,6 +11,13 @@ Outputs (``tests/fixtures/io/`` by default):
   ``huge_header``, ``header_past_eof``, ``malformed_json``, ``unknown_dtype``.
 - ``bf16_all.npy``: uint32 ``[65536]`` produced by NumPy; entry ``i`` is the
   f32 bit pattern that BF16 bit pattern ``i`` must convert to (``i << 16``).
+- ``numpy_f32.npy`` / ``numpy_f32_v2.npy`` / ``numpy_fortran.npy`` /
+  ``numpy_f64.npy`` / ``numpy_be_f32.npy``: NumPy-written ``.npy`` variants
+  for the reader tests.
+
+``cpp_written_f32.npy`` is produced by the engine's ``write_npy_f32`` (see
+``tests/io/npy_test.cpp``, which pins the committed bytes); this generator
+does not write it and ``--check`` ignores it.
 
 Run with ``--check`` to regenerate into a temporary directory and compare
 byte-for-byte with the committed fixtures.
@@ -45,6 +52,11 @@ TENSOR_SPECS = (
     ("scalar.i8", torch.int8, (), -1),
     ("vector.f16", torch.float16, (4,), [0.5, -0.25, 2.0, -4.0]),
 )
+
+
+# Produced by the C++ writer and pinned byte-for-byte by tests/io/npy_test.cpp;
+# the Python generator does not write it and --check ignores it.
+CPP_WRITTEN_FILES = ("cpp_written_f32.npy",)
 
 
 def good_tensors() -> dict[str, torch.Tensor]:
@@ -123,6 +135,11 @@ def _write_malformed_json(path: Path) -> None:
     path.write_bytes(struct.pack("<Q", len(payload)) + payload)
 
 
+def numpy_f32_array() -> np.ndarray:
+    """Exactly representable f32 values readable by both engines."""
+    return np.array([[1.5, -2.0, 3.25], [0.0, 0.5, -8.0]], dtype="<f4")
+
+
 def generate(out_dir: Path) -> None:
     """Write every fixture into ``out_dir`` (created if needed)."""
     out_dir = Path(out_dir)
@@ -139,19 +156,30 @@ def generate(out_dir: Path) -> None:
     table = np.arange(65536, dtype=np.uint32) << 16
     np.save(out_dir / "bf16_all.npy", table.astype("<u4"))
 
+    numpy_f32 = numpy_f32_array()
+    np.save(out_dir / "numpy_f32.npy", numpy_f32)
+    with open(out_dir / "numpy_f32_v2.npy", "wb") as stream:
+        np.lib.format.write_array(stream, numpy_f32, version=(2, 0))
+    np.save(out_dir / "numpy_fortran.npy", np.asfortranarray(numpy_f32))
+    np.save(out_dir / "numpy_f64.npy", numpy_f32.astype("<f8"))
+    np.save(out_dir / "numpy_be_f32.npy", numpy_f32.astype(">f4"))
 
-def compare_directories(expected: Path, actual: Path) -> list[str]:
+
+def compare_directories(
+    expected: Path, actual: Path, ignore: tuple[str, ...] = CPP_WRITTEN_FILES
+) -> list[str]:
     """Return one line per missing, extra or differing file (relative paths)."""
     expected = Path(expected)
     actual = Path(actual)
+    ignored = set(ignore)
     expected_files = {
         path.relative_to(expected).as_posix()
         for path in expected.rglob("*")
         if path.is_file()
-    }
+    } - ignored
     actual_files = {
         path.relative_to(actual).as_posix() for path in actual.rglob("*") if path.is_file()
-    }
+    } - ignored
     differences = [f"missing: {name}" for name in sorted(expected_files - actual_files)]
     differences += [f"extra: {name}" for name in sorted(actual_files - expected_files)]
     for name in sorted(expected_files & actual_files):
