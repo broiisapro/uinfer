@@ -30,7 +30,6 @@ TOKENIZER_PATH = REPO_ROOT / "tests" / "fixtures" / "qwen2.5-tokenizer" / "token
 CONFIG_PATH = FIXTURE_DIR / "tokenizer_config.json"
 GOLDEN_PATH = REPO_ROOT / "tests" / "fixtures" / "chat" / "chat_golden.json"
 
-REPO = "Qwen/Qwen2.5-0.5B-Instruct"
 REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
 TOKENIZER_CONFIG_SHA256 = "5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583"
 
@@ -94,7 +93,7 @@ def build_record() -> dict:
     return {
         "schema": 1,
         "tokenizer": {
-            "repo": REPO,
+            "repo": "Qwen/Qwen2.5-0.5B-Instruct",
             "revision": REVISION,
             "tokenizer_sha256": sha256_file(TOKENIZER_PATH),
             "tokenizer_config_sha256": sha256_file(CONFIG_PATH),
