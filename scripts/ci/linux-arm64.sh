@@ -34,6 +34,9 @@ fi
 CACHE_DIR="${UINFER_FETCHCONTENT_DIR:-$HOME/.cache/uinfer-fetchcontent/docker-$(hostname -s)}"
 mkdir -p "$CACHE_DIR"
 
+CCACHE_HOST_DIR="${UINFER_CCACHE_DIR:-$HOME/.cache/uinfer-ccache/docker-$(hostname -s)}"
+mkdir -p "$CCACHE_HOST_DIR"
+
 # The container shares the runner's CPU budget: one core by default.
 CI_CPUS="${UINFER_CI_CPUS:-1}"
 BUILD_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-1}"
@@ -43,7 +46,9 @@ docker run --rm --platform linux/arm64 \
   --cpus "$CI_CPUS" \
   --volume "$REPO_ROOT":/src:ro \
   --volume "$CACHE_DIR":/fetchcontent \
+  --volume "$CCACHE_HOST_DIR":/ccache \
   --env UINFER_FETCHCONTENT_DIR=/fetchcontent \
+  --env CCACHE_DIR=/ccache \
   --env CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_LEVEL" \
   --env CTEST_PARALLEL_LEVEL="$TEST_LEVEL" \
   "$IMAGE" bash -lc '
@@ -56,4 +61,5 @@ docker run --rm --platform linux/arm64 \
     cmake --preset linux-arm64
     cmake --build --preset linux-arm64
     ctest --preset linux-arm64
+    ccache -s
   '

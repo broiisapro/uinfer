@@ -27,75 +27,122 @@ jobs:
   build-test:
     name: build-test
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Configure runner environment
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
-          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
+          {
+            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
+            echo "CCACHE_DIR=$HOME/.cache/uinfer-ccache/${{ runner.name }}"
+            echo "TMPDIR=${{ runner.temp }}"
+          } >> "$GITHUB_ENV"
       - name: Build and test (release)
         run: bash scripts/ci/build-test.sh
+      - name: Show ccache statistics
+        if: always()
+        run: |
+          if command -v ccache >/dev/null 2>&1; then
+            ccache -s
+          else
+            echo "ccache is not installed"
+          fi
 
   sanitizers:
     name: sanitizers
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Configure runner environment
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
-          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
+          {
+            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
+            echo "CCACHE_DIR=$HOME/.cache/uinfer-ccache/${{ runner.name }}"
+            echo "TMPDIR=${{ runner.temp }}"
+          } >> "$GITHUB_ENV"
       - name: Build and test (ASan + UBSan)
         run: bash scripts/ci/sanitizers.sh
+      - name: Show ccache statistics
+        if: always()
+        run: |
+          if command -v ccache >/dev/null 2>&1; then
+            ccache -s
+          else
+            echo "ccache is not installed"
+          fi
 
   tsan:
     name: tsan
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Configure runner environment
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
-          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
+          {
+            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
+            echo "CCACHE_DIR=$HOME/.cache/uinfer-ccache/${{ runner.name }}"
+            echo "TMPDIR=${{ runner.temp }}"
+          } >> "$GITHUB_ENV"
       - name: Build and test (ThreadSanitizer)
         run: bash scripts/ci/tsan.sh
+      - name: Show ccache statistics
+        if: always()
+        run: |
+          if command -v ccache >/dev/null 2>&1; then
+            ccache -s
+          else
+            echo "ccache is not installed"
+          fi
 
   avx2-x86_64:
     name: avx2-x86_64
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Configure runner environment
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
-          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
+          {
+            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
+            echo "CCACHE_DIR=$HOME/.cache/uinfer-ccache/${{ runner.name }}"
+            echo "TMPDIR=${{ runner.temp }}"
+          } >> "$GITHUB_ENV"
       - name: Cross-build and test x86_64 under Rosetta
         run: bash scripts/ci/avx2-x86_64.sh
+      - name: Show ccache statistics
+        if: always()
+        run: |
+          if command -v ccache >/dev/null 2>&1; then
+            ccache -s
+          else
+            echo "ccache is not installed"
+          fi
 
   linux-arm64:
     name: linux-arm64
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Configure runner environment
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
-          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
+          {
+            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
+            echo "UINFER_CCACHE_DIR=$HOME/.cache/uinfer-ccache/${{ runner.name }}"
+            echo "TMPDIR=${{ runner.temp }}"
+          } >> "$GITHUB_ENV"
       - name: Build and test in arm64 Ubuntu 24.04
         run: bash scripts/ci/linux-arm64.sh
 
@@ -114,8 +161,10 @@ jobs:
       - name: Configure runner environment
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
-          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
+          {
+            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
+            echo "TMPDIR=${{ runner.temp }}"
+          } >> "$GITHUB_ENV"
       - name: Sync and run pytest
         run: bash scripts/ci/python.sh
 
@@ -134,7 +183,9 @@ jobs:
       - name: Configure runner environment
         run: |
           echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}" >> "$GITHUB_ENV"
-          echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
+          {
+            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
+            echo "TMPDIR=${{ runner.temp }}"
+          } >> "$GITHUB_ENV"
       - name: Run lint checks
         run: bash scripts/ci/lint.sh
