@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,6 +40,15 @@ double MaxAbsDiff(const std::vector<float>& actual, const std::vector<float>& ex
                                             static_cast<double>(expected[expected_offset + i])));
   }
   return max_diff;
+}
+
+std::string CaptureErrorMessage(const std::function<void()>& fn) {
+  try {
+    fn();
+  } catch (const uinfer::Error& error) {
+    return error.what();
+  }
+  return {};
 }
 
 struct BackendCase {
@@ -102,6 +113,107 @@ TEST_P(Qwen2, TinyLogitsMatchGolden) {
       "max|golden|=%.3e\n",
       uinfer::backend_name(GetParam().backend), GetParam().threads, max_diff, max_abs_golden);
   EXPECT_LE(max_diff, uinfer::thresholds::TINY_LOGITS_MAX_ABS);
+}
+
+TEST_P(Qwen2, LoadTinyFixtureMatchesGolden) {
+  uinfer::test::TinyFixture fixture = uinfer::test::LoadTinyFixture();
+  const int vocab = fixture.weights.config.vocab;
+  const std::vector<float> golden = uinfer::test::LoadGoldenLogits();
+
+  uinfer::LoadOptions options;
+  options.backend = GetParam().backend;
+  options.threads = GetParam().threads;
+  options.max_seq = 512;
+  std::unique_ptr<uinfer::Qwen2Model> model =
+      uinfer::Qwen2Model::load(uinfer::test::TinyFixturePath(""), options);
+  ASSERT_NE(model, nullptr);
+  EXPECT_EQ(model->pool().size(), GetParam().threads);
+
+  double max_diff = 0.0;
+  for (size_t prompt = 0; prompt < fixture.prompts.size(); ++prompt) {
+    const std::vector<int32_t>& ids = fixture.prompts[prompt];
+    uinfer::KVCache cache(model->config(), 512);
+    std::vector<float> logits(ids.size() * static_cast<size_t>(vocab));
+    model->forward(ids, 0, cache, logits, true);
+    const size_t expected_offset =
+        static_cast<size_t>(fixture.offsets[prompt]) * static_cast<size_t>(vocab);
+    max_diff = std::max(max_diff, MaxAbsDiff(logits, golden, 0, expected_offset, logits.size()));
+  }
+  std::printf("[uinfer] Qwen2.LoadTinyFixtureMatchesGolden backend=%s threads=%d max|delta|=%.3e\n",
+              uinfer::backend_name(GetParam().backend), GetParam().threads, max_diff);
+  EXPECT_LE(max_diff, uinfer::thresholds::TINY_LOGITS_MAX_ABS);
+}
+
+TEST(Qwen2, MissingTensorListed) {
+  const std::filesystem::path dir =
+      std::filesystem::path(UINFER_FIXTURES_DIR) / "model" / "missing-tensor";
+  uinfer::LoadOptions options;
+  options.max_seq = 512;
+  const std::string message = CaptureErrorMessage([&] { uinfer::Qwen2Model::load(dir, options); });
+  ASSERT_FALSE(message.empty());
+  EXPECT_NE(message.find("missing tensors"), std::string::npos) << message;
+  EXPECT_NE(message.find("model.layers.1.mlp.up_proj.weight"), std::string::npos) << message;
+}
+
+TEST(Qwen2, UnexpectedTensorListed) {
+  const std::filesystem::path dir =
+      std::filesystem::path(UINFER_FIXTURES_DIR) / "model" / "unexpected-tensor";
+  uinfer::LoadOptions options;
+  options.max_seq = 512;
+  const std::string message = CaptureErrorMessage([&] { uinfer::Qwen2Model::load(dir, options); });
+  ASSERT_FALSE(message.empty());
+  EXPECT_NE(message.find("unexpected tensors"), std::string::npos) << message;
+  EXPECT_NE(message.find("model.layers.0.extra.weight"), std::string::npos) << message;
+}
+
+TEST(Qwen2, TensorErrorsListEveryNameSorted) {
+  const std::filesystem::path dir =
+      std::filesystem::path(UINFER_FIXTURES_DIR) / "model" / "unexpected-tensor";
+  uinfer::ModelConfig config = uinfer::ModelConfig::from_json(dir / "config.json");
+  config.n_layers = 3;
+  uinfer::SafetensorsFile file = uinfer::SafetensorsFile::open(dir / "model.safetensors");
+  const std::string message =
+      CaptureErrorMessage([&] { uinfer::Weights::from_safetensors(file, config, false); });
+  ASSERT_FALSE(message.empty());
+  EXPECT_NE(message.find("model.layers.2.input_layernorm.weight"), std::string::npos) << message;
+  EXPECT_NE(message.find("model.layers.2.mlp.down_proj.weight"), std::string::npos) << message;
+  EXPECT_NE(message.find("model.layers.0.extra.weight"), std::string::npos) << message;
+  const size_t first = message.find("model.layers.2.input_layernorm.weight");
+  const size_t second = message.find("model.layers.2.mlp.down_proj.weight");
+  EXPECT_LT(first, second) << message;
+}
+
+TEST(Qwen2, LoadRejectsUnavailableBackend) {
+  for (const uinfer::Backend backend :
+       {uinfer::Backend::Neon, uinfer::Backend::Accelerate, uinfer::Backend::Avx2}) {
+    if (uinfer::kernels_for(backend) != nullptr) {
+      continue;
+    }
+    uinfer::LoadOptions options;
+    options.backend = backend;
+    options.max_seq = 512;
+    const std::string message = CaptureErrorMessage(
+        [&] { uinfer::Qwen2Model::load(uinfer::test::TinyFixturePath(""), options); });
+    ASSERT_FALSE(message.empty());
+    EXPECT_NE(message.find(uinfer::backend_name(backend)), std::string::npos) << message;
+    return;
+  }
+  GTEST_SKIP() << "every backend is available in this build";
+}
+
+TEST(Qwen2, LoadRejectsBadOptions) {
+  uinfer::LoadOptions options;
+  options.threads = -1;
+  options.max_seq = 512;
+  EXPECT_THROW(uinfer::Qwen2Model::load(uinfer::test::TinyFixturePath(""), options), uinfer::Error);
+
+  options = uinfer::LoadOptions{};
+  options.max_seq = 0;
+  EXPECT_THROW(uinfer::Qwen2Model::load(uinfer::test::TinyFixturePath(""), options), uinfer::Error);
+
+  options = uinfer::LoadOptions{};
+  EXPECT_THROW(uinfer::Qwen2Model::load(uinfer::test::TinyFixturePath("does-not-exist"), options),
+               uinfer::Error);
 }
 
 TEST(KVCache, IncrementalDecodeMatchesFullSequence) {
