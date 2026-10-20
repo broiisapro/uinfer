@@ -32,7 +32,7 @@ std::vector<float> RandomVector(std::mt19937& gen, size_t n, float lo = -1.0f, f
   return values;
 }
 
-// FR-1.22/D-WAVE-2 tolerance: |actual - expected| <= KERNEL_REL_TOL *
+// FR-1.22 tolerance: |actual - expected| <= KERNEL_REL_TOL *
 // max(1, sum_k |w_k x_k|), with the scale supplied by the caller.
 void ExpectRelative(float actual, float expected, double scale, const std::string& what) {
   EXPECT_NEAR(static_cast<double>(actual), static_cast<double>(expected),

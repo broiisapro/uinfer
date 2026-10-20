@@ -10,7 +10,7 @@
 
 namespace uinfer_test {
 
-/// Private temporary directory for one test run (D-TEST-1): mkdtemp under the
+/// Private temporary directory for one test run: mkdtemp under the
 /// system temp directory with the PID in the name, removed by the destructor.
 class TempDir {
  public:

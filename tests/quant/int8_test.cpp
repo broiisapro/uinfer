@@ -262,7 +262,7 @@ TEST(Int8, QuantizeThroughputSanity) {
   EXPECT_EQ(matrix.scale.size(), static_cast<size_t>(kRows));
 #ifdef NDEBUG
   // Gated on CPU time: several test binaries and CI jobs share this machine,
-  // so wall time is not a stable property (D-TEST-1). On an idle machine the
+  // so wall time is not a stable property. On an idle machine the
   // two are within a few percent of each other.
   EXPECT_LT(cpu_seconds, 2.0);
 #endif

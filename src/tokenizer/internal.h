@@ -12,7 +12,7 @@
 #include <uinfer/tokenizer.h>
 
 // Internal interfaces of the tokenizer module. Not installed; tests include
-// this header directly to unit-test the pieces (D-WAVE-2).
+// this header directly to unit-test the pieces.
 namespace uinfer::tokenizer_detail {
 
 // Fixed GPT-2 byte-to-unicode table. Bytes 33..126, 161..172 and 174..255 map
