@@ -34,10 +34,18 @@ fi
 CACHE_DIR="${UINFER_FETCHCONTENT_DIR:-$HOME/.cache/uinfer-fetchcontent/docker-$(hostname -s)}"
 mkdir -p "$CACHE_DIR"
 
+# The container shares the runner's CPU budget: one core by default.
+CI_CPUS="${UINFER_CI_CPUS:-1}"
+BUILD_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-1}"
+TEST_LEVEL="${CTEST_PARALLEL_LEVEL:-1}"
+
 docker run --rm --platform linux/arm64 \
+  --cpus "$CI_CPUS" \
   --volume "$REPO_ROOT":/src:ro \
   --volume "$CACHE_DIR":/fetchcontent \
   --env UINFER_FETCHCONTENT_DIR=/fetchcontent \
+  --env CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_LEVEL" \
+  --env CTEST_PARALLEL_LEVEL="$TEST_LEVEL" \
   "$IMAGE" bash -lc '
     set -euo pipefail
     mkdir -p /work/src
