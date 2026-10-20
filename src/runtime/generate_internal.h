@@ -44,8 +44,8 @@ struct GenerateResult {
 /// (n > 1 uses the GEMM kernels), then decodes one token per forward pass.
 /// Stops after `max_new_tokens` tokens or when a stop id is sampled. Throws
 /// Error when the prompt is empty, the cache cannot hold the whole run
-/// (prompt plus every token that needs a forward pass), the model rejects a
-/// token, or the cache is not positioned at `pos0 = cache.size()`.
+/// (prompt plus every token that needs a forward pass), or the model rejects
+/// a token. Prefill starts at the current cache boundary.
 GenerateResult Generate(Qwen2Model& model, KVCache& cache, std::span<const int32_t> prompt,
                         const GenerateOptions& options,
                         const std::function<void(int32_t)>& on_token = {});
