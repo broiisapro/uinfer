@@ -40,9 +40,11 @@ struct ChatTurnResult {
 };
 
 /// Prefills `new_ids` at the current KV cache boundary, generates an answer,
-/// then appends `closing_ids` to the cache so the next turn continues a
-/// well-formed ChatML history. When generation ended on the first closing
-/// token it is not fed twice.
+/// then completes the cache for the next turn. The decode loop feeds the
+/// previous token, so the last generated token is not in the cache yet: when it
+/// is not a stop id (the answer hit the token limit) it is fed first, then
+/// `closing_ids`. A stop token that is the first closing id (for example
+/// `<|im_end|>`) is fed once, as part of the closing sequence.
 ChatTurnResult RunChatTurn(Qwen2Model& model, KVCache& cache, std::span<const int32_t> new_ids,
                            std::span<const int32_t> closing_ids, const GenerateOptions& options,
                            const std::function<void(int32_t)>& on_token = {});

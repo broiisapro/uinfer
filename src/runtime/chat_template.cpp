@@ -1,6 +1,6 @@
 #include "chat_internal.h"
 
-#include <cstddef>
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -63,16 +63,20 @@ ChatTurnResult RunChatTurn(Qwen2Model& model, KVCache& cache, std::span<const in
   turn.prefill_tokens = static_cast<int>(new_ids.size());
   turn.generation = Generate(model, cache, new_ids, options, on_token);
 
-  size_t skip = 0;
-  if (!turn.generation.ids.empty() && !closing_ids.empty() &&
-      turn.generation.ids.back() == closing_ids.front()) {
-    skip = 1;
+  const bool last_is_stop = !turn.generation.ids.empty() &&
+                            std::find(options.stop_ids.begin(), options.stop_ids.end(),
+                                      turn.generation.ids.back()) != options.stop_ids.end();
+  std::vector<int32_t> tail;
+  if (!turn.generation.ids.empty() && !last_is_stop) {
+    // The decode loop feeds the previous token, so an answer that hit the
+    // token limit still owns its last token: put it into the cache before the
+    // closing sequence.
+    tail.push_back(turn.generation.ids.back());
   }
-  if (closing_ids.size() > skip) {
-    std::vector<int32_t> remaining(closing_ids.begin() + static_cast<ptrdiff_t>(skip),
-                                   closing_ids.end());
+  tail.insert(tail.end(), closing_ids.begin(), closing_ids.end());
+  if (!tail.empty()) {
     std::vector<float> logits(static_cast<size_t>(model.config().vocab));
-    model.forward(remaining, cache.size(), cache, logits, false);
+    model.forward(tail, cache.size(), cache, logits, false);
   }
   return turn;
 }
