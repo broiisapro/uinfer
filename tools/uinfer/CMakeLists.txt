@@ -1,6 +1,31 @@
 file(GLOB UINFER_CLI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 add_executable(uinfer ${UINFER_CLI_SOURCES})
-target_link_libraries(uinfer PRIVATE uinfer::uinfer)
+# uinfer_runtime (the thread pool) and uinfer_model/uinfer_kernels_* reference
+# each other. ld64 on macOS resolves that in one pass through the umbrella
+# target; GNU ld needs every archive in a rescan group, so there the CLI links
+# the libraries directly.
+if(APPLE)
+  target_link_libraries(uinfer PRIVATE uinfer::uinfer)
+else()
+  set(UINFER_CLI_LIBRARIES
+    uinfer_io
+    uinfer_tokenizer
+    uinfer_kernels_ref
+    uinfer_quant
+    uinfer_model
+    uinfer_runtime)
+  if(UINFER_HAVE_NEON)
+    list(APPEND UINFER_CLI_LIBRARIES uinfer_kernels_neon)
+  endif()
+  if(UINFER_HAVE_ACCELERATE)
+    list(APPEND UINFER_CLI_LIBRARIES uinfer_kernels_accelerate)
+  endif()
+  if(UINFER_HAVE_AVX2)
+    list(APPEND UINFER_CLI_LIBRARIES uinfer_kernels_avx2)
+  endif()
+  target_link_libraries(uinfer PRIVATE
+    "-Wl,--start-group" ${UINFER_CLI_LIBRARIES} "-Wl,--end-group")
+endif()
 uinfer_set_warnings(uinfer)
 
 # The benchmark record names the exact commit the binary was built from. A
