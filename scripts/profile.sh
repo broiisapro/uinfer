@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Profile one uinfer workload and summarize its self time.
 #
-# Usage: scripts/profile.sh <quant> <threads> [--target bench|micro]
+# Usage: scripts/profile.sh <quant> <threads> [--model DIR] [--target bench|micro]
 #
 #   quant     weight format passed to the workload (f32 or int8)
 #   threads   thread count passed to the workload
-#   --target  bench (default): build/release/bin/uinfer bench --tg 256
-#                              --quant <quant> --threads <threads>
+#   --model   model directory for the bench target (default:
+#             $UINFER_MODEL_DIR/Qwen2.5-0.5B)
+#   --target  bench (default): build/release/bin/uinfer bench --model <dir>
+#                              --tg 256 --quant <quant> --threads <threads>
 #             micro:            build/release/bin/uinfer_micro_bench
 #                              --benchmark_filter=gemv_<quant>
 #
@@ -27,7 +29,7 @@ BIN_DIR="$BUILD_DIR/bin"
 PROFILE_DIR="$REPO_ROOT/profiles"
 
 usage() {
-  echo "usage: $0 <quant> <threads> [--target bench|micro]" >&2
+  echo "usage: $0 <quant> <threads> [--model DIR] [--target bench|micro]" >&2
   exit 2
 }
 
@@ -38,8 +40,14 @@ quant="$1"
 threads="$2"
 shift 2
 target="bench"
+model="${UINFER_MODEL_DIR:+$UINFER_MODEL_DIR/Qwen2.5-0.5B}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --model)
+      [ "$#" -ge 2 ] || usage
+      model="$2"
+      shift 2
+      ;;
     --target)
       [ "$#" -ge 2 ] || usage
       target="$2"
@@ -60,8 +68,21 @@ case "$target" in
 esac
 
 if [ "$target" = "bench" ]; then
-  workload=("$BIN_DIR/uinfer" bench --tg 256 --quant "$quant" --threads "$threads")
-  label="uinfer bench --tg 256 --quant $quant --threads $threads"
+  if [ -z "$model" ]; then
+    echo "error: no model directory: pass --model DIR or set UINFER_MODEL_DIR" >&2
+    exit 1
+  fi
+  if [ ! -d "$model" ]; then
+    echo "error: model directory not found: $model" >&2
+    echo "pass --model DIR or set UINFER_MODEL_DIR to the directory containing Qwen2.5-0.5B" >&2
+    exit 1
+  fi
+  if [ ! -f "$model/config.json" ] || [ ! -f "$model/model.safetensors" ]; then
+    echo "error: '$model' is not a model directory (config.json and model.safetensors are required)" >&2
+    exit 1
+  fi
+  workload=("$BIN_DIR/uinfer" bench --model "$model" --tg 256 --quant "$quant" --threads "$threads")
+  label="uinfer bench --model $model --tg 256 --quant $quant --threads $threads"
 else
   workload=("$BIN_DIR/uinfer_micro_bench" "--benchmark_filter=gemv_$quant")
   label="uinfer_micro_bench --benchmark_filter=gemv_$quant"
@@ -70,9 +91,6 @@ fi
 if [ ! -x "${workload[0]}" ]; then
   echo "error: ${workload[0]} is missing or not executable" >&2
   echo "build it first, e.g.: cmake --build --preset release" >&2
-  if [ "$target" = "bench" ]; then
-    echo "note: the bench subcommand exists from Epic 2; use --target micro until then" >&2
-  fi
   exit 1
 fi
 
