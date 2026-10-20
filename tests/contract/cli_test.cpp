@@ -2,6 +2,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -11,6 +13,13 @@
 #include <system_error>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
+#include <uinfer/kernels.h>
+#include <uinfer/npy.h>
+
+#include "../thresholds.h"
+
 #ifdef UINFER_BIN_DIR
 
 namespace {
@@ -18,7 +27,7 @@ namespace {
 // A private temporary directory for one test run: mkdtemp under the system
 // temp directory, with the PID in the name, removed by the destructor.
 // CI jobs and several local worktrees run tests concurrently as one user, so
-// shared fixed file names in the temp directory are never safe (D-TEST-1).
+// shared fixed file names in the temp directory are never safe.
 class TempDir {
  public:
   TempDir() {
@@ -68,27 +77,244 @@ std::string ReadAll(const std::filesystem::path& path) {
   return contents.str();
 }
 
+std::filesystem::path TinyFixtureDir() {
+  return std::filesystem::path(UINFER_FIXTURES_DIR) / "tiny-qwen2";
+}
+
+std::string IdsString(const std::vector<int32_t>& ids) {
+  std::string text;
+  for (size_t index = 0; index < ids.size(); ++index) {
+    if (index > 0) {
+      text += ",";
+    }
+    text += std::to_string(ids[index]);
+  }
+  return text;
+}
+
+double MaxAbsDiff(const std::vector<float>& got, size_t got_offset,
+                  const std::vector<float>& expected, size_t expected_offset, size_t count) {
+  double worst = 0.0;
+  for (size_t index = 0; index < count; ++index) {
+    worst = std::max(worst, std::fabs(static_cast<double>(got[got_offset + index]) -
+                                      static_cast<double>(expected[expected_offset + index])));
+  }
+  return worst;
+}
+
+struct Prompt {
+  std::vector<int32_t> ids;
+  int64_t offset = 0;
+  int64_t length = 0;
+};
+
+Prompt FirstPrompt() {
+  std::ifstream input(TinyFixtureDir() / "golden_ids.json");
+  if (!input) {
+    throw std::runtime_error("cannot open golden_ids.json");
+  }
+  nlohmann::json document;
+  input >> document;
+  const nlohmann::json& prompt = document.at("prompts").at(0);
+  Prompt first;
+  first.ids = prompt.at("ids").get<std::vector<int32_t>>();
+  first.offset = prompt.at("offset").get<int64_t>();
+  first.length = prompt.at("length").get<int64_t>();
+  return first;
+}
+
 }  // namespace
 
-TEST(Contract, CliVersionAndSubcommand) {
+TEST(Cli, Version) {
   const TempDir dir;
-  const std::filesystem::path out = dir.path() / "stdout.txt";
-  const std::filesystem::path err = dir.path() / "stderr.txt";
+  EXPECT_EQ(RunWithOutput("--version", dir.path() / "out", dir.path() / "err"), 0);
+  EXPECT_EQ(ReadAll(dir.path() / "out"), "uinfer 0.1.0\n");
+  EXPECT_EQ(ReadAll(dir.path() / "err"), "");
+}
 
-  EXPECT_EQ(RunWithOutput("--version", out, err), 0);
-  EXPECT_EQ(ReadAll(out), "uinfer 0.1.0\n");
-  EXPECT_EQ(ReadAll(err), "");
+TEST(Cli, MissingCommand) {
+  const TempDir dir;
+  EXPECT_EQ(RunWithOutput("", dir.path() / "out", dir.path() / "err"), 2);
+  EXPECT_EQ(ReadAll(dir.path() / "err"), "uinfer: missing command\n");
+}
 
-  EXPECT_EQ(RunWithOutput("run --prompt hi", out, err), 2);
-  EXPECT_EQ(ReadAll(err), "uinfer: run: not implemented\n");
+TEST(Cli, UnknownCommand) {
+  const TempDir dir;
+  EXPECT_EQ(RunWithOutput("frobnicate", dir.path() / "out", dir.path() / "err"), 2);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("unknown command"), std::string::npos);
+}
 
-  EXPECT_EQ(RunWithOutput("dump-logits --ids 1", out, err), 2);
-  EXPECT_EQ(ReadAll(err), "uinfer: dump-logits: not implemented\n");
+TEST(Cli, HelpIsPerCommand) {
+  const TempDir dir;
+  for (const std::string command : {"run", "chat", "bench", "dump-logits", "ppl", "info"}) {
+    EXPECT_EQ(RunWithOutput(command + " --help", dir.path() / "out", dir.path() / "err"), 0)
+        << command;
+    EXPECT_NE(ReadAll(dir.path() / "out").find("Usage: uinfer " + command), std::string::npos)
+        << command;
+    EXPECT_EQ(ReadAll(dir.path() / "err"), "") << command;
+  }
+  EXPECT_EQ(RunWithOutput("--help", dir.path() / "out", dir.path() / "err"), 0);
+  EXPECT_NE(ReadAll(dir.path() / "out").find("Usage: uinfer"), std::string::npos);
+}
 
-  EXPECT_EQ(RunWithOutput("", out, err), 2);
-  EXPECT_EQ(ReadAll(err), "uinfer: missing command\n");
+TEST(Cli, UnknownFlagsAndBadValuesExitTwo) {
+  const TempDir dir;
+  const std::string tiny = TinyFixtureDir().string();
+  const std::vector<std::string> bad = {
+      "run --frobnicate",
+      "run --model " + tiny + " --ids 1 --backend gpu",
+      "run --model " + tiny + " --ids 1 --quant q4",
+      "run --model " + tiny + " --ids 1 --threads -1",
+      "dump-logits --model " + tiny + " --ids 1,x --out " + (dir.path() / "x.npy").string(),
+      "dump-logits --model " + tiny + " --ids 1 --out " + (dir.path() / "x.npy").string() +
+          " --max-seq 0",
+      "ppl --model " + tiny + " --file " + (dir.path() / "x.txt").string() + " --ctx 1",
+      "info --json --backend ref",
+  };
+  for (const std::string& arguments : bad) {
+    const int code = RunWithOutput(arguments, dir.path() / "out", dir.path() / "err");
+    const std::string error = ReadAll(dir.path() / "err");
+    EXPECT_EQ(code, 2) << arguments << " stderr: " << error;
+    EXPECT_FALSE(error.empty()) << arguments;
+    EXPECT_EQ(ReadAll(dir.path() / "out"), "") << arguments;
+  }
+}
+
+TEST(Cli, InfoJson) {
+  const TempDir dir;
+  ASSERT_EQ(RunWithOutput("info --json", dir.path() / "out", dir.path() / "err"), 0);
+  EXPECT_EQ(ReadAll(dir.path() / "err"), "");
+  const nlohmann::json document = nlohmann::json::parse(ReadAll(dir.path() / "out"));
+  ASSERT_TRUE(document.contains("backends"));
+  ASSERT_TRUE(document.at("backends").is_array());
+  EXPECT_FALSE(document.at("backends").empty());
+  bool has_ref = false;
+  for (const auto& backend : document.at("backends")) {
+    ASSERT_TRUE(backend.is_string());
+    has_ref = has_ref || backend.get<std::string>() == "ref";
+  }
+  EXPECT_TRUE(has_ref);
+  EXPECT_EQ(document.at("version").get<std::string>(), "0.1.0");
+  EXPECT_EQ(document.at("auto_backend").get<std::string>(),
+            std::string(uinfer::backend_name(uinfer::resolve_auto())));
+  EXPECT_FALSE(document.at("cpu").at("brand").get<std::string>().empty());
+  EXPECT_LE(0, document.at("cpu").at("p_cores").get<int>());
+}
+
+TEST(Cli, InfoHumanReadable) {
+  const TempDir dir;
+  ASSERT_EQ(RunWithOutput("info", dir.path() / "out", dir.path() / "err"), 0);
+  const std::string output = ReadAll(dir.path() / "out");
+  EXPECT_NE(output.find("backends:"), std::string::npos);
+  EXPECT_NE(output.find("auto backend:"), std::string::npos);
+  EXPECT_NE(output.find("features:"), std::string::npos);
+}
+
+TEST(Cli, DumpLogitsAllMatchesGolden) {
+  const TempDir dir;
+  const Prompt prompt = FirstPrompt();
+  const std::filesystem::path out = dir.path() / "logits.npy";
+  const std::string arguments = "dump-logits --model " + TinyFixtureDir().string() + " --ids " +
+                                IdsString(prompt.ids) + " --out " + out.string() +
+                                " --all --backend ref --quant f32 --threads 1";
+  ASSERT_EQ(RunWithOutput(arguments, dir.path() / "stdout", dir.path() / "stderr"), 0)
+      << ReadAll(dir.path() / "stderr");
+
+  const uinfer::NpyF32 got = uinfer::read_npy_f32(out);
+  const uinfer::NpyF32 golden = uinfer::read_npy_f32(TinyFixtureDir() / "golden_logits.npy");
+  ASSERT_EQ(got.shape, (std::vector<int64_t>{prompt.length, 512}));
+  ASSERT_EQ(golden.shape.size(), 2u);
+  const size_t count = static_cast<size_t>(prompt.length) * 512;
+  const double worst =
+      MaxAbsDiff(got.data, 0, golden.data, static_cast<size_t>(prompt.offset) * 512, count);
+  EXPECT_LE(worst, uinfer::thresholds::TINY_LOGITS_MAX_ABS);
+}
+
+TEST(Cli, DumpLogitsFinalPositionMatchesLastRow) {
+  const TempDir dir;
+  const Prompt prompt = FirstPrompt();
+  const std::filesystem::path out = dir.path() / "logits.npy";
+  const std::string arguments = "dump-logits --model " + TinyFixtureDir().string() + " --ids " +
+                                IdsString(prompt.ids) + " --out " + out.string() +
+                                " --backend ref --quant f32 --threads 1";
+  ASSERT_EQ(RunWithOutput(arguments, dir.path() / "stdout", dir.path() / "stderr"), 0)
+      << ReadAll(dir.path() / "stderr");
+
+  const uinfer::NpyF32 got = uinfer::read_npy_f32(out);
+  const uinfer::NpyF32 golden = uinfer::read_npy_f32(TinyFixtureDir() / "golden_logits.npy");
+  ASSERT_EQ(got.shape, (std::vector<int64_t>{1, 512}));
+  const size_t offset = static_cast<size_t>(prompt.offset + prompt.length - 1) * 512;
+  EXPECT_LE(MaxAbsDiff(got.data, 0, golden.data, offset, 512),
+            uinfer::thresholds::TINY_LOGITS_MAX_ABS);
+}
+
+TEST(Cli, DumpLogitsHiddenMatchesGolden) {
+  const TempDir dir;
+  const Prompt prompt = FirstPrompt();
+  const std::filesystem::path out = dir.path() / "logits.npy";
+  const std::filesystem::path hidden = dir.path() / "hidden";
+  const std::string arguments = "dump-logits --model " + TinyFixtureDir().string() + " --ids " +
+                                IdsString(prompt.ids) + " --out " + out.string() +
+                                " --all --hidden " + hidden.string() +
+                                " --backend ref --quant f32 --threads 1";
+  ASSERT_EQ(RunWithOutput(arguments, dir.path() / "stdout", dir.path() / "stderr"), 0)
+      << ReadAll(dir.path() / "stderr");
+
+  const uinfer::NpyF32 golden = uinfer::read_npy_f32(TinyFixtureDir() / "golden_hidden.npy");
+  ASSERT_EQ(golden.shape.size(), 3u);
+  const int64_t layers = golden.shape[0];
+  const int64_t positions = golden.shape[1];
+  const int64_t width = golden.shape[2];
+  const size_t count = static_cast<size_t>(prompt.length) * static_cast<size_t>(width);
+  for (const int64_t layer : {int64_t{0}, layers - 1}) {
+    const std::filesystem::path path =
+        hidden / ("hidden_" + (layer < 10 ? std::string("0") : std::string()) +
+                  std::to_string(layer) + ".npy");
+    ASSERT_TRUE(std::filesystem::is_regular_file(path)) << path;
+    const uinfer::NpyF32 got = uinfer::read_npy_f32(path);
+    ASSERT_EQ(got.shape, (std::vector<int64_t>{prompt.length, width})) << path;
+    const size_t offset =
+        static_cast<size_t>(layer * positions + prompt.offset) * static_cast<size_t>(width);
+    EXPECT_LE(MaxAbsDiff(got.data, 0, golden.data, offset, count),
+              uinfer::thresholds::TINY_HIDDEN_MAX_ABS)
+        << "layer " << layer;
+  }
+}
+
+TEST(Cli, PplPrintsFiniteValueAndScoredCount) {
+  const TempDir dir;
+  const std::filesystem::path model = dir.path() / "model";
+  std::filesystem::create_directories(model);
+  std::filesystem::copy_file(TinyFixtureDir() / "config.json", model / "config.json");
+  std::filesystem::copy_file(TinyFixtureDir() / "model.safetensors", model / "model.safetensors");
+  std::filesystem::copy_file(
+      std::filesystem::path(UINFER_FIXTURES_DIR) / "qwen2.5-tokenizer" / "tokenizer.json",
+      model / "tokenizer.json");
+
+  // Every id of this text is below the tiny model's 512-token vocabulary.
+  const std::filesystem::path text = dir.path() / "text.txt";
+  {
+    std::ofstream output(text);
+    output << "a b c d e f g h a b c d e f g h\n";
+  }
+  const std::string arguments = "ppl --model " + model.string() + " --file " + text.string() +
+                                " --ctx 8 --stride 8 --backend ref --quant f32 --threads 1";
+  ASSERT_EQ(RunWithOutput(arguments, dir.path() / "stdout", dir.path() / "stderr"), 0)
+      << ReadAll(dir.path() / "stderr");
+  const std::string output = ReadAll(dir.path() / "stdout");
+  EXPECT_NE(output.find("ppl="), std::string::npos) << output;
+  EXPECT_NE(output.find("n_scored=14"), std::string::npos) << output;
+
+  ASSERT_EQ(RunWithOutput(arguments + " --json", dir.path() / "stdout2", dir.path() / "stderr2"),
+            0);
+  const nlohmann::json document = nlohmann::json::parse(ReadAll(dir.path() / "stdout2"));
+  EXPECT_EQ(document.at("n_scored").get<int>(), 14);
+  const double ppl = document.at("ppl").get<double>();
+  EXPECT_TRUE(std::isfinite(ppl));
+  EXPECT_GT(ppl, 0.0);
+  EXPECT_FALSE(document.contains("top1_vs_f32"));
 }
 
 #else
-TEST(Contract, CliVersionAndSubcommand) { GTEST_SKIP() << "UINFER_BIN_DIR is not defined"; }
+TEST(Cli, BinaryUnavailable) { GTEST_SKIP() << "UINFER_BIN_DIR is not defined"; }
 #endif

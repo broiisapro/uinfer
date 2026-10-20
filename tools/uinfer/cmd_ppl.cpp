@@ -1,0 +1,198 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <memory>
+#include <span>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include <uinfer/error.h>
+#include <uinfer/kv_cache.h>
+#include <uinfer/model.h>
+#include <uinfer/tokenizer.h>
+
+#include "cli.h"
+
+namespace uinfer::cli {
+namespace {
+
+struct Window {
+  int start = 0;
+  int count = 0;
+};
+
+struct Score {
+  double nll_sum = 0.0;
+  int64_t n_scored = 0;
+};
+
+void PrintPplHelp() {
+  std::printf(
+      "Usage: uinfer ppl --model DIR --file FILE [options]\n"
+      "\n"
+      "Reads and tokenizes FILE, cuts non-overlapping --ctx-token windows advanced\n"
+      "by --stride, treats the first token of each window as context only, and\n"
+      "prints exp(mean NLL) using the natural log.\n"
+      "\n"
+      "Options:\n"
+      "  --ctx N          window size in tokens (default: 512)\n"
+      "  --stride N       distance between window starts (default: 512)\n"
+      "  --json           print {\"ppl\": x, \"n_scored\": n} instead of the plain line;\n"
+      "                   with --quant int8 it also adds \"top1_vs_f32\" (percent)\n"
+      "  --backend B      ref, neon, accelerate, avx2 or auto (default: auto)\n"
+      "  --quant Q        f32 or int8 (default: f32)\n"
+      "  --threads K      worker threads, 0 = performance cores (default: 0)\n"
+      "  --max-seq L      KV cache capacity in positions (default: 2048)\n");
+}
+
+std::vector<Window> MakeWindows(int n_tokens, int ctx, int stride) {
+  std::vector<Window> windows;
+  for (int start = 0; start < n_tokens; start += stride) {
+    const int count = std::min(ctx, n_tokens - start);
+    windows.push_back({start, count});
+  }
+  return windows;
+}
+
+std::string ReadFile(const std::string& path) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    throw Error("cannot open perplexity input '" + path + "'");
+  }
+  std::ostringstream contents;
+  contents << input.rdbuf();
+  return contents.str();
+}
+
+int32_t Argmax(std::span<const float> values) {
+  int32_t best = 0;
+  for (size_t index = 1; index < values.size(); ++index) {
+    if (values[index] > values[static_cast<size_t>(best)]) {
+      best = static_cast<int32_t>(index);
+    }
+  }
+  return best;
+}
+
+/// Scores every window with one model. When `top1` is not null it receives the
+/// teacher-forced argmax over all scored positions, in scoring order.
+Score ScoreWindows(Qwen2Model& model, const std::vector<int32_t>& ids,
+                   const std::vector<Window>& windows, int max_seq, std::vector<int32_t>* top1) {
+  const int vocab = model.config().vocab;
+  KVCache cache(model.config(), max_seq);
+  Score score;
+  std::vector<float> logits;
+  for (const Window& window : windows) {
+    if (window.count < 2) {
+      continue;
+    }
+    cache.clear();
+    logits.assign(static_cast<size_t>(window.count) * vocab, 0.0f);
+    model.forward(std::span<const int32_t>(ids.data() + window.start, window.count), 0, cache,
+                  logits, true);
+    for (int position = 1; position < window.count; ++position) {
+      const std::span<const float> row(logits.data() + static_cast<int64_t>(position) * vocab,
+                                       vocab);
+      double maximum = row[0];
+      for (const float value : row) {
+        maximum = std::max(maximum, static_cast<double>(value));
+      }
+      double sum = 0.0;
+      for (const float value : row) {
+        sum += std::exp(static_cast<double>(value) - maximum);
+      }
+      const double log_sum_exp = maximum + std::log(sum);
+      const int32_t target = ids[static_cast<size_t>(window.start + position)];
+      score.nll_sum += log_sum_exp - static_cast<double>(row[static_cast<size_t>(target)]);
+      ++score.n_scored;
+      if (top1 != nullptr) {
+        top1->push_back(Argmax(row));
+      }
+    }
+  }
+  return score;
+}
+
+}  // namespace
+
+int RunPpl(std::span<const std::string> arguments) {
+  const CommandLine command_line(
+      arguments, {"model", "file", "ctx", "stride", "backend", "quant", "threads", "max-seq"},
+      {"json", "help"});
+  if (command_line.Has("help")) {
+    PrintPplHelp();
+    return 0;
+  }
+
+  const ModelOptions options = ParseModelOptions(command_line, true);
+  const std::string file = command_line.Require("file");
+  const int ctx = command_line.Find("ctx").has_value()
+                      ? ParseCount(*command_line.Find("ctx"), "--ctx", 2)
+                      : 512;
+  const int stride = command_line.Find("stride").has_value()
+                         ? ParseCount(*command_line.Find("stride"), "--stride", 1)
+                         : 512;
+  const bool json = command_line.Has("json");
+
+  Tokenizer tokenizer = LoadTokenizer(options);
+  const std::vector<int32_t> ids = tokenizer.encode(ReadFile(file));
+  if (ids.empty()) {
+    throw Error("perplexity input '" + file + "' tokenizes to no tokens");
+  }
+  const std::vector<Window> windows = MakeWindows(static_cast<int>(ids.size()), ctx, stride);
+
+  // int8 with --json also reports teacher-forced top-1 agreement against the
+  // engine's own f32 run. The two models are loaded and scored sequentially so
+  // peak memory stays at one model, not both.
+  std::vector<int32_t> int8_top1;
+  Score int8_score;
+  std::unique_ptr<Qwen2Model> model = LoadModel(options);
+  int8_score =
+      ScoreWindows(*model, ids, windows, options.max_seq,
+                   options.quant == LoadOptions::Quant::Int8 && json ? &int8_top1 : nullptr);
+  std::vector<int32_t> f32_top1;
+  if (options.quant == LoadOptions::Quant::Int8 && json) {
+    model.reset();
+    ModelOptions f32_options = options;
+    f32_options.quant = LoadOptions::Quant::F32;
+    std::unique_ptr<Qwen2Model> f32_model = LoadModel(f32_options);
+    ScoreWindows(*f32_model, ids, windows, options.max_seq, &f32_top1);
+  }
+
+  if (int8_score.n_scored == 0) {
+    throw Error("perplexity input '" + file + "' has no scored tokens for --ctx " +
+                std::to_string(ctx) + " --stride " + std::to_string(stride));
+  }
+  const double ppl = std::exp(int8_score.nll_sum / static_cast<double>(int8_score.n_scored));
+
+  if (!json) {
+    std::printf("ppl=%.6f n_scored=%lld\n", ppl, static_cast<long long>(int8_score.n_scored));
+    return 0;
+  }
+
+  nlohmann::json document;
+  document["ppl"] = ppl;
+  document["n_scored"] = int8_score.n_scored;
+  if (options.quant == LoadOptions::Quant::Int8) {
+    if (int8_top1.size() != f32_top1.size()) {
+      throw Error("internal error: int8 and f32 scored different numbers of positions");
+    }
+    int64_t matches = 0;
+    for (size_t index = 0; index < int8_top1.size(); ++index) {
+      if (int8_top1[index] == f32_top1[index]) {
+        ++matches;
+      }
+    }
+    document["top1_vs_f32"] =
+        100.0 * static_cast<double>(matches) / static_cast<double>(int8_top1.size());
+  }
+  std::printf("%s\n", document.dump().c_str());
+  return 0;
+}
+
+}  // namespace uinfer::cli
