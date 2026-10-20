@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <string>
@@ -33,13 +34,16 @@ struct Score {
 
 void PrintPplHelp() {
   std::printf(
-      "Usage: uinfer ppl --model DIR --file FILE [options]\n"
+      "Usage: uinfer ppl --model DIR (--file FILE | --ids 1,2,3) [options]\n"
       "\n"
-      "Reads and tokenizes FILE, cuts non-overlapping --ctx-token windows advanced\n"
-      "by --stride, treats the first token of each window as context only, and\n"
-      "prints exp(mean NLL) using the natural log.\n"
+      "Cuts non-overlapping --ctx-token windows advanced by --stride. The logits\n"
+      "at window position p predict window token p + 1, so the first token of\n"
+      "each window is context only and the last position is not scored. Prints\n"
+      "exp(mean NLL) using the natural log.\n"
       "\n"
       "Options:\n"
+      "  --file FILE      UTF-8 text to tokenize and score\n"
+      "  --ids 1,2,3      comma-separated token ids to score instead of a file\n"
       "  --ctx N          window size in tokens (default: 512)\n"
       "  --stride N       distance between window starts (default: 512)\n"
       "  --json           print {\"ppl\": x, \"n_scored\": n} instead of the plain line;\n"
@@ -79,8 +83,10 @@ int32_t Argmax(std::span<const float> values) {
   return best;
 }
 
-/// Scores every window with one model. When `top1` is not null it receives the
-/// teacher-forced argmax over all scored positions, in scoring order.
+/// Scores every window with one model. Logits at window position p predict the
+/// token at p + 1, so the first token is context only and the last logits row is
+/// not scored. When `top1` is not null it receives the teacher-forced argmax
+/// over all scored positions, in scoring order.
 Score ScoreWindows(Qwen2Model& model, const std::vector<int32_t>& ids,
                    const std::vector<Window>& windows, int max_seq, std::vector<int32_t>* top1) {
   const int vocab = model.config().vocab;
@@ -95,7 +101,7 @@ Score ScoreWindows(Qwen2Model& model, const std::vector<int32_t>& ids,
     logits.assign(static_cast<size_t>(window.count) * vocab, 0.0f);
     model.forward(std::span<const int32_t>(ids.data() + window.start, window.count), 0, cache,
                   logits, true);
-    for (int position = 1; position < window.count; ++position) {
+    for (int position = 0; position + 1 < window.count; ++position) {
       const std::span<const float> row(logits.data() + static_cast<int64_t>(position) * vocab,
                                        vocab);
       double maximum = row[0];
@@ -107,7 +113,7 @@ Score ScoreWindows(Qwen2Model& model, const std::vector<int32_t>& ids,
         sum += std::exp(static_cast<double>(value) - maximum);
       }
       const double log_sum_exp = maximum + std::log(sum);
-      const int32_t target = ids[static_cast<size_t>(window.start + position)];
+      const int32_t target = ids[static_cast<size_t>(window.start + position + 1)];
       score.nll_sum += log_sum_exp - static_cast<double>(row[static_cast<size_t>(target)]);
       ++score.n_scored;
       if (top1 != nullptr) {
@@ -122,7 +128,8 @@ Score ScoreWindows(Qwen2Model& model, const std::vector<int32_t>& ids,
 
 int RunPpl(std::span<const std::string> arguments) {
   const CommandLine command_line(
-      arguments, {"model", "file", "ctx", "stride", "backend", "quant", "threads", "max-seq"},
+      arguments,
+      {"model", "file", "ids", "ctx", "stride", "backend", "quant", "threads", "max-seq"},
       {"json", "help"});
   if (command_line.Has("help")) {
     PrintPplHelp();
@@ -130,7 +137,11 @@ int RunPpl(std::span<const std::string> arguments) {
   }
 
   const ModelOptions options = ParseModelOptions(command_line, true);
-  const std::string file = command_line.Require("file");
+  const std::optional<std::string> file = command_line.Find("file");
+  const std::optional<std::string> ids_option = command_line.Find("ids");
+  if (file.has_value() == ids_option.has_value()) {
+    throw UsageError("ppl requires exactly one of --file FILE or --ids 1,2,3");
+  }
   const int ctx = command_line.Find("ctx").has_value()
                       ? ParseCount(*command_line.Find("ctx"), "--ctx", 2)
                       : 512;
@@ -139,10 +150,18 @@ int RunPpl(std::span<const std::string> arguments) {
                          : 512;
   const bool json = command_line.Has("json");
 
-  Tokenizer tokenizer = LoadTokenizer(options);
-  const std::vector<int32_t> ids = tokenizer.encode(ReadFile(file));
-  if (ids.empty()) {
-    throw Error("perplexity input '" + file + "' tokenizes to no tokens");
+  std::vector<int32_t> ids;
+  if (ids_option.has_value()) {
+    ids = ParseIds(*ids_option);
+    if (ids.empty()) {
+      throw UsageError("--ids must contain at least one token id");
+    }
+  } else {
+    Tokenizer tokenizer = LoadTokenizer(options);
+    ids = tokenizer.encode(ReadFile(*file));
+    if (ids.empty()) {
+      throw Error("perplexity input '" + *file + "' tokenizes to no tokens");
+    }
   }
   const std::vector<Window> windows = MakeWindows(static_cast<int>(ids.size()), ctx, stride);
 
@@ -165,7 +184,8 @@ int RunPpl(std::span<const std::string> arguments) {
   }
 
   if (int8_score.n_scored == 0) {
-    throw Error("perplexity input '" + file + "' has no scored tokens for --ctx " +
+    const std::string input = file.has_value() ? "'" + *file + "'" : std::string("--ids");
+    throw Error("perplexity input " + input + " has no scored tokens for --ctx " +
                 std::to_string(ctx) + " --stride " + std::to_string(stride));
   }
   const double ppl = std::exp(int8_score.nll_sum / static_cast<double>(int8_score.n_scored));

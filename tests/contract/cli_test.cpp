@@ -150,6 +150,38 @@ std::filesystem::path MakeTinyModelDir(const TempDir& dir, bool with_tokenizer) 
   return model;
 }
 
+// Perplexity computed from the committed golden logits with the same windowing
+// as `uinfer ppl`: the logits at window position p predict token p + 1, so the
+// first token of a window is context only and the last row is not scored.
+double GoldenPerplexity(const std::vector<int32_t>& ids, int64_t golden_offset, int ctx,
+                        int stride) {
+  const uinfer::NpyF32 golden = uinfer::read_npy_f32(TinyFixtureDir() / "golden_logits.npy");
+  const int vocab = static_cast<int>(golden.shape.at(1));
+  double nll = 0.0;
+  int64_t scored = 0;
+  for (int start = 0; start < static_cast<int>(ids.size()); start += stride) {
+    const int count = std::min(ctx, static_cast<int>(ids.size()) - start);
+    if (count < 2) {
+      continue;
+    }
+    for (int position = 0; position + 1 < count; ++position) {
+      const float* row = golden.data.data() + (golden_offset + start + position) * vocab;
+      double maximum = row[0];
+      for (int index = 1; index < vocab; ++index) {
+        maximum = std::max(maximum, static_cast<double>(row[index]));
+      }
+      double sum = 0.0;
+      for (int index = 0; index < vocab; ++index) {
+        sum += std::exp(static_cast<double>(row[index]) - maximum);
+      }
+      nll += maximum + std::log(sum) -
+             static_cast<double>(row[static_cast<size_t>(ids[start + position + 1])]);
+      ++scored;
+    }
+  }
+  return std::exp(nll / static_cast<double>(scored));
+}
+
 }  // namespace
 
 TEST(Cli, Version) {
@@ -196,6 +228,8 @@ TEST(Cli, UnknownFlagsAndBadValuesExitTwo) {
       "dump-logits --model " + tiny + " --ids 1 --out " + (dir.path() / "x.npy").string() +
           " --max-seq 0",
       "ppl --model " + tiny + " --file " + (dir.path() / "x.txt").string() + " --ctx 1",
+      "ppl --model " + tiny,
+      "ppl --model " + tiny + " --file " + (dir.path() / "x.txt").string() + " --ids 1",
       "info --json --backend ref",
   };
   for (const std::string& arguments : bad) {
@@ -334,6 +368,27 @@ TEST(Cli, PplPrintsFiniteValueAndScoredCount) {
   EXPECT_TRUE(std::isfinite(ppl));
   EXPECT_GT(ppl, 0.0);
   EXPECT_FALSE(document.contains("top1_vs_f32"));
+}
+
+TEST(Cli, PplScoresNextTokenFromGoldenLogits) {
+  const TempDir dir;
+  const Prompt prompt = FirstPrompt();
+  ASSERT_EQ(prompt.ids.size(), 16u);
+  ASSERT_EQ(prompt.offset, 0);
+
+  const std::string arguments = "ppl --model " + TinyFixtureDir().string() + " --ids " +
+                                IdsString(prompt.ids) +
+                                " --ctx 16 --stride 16 --backend ref --quant f32 --threads 1"
+                                " --json";
+  ASSERT_EQ(RunWithOutput(arguments, dir.path() / "stdout", dir.path() / "stderr"), 0)
+      << ReadAll(dir.path() / "stderr");
+  const nlohmann::json document = nlohmann::json::parse(ReadAll(dir.path() / "stdout"));
+  EXPECT_EQ(document.at("n_scored").get<int>(), 15);
+
+  const double expected = GoldenPerplexity(prompt.ids, prompt.offset, 16, 16);
+  const double got = document.at("ppl").get<double>();
+  EXPECT_TRUE(std::isfinite(got)) << got;
+  EXPECT_NEAR(got / expected, 1.0, 1e-5) << "uinfer=" << got << " golden=" << expected;
 }
 
 TEST(Cli, RunPromptStreamsText) {
