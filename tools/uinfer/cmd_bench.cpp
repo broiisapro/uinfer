@@ -142,7 +142,7 @@ int RunBench(std::span<const std::string> arguments) {
   for (int index = 0; index < pp; ++index) {
     // A deterministic, in-vocabulary token stream: the throughput does not
     // depend on which valid ids are fed.
-    prompt_ids[static_cast<size_t>(index)] = index % (vocab - 1) + 1;
+    prompt_ids[static_cast<size_t>(index)] = index % vocab;
   }
 
   GenerateOptions generate;
