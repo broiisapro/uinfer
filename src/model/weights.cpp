@@ -169,6 +169,23 @@ std::vector<float> LoadF32(const SafetensorsFile& file, const std::string& name,
   return values;
 }
 
+void LoadMatrix(const SafetensorsFile& file, const std::string& name,
+                const std::vector<int64_t>& shape, bool quantize, std::vector<float>& out,
+                Q8Matrix& qout) {
+  const TensorView& tensor = RequireTensor(file, name, shape);
+  if (!quantize) {
+    LoadF32(tensor, out);
+    return;
+  }
+  if (shape.size() != 2) {
+    throw Error("Weights::from_safetensors: tensor '" + name + "' is not a matrix");
+  }
+  std::vector<float> temporary;
+  LoadF32(tensor, temporary);
+  qout = quantize_rows_q8(temporary.data(), static_cast<int>(shape[0]), static_cast<int>(shape[1]));
+  std::vector<float>().swap(temporary);
+}
+
 Q8Matrix QuantizeVector(std::vector<float>& values, int rows, int cols, const std::string& name) {
   if (static_cast<int64_t>(values.size()) != static_cast<int64_t>(rows) * cols) {
     throw Error("Weights::quantize_q8: " + name + " has " + std::to_string(values.size()) +
@@ -183,9 +200,6 @@ Q8Matrix QuantizeVector(std::vector<float>& values, int rows, int cols, const st
 
 Weights Weights::from_safetensors(const SafetensorsFile& file, const ModelConfig& config,
                                   bool quantize_q8) {
-  if (quantize_q8) {
-    throw Error("not implemented: Weights::from_safetensors with quantize_q8");
-  }
   ValidateConfig(config);
   const ExpectedShapes expected = ExpectedTensorShapes(config);
   CheckTensorSet(file, expected);
@@ -201,28 +215,33 @@ Weights Weights::from_safetensors(const SafetensorsFile& file, const ModelConfig
   if (!config.tied_embeddings) {
     RequireTensor(file, "model.embed_tokens.weight", shape_of("model.embed_tokens.weight"));
   }
-  weights.embed = LoadF32(file, embed_name, shape_of(embed_name));
+  LoadMatrix(file, embed_name, shape_of(embed_name), quantize_q8, weights.embed, weights.q_embed);
   weights.final_norm = LoadF32(file, "model.norm.weight", shape_of("model.norm.weight"));
   weights.layers.resize(static_cast<size_t>(config.n_layers));
   for (int layer = 0; layer < config.n_layers; ++layer) {
     const std::string prefix = "model.layers." + std::to_string(layer) + ".";
     LayerWeights& lw = weights.layers[static_cast<size_t>(layer)];
-    const auto load = [&file, &shape_of](const std::string& name) {
+    const auto load_vector = [&file, &shape_of](const std::string& name) {
       return LoadF32(file, name, shape_of(name));
     };
-    lw.attn_norm = load(prefix + "input_layernorm.weight");
-    lw.wq = load(prefix + "self_attn.q_proj.weight");
-    lw.bq = load(prefix + "self_attn.q_proj.bias");
-    lw.wk = load(prefix + "self_attn.k_proj.weight");
-    lw.bk = load(prefix + "self_attn.k_proj.bias");
-    lw.wv = load(prefix + "self_attn.v_proj.weight");
-    lw.bv = load(prefix + "self_attn.v_proj.bias");
-    lw.wo = load(prefix + "self_attn.o_proj.weight");
-    lw.mlp_norm = load(prefix + "post_attention_layernorm.weight");
-    lw.w_gate = load(prefix + "mlp.gate_proj.weight");
-    lw.w_up = load(prefix + "mlp.up_proj.weight");
-    lw.w_down = load(prefix + "mlp.down_proj.weight");
+    const auto load_matrix = [&file, &shape_of, quantize_q8](
+                                 const std::string& name, std::vector<float>& out, Q8Matrix& qout) {
+      LoadMatrix(file, name, shape_of(name), quantize_q8, out, qout);
+    };
+    lw.attn_norm = load_vector(prefix + "input_layernorm.weight");
+    load_matrix(prefix + "self_attn.q_proj.weight", lw.wq, lw.q_wq);
+    lw.bq = load_vector(prefix + "self_attn.q_proj.bias");
+    load_matrix(prefix + "self_attn.k_proj.weight", lw.wk, lw.q_wk);
+    lw.bk = load_vector(prefix + "self_attn.k_proj.bias");
+    load_matrix(prefix + "self_attn.v_proj.weight", lw.wv, lw.q_wv);
+    lw.bv = load_vector(prefix + "self_attn.v_proj.bias");
+    load_matrix(prefix + "self_attn.o_proj.weight", lw.wo, lw.q_wo);
+    lw.mlp_norm = load_vector(prefix + "post_attention_layernorm.weight");
+    load_matrix(prefix + "mlp.gate_proj.weight", lw.w_gate, lw.q_gate);
+    load_matrix(prefix + "mlp.up_proj.weight", lw.w_up, lw.q_up);
+    load_matrix(prefix + "mlp.down_proj.weight", lw.w_down, lw.q_down);
   }
+  weights.is_q8 = quantize_q8;
   return weights;
 }
 

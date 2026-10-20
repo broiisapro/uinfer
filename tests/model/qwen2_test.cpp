@@ -51,6 +51,15 @@ std::string CaptureErrorMessage(const std::function<void()>& fn) {
   return {};
 }
 
+void ExpectQ8Equal(const uinfer::Q8Matrix& expected, const uinfer::Q8Matrix& actual,
+                   const std::string& name) {
+  EXPECT_EQ(actual.rows, expected.rows) << name;
+  EXPECT_EQ(actual.cols, expected.cols) << name;
+  EXPECT_EQ(actual.group, expected.group) << name;
+  EXPECT_TRUE(actual.scale == expected.scale) << name;
+  EXPECT_TRUE(actual.q == expected.q) << name;
+}
+
 struct BackendCase {
   uinfer::Backend backend;
   int threads;
@@ -214,6 +223,154 @@ TEST(Qwen2, LoadRejectsBadOptions) {
   options = uinfer::LoadOptions{};
   EXPECT_THROW(uinfer::Qwen2Model::load(uinfer::test::TinyFixturePath("does-not-exist"), options),
                uinfer::Error);
+}
+
+TEST(Qwen2, Int8LoadMatchesInMemoryQuantize) {
+  const std::filesystem::path dir = uinfer::test::TinyFixturePath("");
+  uinfer::SafetensorsFile file = uinfer::SafetensorsFile::open(dir / "model.safetensors");
+  const uinfer::ModelConfig config = uinfer::ModelConfig::from_json(dir / "config.json");
+  uinfer::Weights f32 = uinfer::Weights::from_safetensors(file, config, false);
+  uinfer::Weights loaded = uinfer::Weights::from_safetensors(file, config, true);
+  ASSERT_TRUE(loaded.is_q8);
+  ASSERT_TRUE(loaded.embed.empty());
+  ASSERT_TRUE(loaded.layers[0].wq.empty());
+  EXPECT_FALSE(loaded.layers[0].bq.empty());
+  EXPECT_FALSE(loaded.final_norm.empty());
+
+  f32.quantize_q8();
+  ASSERT_TRUE(f32.is_q8);
+  ASSERT_TRUE(f32.embed.empty());
+  ExpectQ8Equal(f32.q_embed, loaded.q_embed, "embed");
+  ASSERT_EQ(f32.layers.size(), loaded.layers.size());
+  for (size_t layer = 0; layer < f32.layers.size(); ++layer) {
+    const std::string prefix = "layer " + std::to_string(layer) + " ";
+    const uinfer::LayerWeights& expected = f32.layers[layer];
+    const uinfer::LayerWeights& actual = loaded.layers[layer];
+    ExpectQ8Equal(expected.q_wq, actual.q_wq, prefix + "q");
+    ExpectQ8Equal(expected.q_wk, actual.q_wk, prefix + "k");
+    ExpectQ8Equal(expected.q_wv, actual.q_wv, prefix + "v");
+    ExpectQ8Equal(expected.q_wo, actual.q_wo, prefix + "o");
+    ExpectQ8Equal(expected.q_gate, actual.q_gate, prefix + "gate");
+    ExpectQ8Equal(expected.q_up, actual.q_up, prefix + "up");
+    ExpectQ8Equal(expected.q_down, actual.q_down, prefix + "down");
+    EXPECT_TRUE(expected.attn_norm == actual.attn_norm) << prefix;
+    EXPECT_TRUE(expected.bq == actual.bq) << prefix;
+  }
+}
+
+TEST(Qwen2, Int8TinyCloseToF32) {
+  const std::filesystem::path dir = uinfer::test::TinyFixturePath("");
+  const uinfer::test::TinyFixture fixture = uinfer::test::LoadTinyFixture();
+  const int vocab = fixture.weights.config.vocab;
+
+  uinfer::LoadOptions f32_options;
+  f32_options.backend = uinfer::Backend::Ref;
+  f32_options.threads = 1;
+  f32_options.max_seq = 512;
+  uinfer::LoadOptions int8_options = f32_options;
+  int8_options.quant = uinfer::LoadOptions::Quant::Int8;
+
+  std::unique_ptr<uinfer::Qwen2Model> f32_model = uinfer::Qwen2Model::load(dir, f32_options);
+  std::unique_ptr<uinfer::Qwen2Model> int8_model = uinfer::Qwen2Model::load(dir, int8_options);
+
+  int64_t agree = 0;
+  int64_t total = 0;
+  double max_diff = 0.0;
+  for (const std::vector<int32_t>& ids : fixture.prompts) {
+    uinfer::KVCache f32_cache(f32_model->config(), 512);
+    uinfer::KVCache int8_cache(int8_model->config(), 512);
+    std::vector<float> f32_logits(ids.size() * static_cast<size_t>(vocab));
+    std::vector<float> int8_logits(ids.size() * static_cast<size_t>(vocab));
+    f32_model->forward(ids, 0, f32_cache, f32_logits, true);
+    int8_model->forward(ids, 0, int8_cache, int8_logits, true);
+    for (size_t position = 0; position < ids.size(); ++position) {
+      const size_t offset = position * static_cast<size_t>(vocab);
+      const auto f32_row = std::span<const float>(f32_logits).subspan(offset, vocab);
+      const auto int8_row = std::span<const float>(int8_logits).subspan(offset, vocab);
+      agree += Argmax(std::vector<float>(f32_row.begin(), f32_row.end())) ==
+               Argmax(std::vector<float>(int8_row.begin(), int8_row.end()));
+      ++total;
+      for (int k = 0; k < vocab; ++k) {
+        max_diff = std::max(max_diff, std::fabs(static_cast<double>(int8_row[k]) -
+                                                static_cast<double>(f32_row[k])));
+      }
+    }
+  }
+  const double agreement = 100.0 * static_cast<double>(agree) / static_cast<double>(total);
+  std::printf("[uinfer] Qwen2.Int8TinyCloseToF32 max|delta|=%.3e top1_vs_f32=%.2f%%\n", max_diff,
+              agreement);
+  EXPECT_GE(agreement, uinfer::thresholds::INT8_TOP1_VS_F32_PCT);
+}
+
+TEST(Qwen2, Int8ForwardSameAcrossBackends) {
+  std::vector<uinfer::Backend> backends{uinfer::Backend::Ref};
+  for (const uinfer::Backend backend : {uinfer::Backend::Neon, uinfer::Backend::Avx2}) {
+    const uinfer::KernelTable* table = uinfer::kernels_for(backend);
+    if (table != nullptr && table->gemv_q8 != nullptr && table->gemm_q8 != nullptr) {
+      backends.push_back(backend);
+    }
+  }
+  if (backends.size() < 2) {
+    GTEST_SKIP() << "no second backend with q8 kernels";
+  }
+
+  const std::filesystem::path dir = uinfer::test::TinyFixturePath("");
+  const uinfer::test::TinyFixture fixture = uinfer::test::LoadTinyFixture();
+  const int vocab = fixture.weights.config.vocab;
+
+  uinfer::LoadOptions reference_options;
+  reference_options.backend = uinfer::Backend::Ref;
+  reference_options.quant = uinfer::LoadOptions::Quant::Int8;
+  reference_options.threads = 1;
+  reference_options.max_seq = 512;
+  std::unique_ptr<uinfer::Qwen2Model> reference = uinfer::Qwen2Model::load(dir, reference_options);
+
+  for (const uinfer::Backend backend : backends) {
+    if (backend == uinfer::Backend::Ref) {
+      continue;
+    }
+    uinfer::LoadOptions options = reference_options;
+    options.backend = backend;
+    std::unique_ptr<uinfer::Qwen2Model> model = uinfer::Qwen2Model::load(dir, options);
+    double max_scaled_diff = 0.0;
+    double worst_abs_diff = 0.0;
+    for (const std::vector<int32_t>& ids : fixture.prompts) {
+      uinfer::KVCache reference_cache(reference->config(), 512);
+      uinfer::KVCache cache(model->config(), 512);
+      std::vector<float> expected(ids.size() * static_cast<size_t>(vocab));
+      std::vector<float> actual(ids.size() * static_cast<size_t>(vocab));
+      reference->forward(ids, 0, reference_cache, expected, true);
+      model->forward(ids, 0, cache, actual, true);
+      for (size_t i = 0; i < expected.size(); ++i) {
+        const double diff =
+            std::fabs(static_cast<double>(actual[i]) - static_cast<double>(expected[i]));
+        const double scale = std::max(1.0, std::fabs(static_cast<double>(expected[i])));
+        max_scaled_diff = std::max(max_scaled_diff, diff / scale);
+        worst_abs_diff = std::max(worst_abs_diff, diff);
+      }
+    }
+    std::printf(
+        "[uinfer] Qwen2.Int8ForwardSameAcrossBackends ref_vs_%s max_abs=%.3e "
+        "max_rel=%.3e\n",
+        uinfer::backend_name(backend), worst_abs_diff, max_scaled_diff);
+    EXPECT_LE(max_scaled_diff, uinfer::thresholds::INT8_KERNEL_REL_TOL);
+  }
+}
+
+TEST(Qwen2, RejectsAccelerateInt8) {
+  const uinfer::KernelTable* accelerate = uinfer::kernels_for(uinfer::Backend::Accelerate);
+  if (accelerate == nullptr || (accelerate->gemv_q8 != nullptr && accelerate->gemm_q8 != nullptr)) {
+    GTEST_SKIP() << "accelerate is unavailable or has q8 kernels";
+  }
+  uinfer::LoadOptions options;
+  options.backend = uinfer::Backend::Accelerate;
+  options.quant = uinfer::LoadOptions::Quant::Int8;
+  options.max_seq = 512;
+  const std::string message = CaptureErrorMessage(
+      [&] { uinfer::Qwen2Model::load(uinfer::test::TinyFixturePath(""), options); });
+  ASSERT_FALSE(message.empty());
+  EXPECT_NE(message.find("accelerate"), std::string::npos) << message;
+  EXPECT_NE(message.find("int8"), std::string::npos) << message;
 }
 
 TEST(KVCache, IncrementalDecodeMatchesFullSequence) {
@@ -417,9 +574,9 @@ TEST(Qwen2, RejectsInvalidWeightsAndOptions) {
   bad.max_seq = 0;
   EXPECT_THROW(uinfer::Qwen2Model::from_weights(fixture.weights, bad), uinfer::Error);
 
-  bad = options;
-  bad.quant = uinfer::LoadOptions::Quant::Int8;
-  EXPECT_THROW(uinfer::Qwen2Model::from_weights(fixture.weights, bad), uinfer::Error);
+  uinfer::LoadOptions int8 = options;
+  int8.quant = uinfer::LoadOptions::Quant::Int8;
+  EXPECT_NE(uinfer::Qwen2Model::from_weights(fixture.weights, int8), nullptr);
 
   uinfer::Weights q8 = fixture.weights;
   q8.is_q8 = true;
