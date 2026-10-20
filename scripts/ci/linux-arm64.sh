@@ -34,7 +34,7 @@ fi
 CACHE_DIR="${UINFER_FETCHCONTENT_DIR:-$HOME/.cache/uinfer-fetchcontent/docker-$(hostname -s)}"
 mkdir -p "$CACHE_DIR"
 
-# The container shares the runner's CPU budget: one core by default. Trigger check, second push.
+# The container shares the runner's CPU budget: one core by default. Trigger check, third push after ready.
 CI_CPUS="${UINFER_CI_CPUS:-1}"
 BUILD_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-1}"
 TEST_LEVEL="${CTEST_PARALLEL_LEVEL:-1}"
