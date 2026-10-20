@@ -3,7 +3,6 @@
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
-#include <limits>
 #include <system_error>
 
 #include <uinfer/error.h>
@@ -77,10 +76,13 @@ CommandLine::CommandLine(std::span<const std::string> arguments,
 
   for (size_t index = 0; index < arguments.size(); ++index) {
     std::string argument = arguments[index];
-    if (!argument.starts_with(kValuePrefix)) {
+    if (argument.starts_with(kValuePrefix)) {
+      argument.erase(0, kValuePrefix.size());
+    } else if (argument.size() > 1 && argument.front() == '-') {
+      argument.erase(0, 1);
+    } else {
       throw UsageError("unexpected argument '" + argument + "'");
     }
-    argument.erase(0, kValuePrefix.size());
     std::string value;
     bool has_inline_value = false;
     const size_t equals = argument.find('=');
