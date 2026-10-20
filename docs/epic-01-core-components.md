@@ -166,8 +166,8 @@ layout `[embed, after each layer except the last, post-final-norm]` (#55).
 
 ### Kernel backends (#47, #50, #64, #68, #69, #70)
 
-All backends share the same frozen `KernelTable` and the row-major `[out, in]` weight layout
-(D-ARCH-2); GEMV and GEMM partition output rows with grain 16 through the `ThreadPool`, and every
+All backends share the same frozen `KernelTable` and the row-major `[out, in]` weight layout;
+GEMV and GEMM partition output rows with grain 16 through the `ThreadPool`, and every
 backend keeps a fixed accumulation order so results are bit-identical for 1 and 4 threads
 (asserted with `memcmp` in the parameterized suites) (#47).
 
@@ -187,7 +187,8 @@ AVX2+FMA implements the same structure with 8-lane accumulators over 32-element 
 a vectorized `exp` (exact `2^n` scaling plus a degree-7 polynomial, about 2 ulp against `std::exp`).
 `gemv_q8`/`gemm_q8` widen via `_mm256_cvtepi8_epi32 → _mm256_cvtepi32_ps`, apply the scale once per
 output row, and reject `group != 0` before partitioning. The backend is compiled with
-`-mavx2 -mfma` and no `-mf16c` (D-ROSETTA-1/2) (#68, #70).
+`-mavx2 -mfma` and no `-mf16c` (Rosetta 2 does not translate F16C, and Phase 1 has no f16 compute)
+(#68, #70).
 
 Accelerate provides the f32 baseline only: `cblas_sgemv`/`cblas_sgemm` (`CblasNoTrans`/`CblasTrans`,
 so no transposed weight materialization), vDSP/vForce for the elementwise kernels, with the two
@@ -256,10 +257,10 @@ For the three committed prompts the real-model run took 9.7 s wall with 2407 MB 
 recorded first greedy tokens 576 / 1350 / 576 with top-2 margins 0.0836 / 0.0064 / 0.0292 (#53).
 `ppl_ref.py` scores the first 8,192 tokens of the committed WikiText-2 excerpt in sixteen
 non-overlapping 512-token windows: **ppl = 20.286722** over 8,176 scored tokens, 12.1 s wall,
-3260 MB peak RSS on this machine (#53). These are correctness references, not benchmark numbers
-(D-12; the real model is loaded one process at a time).
+3260 MB peak RSS on this machine (#53). These are correctness references, not benchmark numbers.
+The real model is loaded one process at a time.
 
-`uinfer-parity` drives the engine only through the CLI contract (D-ARCH-4), which is documented in
+`uinfer-parity` drives the engine only through the CLI contract, which is documented in
 `parity.py` for Epic 02: `dump-logits` (f32 `.npy`, `[1, vocab]` or `[n_positions, vocab]` with
 `--all`, optional per-layer hidden dumps), `ppl` (with `--quant int8 --json` also
 `top1_vs_f32`), `run … --temp 0 --print-ids` (greedy ids), `info --json`, plus the engine's
@@ -350,17 +351,17 @@ iterations completed with all 20 runs green (#44).
 Epic 02 integrates the components through the frozen public headers; no header changed in Epic 01.
 
 - **Loader path.** `SafetensorsFile::open(path)` → `find(name)` views + `bf16_to_f32` +
-  `ModelConfig::from_json` → `Weights` in HF `[out, in]` row-major layout (D-ARCH-2). `Weights`,
+  `ModelConfig::from_json` → `Weights` in HF `[out, in]` row-major layout. `Weights`,
   `Qwen2Model::load` and the int8 load path in `src/model/weights.cpp` are the Epic 02 work; the
   f32 path converts per tensor, the int8 path converts and quantizes one tensor at a time to keep
-  peak RSS bounded (D-ARCH-1). `--quant int8` with the accelerate backend must be rejected (its q8
+  peak RSS bounded. `--quant int8` with the accelerate backend must be rejected (its q8
   entries are null) (#69).
 - **int8 hook.** `quantize_rows_q8` + `Q8Matrix::view()` feed the q8 kernel entries; the tables now
   hold q8 entries for ref, neon and avx2 (`ref` since Epic 0, neon #64, avx2 #70).
 - **Kernels.** `kernels_for(backend)` / `resolve_auto()` select a complete table: ref, neon and
   avx2 have all ten entries; accelerate has eight f32 entries and deliberately null q8 entries
-  (#47, #50, #64, #68, #70, #69). Kernel tolerance semantics are the scale-aware form from
-  D-WAVE-2.6 (#46).
+  (#47, #50, #64, #68, #70, #69). Kernel tolerance semantics are scale-aware:
+  |a − b| ≤ tol · max(1, Σ_k |w_k x_k|) (#46).
 - **Runtime.** `ThreadPool` (grain-16 row partitioning), `Sampler` and the `Rng` reference values
   are ready for the generation loop; OpenMP remains a non-CI comparison build (#51, #57).
 - **Harness CLI contract.** Epic 02's `tools/uinfer` must implement the documented surface:
@@ -392,16 +393,14 @@ Epic 02 integrates the components through the frozen public headers; no header c
   orders the static archives for linux-x64 (the x86_64 counterpart of the neon fix in #60) (#68).
 - **The registry's frozen CPUID check does not inspect XCR0** while `CpuInfo` does; on every target
   built in this epic the two agree, and the nuance is recorded in the `CpuInfo` test (#48).
-- **`decode` follows the issue's rule** (unknown ids throw; invalid units become U+FFFD) where the
-  frozen header's comment says unknown ids are "skipped with the byte fallback"; the header was not
-  edited, and the wording is a candidate for the Epic 02 interface change (#58).
+- **`decode` follows the issue's rule**: unknown ids throw and invalid units become U+FFFD (#58).
 - **`--dump-hidden` is diagnostic, not gating** (#63): no hidden-state threshold exists in
   `thresholds.py`, so the harness reports the first layer whose maximum delta jumps by more than
   10× above 1e-5 and always exits 0 for that check.
 - **`TMPDIR` is exported through `$GITHUB_ENV`** rather than a job-level `env:` block, which cannot
   reference the `runner` context (#44).
 - **`linux-x64` was exercised only as an emulated `--platform linux/amd64` container** for the AVX2
-  q8 correctness sanity (#70); the hosted x86_64 job runs after ship (D-3).
+  q8 correctness sanity (#70); the hosted x86_64 job runs after ship.
 
 ## Known limitations and deferred items
 
@@ -418,9 +417,6 @@ Epic 02 integrates the components through the frozen public headers; no header c
 - Profile traces and exports stay in the gitignored `profiles/`; `--target bench` profiling waits
   for the Epic 02 CLI (#67).
 - The `model-parity` workflow remains manual until the CLI exists (#63).
-- `include/uinfer/threadpool.h` still carries the Epic 0 "serial" phase note (#51), and the
-  tokenizer decode-comment wording noted above (#58) — both belong in the Epic 02 interface change,
-  not in a frozen-header edit.
 - The sampler allocates one small vector per call because the frozen header has no scratch member;
   if Epic 03 profiling shows it matters, a header change is required (#57).
 - No hidden-state parity threshold exists yet; `--dump-hidden` is a diagnostic until one is defined

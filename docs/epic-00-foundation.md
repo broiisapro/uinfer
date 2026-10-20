@@ -42,7 +42,7 @@ work never edits it.
 | `bench/micro/` | `uinfer_micro_bench` (exe) | Google Benchmark microbenchmarks |
 
 Every executable lands in `build/<preset>/bin/`. Each module's `CMakeLists.txt` globs its own
-directory with `file(GLOB ... CONFIGURE_DEPENDS)`, so a later workstream adds source files without
+directory with `file(GLOB ... CONFIGURE_DEPENDS)`, so adding source files does not require
 touching any CMake file. The test helper adds `UINFER_FIXTURES_DIR` (absolute `tests/fixtures`
 path) and `UINFER_BIN_DIR` (the bin directory, used by the CLI contract test) as compile
 definitions.
@@ -198,7 +198,7 @@ file build/x86_64-rosetta/bin/uinfer                                 # Mach-O 64
   `arch -x86_64 ctest` cannot run; ctest only launches the test binaries, and the x86_64 test
   binaries run under Rosetta automatically. The reasoning is recorded in
   `scripts/ci/avx2-x86_64.sh`.
-- **Per-directory `CONFIGURE_DEPENDS` globs** (#9): a workstream adds source files without editing
+- **Per-directory `CONFIGURE_DEPENDS` globs** (#9): adding source files does not require editing
   any CMake file, and the root file never changes.
 - **State declared with the frozen headers** (#11): every class declares the members its final
   implementation needs (pimpl for `SafetensorsFile`, `Tokenizer`, `ThreadPool`, `Qwen2Model`;
@@ -225,10 +225,10 @@ file build/x86_64-rosetta/bin/uinfer                                 # Mach-O 64
 
 The headers in `include/uinfer/` are the contract between modules and are frozen after Epic 0;
 interface changes go through a separate approved interface change. `src/kernels/registry.cpp` is
-pre-wired and is not edited by backend work. `tests/fixtures/` is written per workstream under its
+pre-wired and is not edited by backend work. `tests/fixtures/` is written per module under its
 own subdirectory. The Phase 1 runs consume the following:
 
-| Workstream | Implements (stub files exist today) | Owns |
+| Module group | Implements (stub files exist today) | Owns |
 |---|---|---|
 | Weights I/O | `SafetensorsFile`, `ModelConfig::from_json`, `bf16_to_f32`, `write_npy_f32`, `read_npy_f32` in `src/io/` | `src/io/*`, `tests/io/*` |
 | Tokenizer | `Tokenizer`, `Tokenizer::StreamDecoder` in `src/tokenizer/` | `src/tokenizer/*`, `tests/tokenizer/*`, `python/uinfer_validate/tokenizer_golden.py`, `tests/fixtures/tokenizer/*`, `tests/fixtures/qwen2.5-tokenizer/*` |
@@ -267,12 +267,12 @@ Any later dependency addition is a dedicated change to the lockfile.
 ## Known limitations and deferred items
 
 - The `neon`, `accelerate` and `avx2` tables contain null entries, so `kernels_for()` returns
-  `nullptr` for them; only `ref` is usable until the SIMD workstreams land (#11).
+  `nullptr` for them; only `ref` is usable until the SIMD backends land (#11).
 - Nearly every public function is a stub that throws `not implemented`; `Loader`, tokenizer,
   forward pass, sampler, full thread pool, int8 quantization and the Python harnesses are all
   deferred to Phase 1 work (#11, #8).
 - The Qwen `tokenizer.json` fixture and the tokenizer golden and fuzz corpora are not committed
-  yet; they belong to the tokenizer workstream, and the tiny fixture only needs the C++ side
+  yet; they belong to the tokenizer module, and the tiny fixture only needs the C++ side
   (#10).
 - `CpuInfo::get()` is a stub; until it lands, CPU feature queries are limited to what the registry
   needs for AVX2 selection (#11).

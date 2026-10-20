@@ -1,6 +1,6 @@
 """Correctness harness ``uinfer-parity`` (FR-1.17–1.19, FR-1.21).
 
-The harness drives the engine **only through its CLI contract** (D-ARCH-4) and
+The harness drives the engine **only through its CLI contract** and
 compares against the committed HF fp32 goldens. The contract below is fixed by
 this module; the engine implements it in Epic 2 and every harness test runs
 against a fake engine that implements the same contract.

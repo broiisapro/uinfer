@@ -5,7 +5,7 @@ compile_commands.json
 models/
 third_party_bench/
 profiles/
-# orchestration files and agent worktrees (never committed)
+# local tooling and scratch checkouts (never committed)
 .orchestration/
 .worktrees/
 # local secrets

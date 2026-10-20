@@ -13,7 +13,7 @@
 namespace {
 
 // Unique directory per call so concurrent test runs (agents, CI jobs on the
-// same machine) never share a path (D-TEST-1).
+// same machine) never share a path.
 std::filesystem::path UniqueTempDir() {
   static std::atomic<unsigned> counter{0};
   const auto dir = std::filesystem::temp_directory_path() /

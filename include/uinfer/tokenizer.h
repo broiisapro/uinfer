@@ -21,7 +21,8 @@ namespace uinfer {
 /// pre-tokenization with the Qwen2 pattern (case-insensitive contractions,
 /// `\p{L}+`/`\p{N}` runs, " ?" prefixed punctuation runs, newline runs, and
 /// trailing-whitespace lookahead) implemented as a hand-written matcher; the
-/// byte-level byte-to-unicode mapping from the tokenizer's vocabulary; then
+/// fixed GPT-2 byte-to-unicode table (bytes 33..126, 161..172 and 174..255 map
+/// to themselves; the other 68 map to U+0100..U+0143 in byte order); then
 /// BPE merges by rank. Token ids must equal HF `tokenizers` output exactly.
 ///
 /// Ids are int32 because the Qwen2.5 vocabulary (151,936) exceeds int16.
@@ -45,8 +46,8 @@ class Tokenizer {
 
   /// Inverts encode: byte-level decoding to UTF-8 text. The result equals the
   /// NFC-normalized input for text produced by encode (encode/decode is not
-  /// an exact byte inverse for non-normalized input). Ids without a token
-  /// entry are skipped with the byte fallback of the byte-level decoder.
+  /// an exact byte inverse for non-normalized input). Throws Error when an id
+  /// has no vocabulary entry; invalid UTF-8 byte units become U+FFFD.
   std::string decode(std::span<const int32_t> ids) const;
 
   /// Token id of a special/added token given its exact spelling (for example
