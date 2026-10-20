@@ -25,6 +25,24 @@ void ExpectElements(const std::vector<float>& values, int64_t expected, const st
   }
 }
 
+void ValidateLoadOptions(const LoadOptions& options) {
+  if (options.threads < 0) {
+    throw Error("Qwen2Model: threads must be >= 0, got " + std::to_string(options.threads));
+  }
+  if (options.max_seq < 1) {
+    throw Error("Qwen2Model: max_seq must be >= 1, got " + std::to_string(options.max_seq));
+  }
+}
+
+const KernelTable* RequireKernels(Backend backend) {
+  const KernelTable* kernels = kernels_for(backend);
+  if (kernels == nullptr) {
+    throw Error(std::string("Qwen2Model: backend ") + backend_name(backend) +
+                " is not available in this build");
+  }
+  return kernels;
+}
+
 void ValidateWeights(const Weights& weights) {
   if (weights.is_q8) {
     throw Error("Qwen2Model: int8 weights are not supported yet (Epic 2)");
@@ -108,21 +126,12 @@ struct ForwardState {
 };
 
 std::shared_ptr<ForwardState> BuildForwardState(Weights weights, const LoadOptions& options) {
-  if (options.threads < 0) {
-    throw Error("Qwen2Model: threads must be >= 0, got " + std::to_string(options.threads));
-  }
-  if (options.max_seq < 1) {
-    throw Error("Qwen2Model: max_seq must be >= 1, got " + std::to_string(options.max_seq));
-  }
+  ValidateLoadOptions(options);
   if (options.quant != LoadOptions::Quant::F32) {
     throw Error("Qwen2Model: int8 quantization is not implemented yet (Epic 2)");
   }
   ValidateWeights(weights);
-  const KernelTable* kernels = kernels_for(options.backend);
-  if (kernels == nullptr) {
-    throw Error(std::string("Qwen2Model: backend ") + backend_name(options.backend) +
-                " is not available in this build");
-  }
+  const KernelTable* kernels = RequireKernels(options.backend);
   return std::make_shared<ForwardState>(std::move(weights), kernels, options.threads);
 }
 
@@ -351,8 +360,20 @@ struct Qwen2Model::Impl {
 Qwen2Model::Qwen2Model(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Qwen2Model::~Qwen2Model() = default;
 
-std::unique_ptr<Qwen2Model> Qwen2Model::load(const std::filesystem::path&, const LoadOptions&) {
-  throw Error("not implemented: uinfer::Qwen2Model::load (Epic 2)");
+std::unique_ptr<Qwen2Model> Qwen2Model::load(const std::filesystem::path& dir,
+                                             const LoadOptions& options) {
+  detail::ValidateLoadOptions(options);
+  detail::RequireKernels(options.backend);
+  if (options.quant != LoadOptions::Quant::F32) {
+    throw Error("Qwen2Model: int8 quantization is not implemented yet (Epic 2)");
+  }
+  const ModelConfig config = ModelConfig::from_json(dir / "config.json");
+  Weights weights;
+  {
+    SafetensorsFile file = SafetensorsFile::open(dir / "model.safetensors");
+    weights = Weights::from_safetensors(file, config, false);
+  }
+  return from_weights(std::move(weights), options);
 }
 
 std::unique_ptr<Qwen2Model> Qwen2Model::from_weights(Weights weights, const LoadOptions& options) {
