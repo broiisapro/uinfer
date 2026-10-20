@@ -1,10 +1,20 @@
 name: ci
 
+# Each pull request is built and tested once, when it is marked ready for
+# review. Pushing to a pull request does not start another run. After a fix,
+# push the new commit and explicitly request a fresh run:
+#
+#   gh pr ready <N> --undo && gh pr ready <N>
+#
+# A push after a green run therefore leaves the new head without checks and
+# the pull request cannot merge until the next ready cycle has passed.
+#
+# To run the full suite on a branch on demand, including `main`, use
+# `workflow_dispatch` (Actions > ci > Run workflow).
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
+    types: [ready_for_review]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
