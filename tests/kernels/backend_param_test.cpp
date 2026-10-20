@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <random>
 #include <string>
 #include <utility>
@@ -25,9 +26,8 @@ struct BackendCase {
   const uinfer::KernelTable& (*table)();
 };
 
-// Every backend compiled into this binary. Tables that are still incomplete
-// are exercised entry by entry: a null entry is reported as skipped, not as a
-// failure (D-WAVE-2.2).
+// Every backend compiled into this binary. Every f32 entry is required; the
+// only permitted skips are the documented null q8 entries of accelerate.
 std::vector<BackendCase> CompiledBackends() {
   std::vector<BackendCase> backends{{"ref", &uinfer::ref_kernels}};
 #if UINFER_HAVE_NEON
@@ -57,9 +57,9 @@ std::vector<float> RandomVector(size_t n, uint32_t seed, float low = -1.0f, floa
   return values;
 }
 
-// D-WAVE-2.6 scale-aware relative tolerance: |a - b| <= tol *
-// max(1, sum_k |w_k x_k|). A dot that is small only through cancellation is
-// therefore tested against the magnitude of the terms, not against zero.
+// Scale-aware relative tolerance: |a - b| <= tol * max(1, sum_k |w_k x_k|).
+// A dot that is small only through cancellation is therefore tested against
+// the magnitude of the terms, not against zero.
 double Tolerance(double magnitude) {
   return uinfer::thresholds::KERNEL_REL_TOL * std::max(1.0, magnitude);
 }
@@ -95,9 +95,7 @@ void ExpectAllNear(const std::vector<float>& got, const std::vector<float>& want
 
 TEST_P(Kernels, GemvF32) {
   const uinfer::KernelTable& kernel = table();
-  if (kernel.gemv_f32 == nullptr) {
-    GTEST_SKIP() << "gemv_f32 is null for backend " << kernel.name;
-  }
+  ASSERT_NE(kernel.gemv_f32, nullptr) << "gemv_f32 is null for compiled backend " << kernel.name;
   const uinfer::KernelTable& ref = uinfer::ref_kernels();
   uinfer::ThreadPool pool_one(1);
   uinfer::ThreadPool pool_four(4);
@@ -153,9 +151,7 @@ TEST_P(Kernels, GemvF32) {
 
 TEST_P(Kernels, GemmF32) {
   const uinfer::KernelTable& kernel = table();
-  if (kernel.gemm_f32 == nullptr) {
-    GTEST_SKIP() << "gemm_f32 is null for backend " << kernel.name;
-  }
+  ASSERT_NE(kernel.gemm_f32, nullptr) << "gemm_f32 is null for compiled backend " << kernel.name;
   const uinfer::KernelTable& ref = uinfer::ref_kernels();
   uinfer::ThreadPool pool_one(1);
   uinfer::ThreadPool pool_four(4);
@@ -199,9 +195,7 @@ TEST_P(Kernels, GemmF32) {
 
 TEST_P(Kernels, RmsNorm) {
   const uinfer::KernelTable& kernel = table();
-  if (kernel.rmsnorm == nullptr) {
-    GTEST_SKIP() << "rmsnorm is null for backend " << kernel.name;
-  }
+  ASSERT_NE(kernel.rmsnorm, nullptr) << "rmsnorm is null for compiled backend " << kernel.name;
   const uinfer::KernelTable& ref = uinfer::ref_kernels();
   for (const int n : {1, 3, 15, 16, 17, 64, 896, 4864}) {
     SCOPED_TRACE("n=" + std::to_string(n));
@@ -239,9 +233,7 @@ TEST_P(Kernels, RmsNorm) {
 
 TEST_P(Kernels, Rope) {
   const uinfer::KernelTable& kernel = table();
-  if (kernel.rope == nullptr) {
-    GTEST_SKIP() << "rope is null for backend " << kernel.name;
-  }
+  ASSERT_NE(kernel.rope, nullptr) << "rope is null for compiled backend " << kernel.name;
   const uinfer::KernelTable& ref = uinfer::ref_kernels();
   for (const int n_heads : {1, 2, 14}) {
     for (const int head_dim : {2, 6, 64, 128}) {
@@ -274,9 +266,7 @@ TEST_P(Kernels, Rope) {
 
 TEST_P(Kernels, Softmax) {
   const uinfer::KernelTable& kernel = table();
-  if (kernel.softmax == nullptr) {
-    GTEST_SKIP() << "softmax is null for backend " << kernel.name;
-  }
+  ASSERT_NE(kernel.softmax, nullptr) << "softmax is null for compiled backend " << kernel.name;
   const uinfer::KernelTable& ref = uinfer::ref_kernels();
   for (const int n : {1, 3, 16, 17, 64, 896, 32768}) {
     SCOPED_TRACE("n=" + std::to_string(n));
@@ -312,9 +302,7 @@ TEST_P(Kernels, Softmax) {
 
 TEST_P(Kernels, SiluMul) {
   const uinfer::KernelTable& kernel = table();
-  if (kernel.silu_mul == nullptr) {
-    GTEST_SKIP() << "silu_mul is null for backend " << kernel.name;
-  }
+  ASSERT_NE(kernel.silu_mul, nullptr) << "silu_mul is null for compiled backend " << kernel.name;
   const uinfer::KernelTable& ref = uinfer::ref_kernels();
   for (const int n : {0, 1, 3, 15, 16, 17, 64, 896, 4864}) {
     SCOPED_TRACE("n=" + std::to_string(n));
@@ -342,9 +330,7 @@ TEST_P(Kernels, SiluMul) {
 
 TEST_P(Kernels, Dot) {
   const uinfer::KernelTable& kernel = table();
-  if (kernel.dot == nullptr) {
-    GTEST_SKIP() << "dot is null for backend " << kernel.name;
-  }
+  ASSERT_NE(kernel.dot, nullptr) << "dot is null for compiled backend " << kernel.name;
   const uinfer::KernelTable& ref = uinfer::ref_kernels();
   for (const int n : {0, 1, 3, 15, 16, 17, 64, 896, 4864}) {
     SCOPED_TRACE("n=" + std::to_string(n));
@@ -362,9 +348,7 @@ TEST_P(Kernels, Dot) {
 
 TEST_P(Kernels, Axpy) {
   const uinfer::KernelTable& kernel = table();
-  if (kernel.axpy == nullptr) {
-    GTEST_SKIP() << "axpy is null for backend " << kernel.name;
-  }
+  ASSERT_NE(kernel.axpy, nullptr) << "axpy is null for compiled backend " << kernel.name;
   const uinfer::KernelTable& ref = uinfer::ref_kernels();
   for (const int n : {0, 1, 3, 15, 16, 17, 64, 896}) {
     SCOPED_TRACE("n=" + std::to_string(n));
@@ -504,7 +488,8 @@ class Int8 : public testing::TestWithParam<BackendCase> {
 TEST_P(Int8, KernelMatchesDequantRef) {
   const uinfer::KernelTable& kernel = table();
   if (kernel.gemv_q8 == nullptr) {
-    GTEST_SKIP() << "gemv_q8 is null for backend " << kernel.name;
+    ASSERT_STREQ(kernel.name, "accelerate") << "only the accelerate backend may omit q8 entries";
+    GTEST_SKIP() << "gemv_q8 is null for the documented accelerate backend";
   }
   const uinfer::KernelTable& ref = uinfer::ref_kernels();
   uinfer::ThreadPool pool_one(1);
@@ -552,7 +537,8 @@ TEST_P(Int8, KernelMatchesDequantRef) {
 TEST_P(Int8, GemmMatchesDequantRef) {
   const uinfer::KernelTable& kernel = table();
   if (kernel.gemm_q8 == nullptr) {
-    GTEST_SKIP() << "gemm_q8 is null for backend " << kernel.name;
+    ASSERT_STREQ(kernel.name, "accelerate") << "only the accelerate backend may omit q8 entries";
+    GTEST_SKIP() << "gemm_q8 is null for the documented accelerate backend";
   }
   const uinfer::KernelTable& ref = uinfer::ref_kernels();
   uinfer::ThreadPool pool_one(1);
@@ -603,6 +589,42 @@ TEST_P(Int8, GemmMatchesDequantRef) {
     const uinfer::QMatrix8 view = data.view();
     EXPECT_THROW(kernel.gemm_q8(x.data(), view, nullptr, y.data(), 1, pool_one), uinfer::Error);
   }
+}
+
+TEST(BackendTables, CompleteF32AndDocumentedQ8Skips) {
+  std::vector<std::string> skips;
+  for (const BackendCase& backend : CompiledBackends()) {
+    const uinfer::KernelTable& table = backend.table();
+    EXPECT_NE(table.gemv_f32, nullptr) << table.name;
+    EXPECT_NE(table.gemm_f32, nullptr) << table.name;
+    EXPECT_NE(table.rmsnorm, nullptr) << table.name;
+    EXPECT_NE(table.rope, nullptr) << table.name;
+    EXPECT_NE(table.softmax, nullptr) << table.name;
+    EXPECT_NE(table.silu_mul, nullptr) << table.name;
+    EXPECT_NE(table.dot, nullptr) << table.name;
+    EXPECT_NE(table.axpy, nullptr) << table.name;
+    if (table.gemv_q8 == nullptr) {
+      skips.push_back(std::string(table.name) + ":gemv_q8");
+    }
+    if (table.gemm_q8 == nullptr) {
+      skips.push_back(std::string(table.name) + ":gemm_q8");
+    }
+  }
+
+  std::vector<std::string> expected;
+#if UINFER_HAVE_ACCELERATE
+  expected = {"accelerate:gemv_q8", "accelerate:gemm_q8"};
+#endif
+  std::cout << "kernel entries skipped:";
+  if (skips.empty()) {
+    std::cout << " none";
+  } else {
+    for (const std::string& entry : skips) {
+      std::cout << " " << entry;
+    }
+  }
+  std::cout << "\n";
+  EXPECT_EQ(skips, expected);
 }
 
 std::string BackendCaseName(const testing::TestParamInfo<BackendCase>& info) {
