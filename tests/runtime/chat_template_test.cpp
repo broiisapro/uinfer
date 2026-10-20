@@ -81,6 +81,16 @@ const uinfer::Tokenizer& SharedTokenizer() {
   return tokenizer;
 }
 
+std::vector<int32_t> FirstGoldenPromptIds() {
+  std::ifstream input(FixturePath("tiny-qwen2/golden_ids.json"));
+  if (!input) {
+    throw std::runtime_error("cannot open golden_ids.json");
+  }
+  nlohmann::json document;
+  input >> document;
+  return document.at("prompts").at(0).at("ids").get<std::vector<int32_t>>();
+}
+
 }  // namespace
 
 TEST(Chat, TemplateMatchesHF) {
@@ -115,6 +125,75 @@ TEST(Chat, DefaultSystemPrompt) {
             "<|im_start|>user\nAgain<|im_end|>\n<|im_start|>assistant\n");
 }
 
+TEST(Chat, ClosingTokensFollowTheLastGeneratedToken) {
+  uinfer::LoadOptions load;
+  load.backend = uinfer::Backend::Ref;
+  load.threads = 1;
+  load.max_seq = 512;
+  const std::vector<int32_t> ids = {1, 2, 3, 4};
+  uinfer::GenerateOptions options;
+  options.max_new_tokens = 2;
+  options.sampler = {.temperature = 0.0f, .top_p = 1.0f, .seed = 0};
+
+  std::unique_ptr<uinfer::Qwen2Model> plain_model =
+      uinfer::Qwen2Model::from_weights(LoadTinyWeights(), load);
+  uinfer::KVCache plain_cache(plain_model->config(), 512);
+  const uinfer::ChatTurnResult plain =
+      uinfer::RunChatTurn(*plain_model, plain_cache, ids, {}, options);
+  ASSERT_EQ(plain.generation.ids.size(), 2u);
+  // The stop-limited answer owns its last token, so the cache holds the whole
+  // prompt plus both generated tokens.
+  EXPECT_EQ(plain_cache.size(), static_cast<int>(ids.size() + plain.generation.ids.size()));
+
+  std::unique_ptr<uinfer::Qwen2Model> closed_model =
+      uinfer::Qwen2Model::from_weights(LoadTinyWeights(), load);
+  uinfer::KVCache closed_cache(closed_model->config(), 512);
+  const std::vector<int32_t> closing = {77, 78};
+  const uinfer::ChatTurnResult closed =
+      uinfer::RunChatTurn(*closed_model, closed_cache, ids, closing, options);
+  EXPECT_EQ(closed.generation.ids, plain.generation.ids);
+  EXPECT_EQ(closed_cache.size(), plain_cache.size() + static_cast<int>(closing.size()));
+}
+
+TEST(Chat, StopTokenIsFedOnceAsPartOfTheClosing) {
+  uinfer::LoadOptions load;
+  load.backend = uinfer::Backend::Ref;
+  load.threads = 1;
+  load.max_seq = 512;
+  const std::vector<int32_t> ids = FirstGoldenPromptIds();
+
+  uinfer::GenerateOptions open;
+  open.max_new_tokens = 32;
+  open.sampler = {.temperature = 0.0f, .top_p = 1.0f, .seed = 0};
+  std::unique_ptr<uinfer::Qwen2Model> learned_model =
+      uinfer::Qwen2Model::from_weights(LoadTinyWeights(), load);
+  uinfer::KVCache learned_cache(learned_model->config(), 512);
+  const uinfer::ChatTurnResult learned =
+      uinfer::RunChatTurn(*learned_model, learned_cache, ids, {}, open);
+  ASSERT_EQ(learned.generation.ids.size(), 32u);
+  size_t stop_index = 1;
+  while (stop_index < learned.generation.ids.size() &&
+         learned.generation.ids[stop_index] == learned.generation.ids[0]) {
+    ++stop_index;
+  }
+  ASSERT_LT(stop_index, learned.generation.ids.size());
+  const int32_t stop = learned.generation.ids[stop_index];
+
+  uinfer::GenerateOptions stopped = open;
+  stopped.stop_ids = {stop};
+  std::unique_ptr<uinfer::Qwen2Model> stopped_model =
+      uinfer::Qwen2Model::from_weights(LoadTinyWeights(), load);
+  uinfer::KVCache stopped_cache(stopped_model->config(), 512);
+  const std::vector<int32_t> closing = {stop, 78};
+  const uinfer::ChatTurnResult result =
+      uinfer::RunChatTurn(*stopped_model, stopped_cache, ids, closing, stopped);
+  ASSERT_EQ(result.generation.ids.size(), stop_index + 1);
+  ASSERT_EQ(result.generation.ids.back(), stop);
+  // The tokens before the stop were fed during decode, then the closing
+  // sequence; the stop token itself appears exactly once.
+  EXPECT_EQ(stopped_cache.size(), static_cast<int>(ids.size() + stop_index + closing.size()));
+}
+
 TEST(Chat, MultiTurnReusesKv) {
   uinfer::LoadOptions load;
   load.backend = uinfer::Backend::Ref;
@@ -135,7 +214,7 @@ TEST(Chat, MultiTurnReusesKv) {
       uinfer::RunChatTurn(*model, cache, first_ids, closing, options);
   EXPECT_EQ(first.prefill_tokens, 4);
   EXPECT_EQ(first.generation.prompt_tokens, 4);
-  const int after_first = static_cast<int>(first_ids.size() + first.generation.ids.size() - 1);
+  const int after_first = static_cast<int>(first_ids.size() + first.generation.ids.size());
   EXPECT_EQ(cache.size(), after_first);
 
   const uinfer::ChatTurnResult second =
@@ -143,5 +222,5 @@ TEST(Chat, MultiTurnReusesKv) {
   EXPECT_EQ(second.prefill_tokens, 2);
   EXPECT_EQ(second.generation.prompt_tokens, 2);
   EXPECT_EQ(cache.size(),
-            after_first + static_cast<int>(second_ids.size() + second.generation.ids.size() - 1));
+            after_first + static_cast<int>(second_ids.size() + second.generation.ids.size()));
 }
