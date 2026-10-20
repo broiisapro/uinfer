@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -121,6 +122,16 @@ Prompt FirstPrompt() {
   first.offset = prompt.at("offset").get<int64_t>();
   first.length = prompt.at("length").get<int64_t>();
   return first;
+}
+
+std::vector<int32_t> FirstPromptGreedy() {
+  std::ifstream input(TinyFixtureDir() / "golden_ids.json");
+  if (!input) {
+    throw std::runtime_error("cannot open golden_ids.json");
+  }
+  nlohmann::json document;
+  input >> document;
+  return document.at("prompts").at(0).at("greedy32").get<std::vector<int32_t>>();
 }
 
 }  // namespace
@@ -313,6 +324,24 @@ TEST(Cli, PplPrintsFiniteValueAndScoredCount) {
   EXPECT_TRUE(std::isfinite(ppl));
   EXPECT_GT(ppl, 0.0);
   EXPECT_FALSE(document.contains("top1_vs_f32"));
+}
+
+TEST(Cli, RunPrintIdsAndSummaryLine) {
+  const TempDir dir;
+  const Prompt prompt = FirstPrompt();
+  const std::vector<int32_t> greedy = FirstPromptGreedy();
+  const std::string arguments = "run --model " + TinyFixtureDir().string() + " --ids " +
+                                IdsString(prompt.ids) +
+                                " -n 4 --temp 0 --print-ids --backend ref --quant f32 --threads 1";
+  ASSERT_EQ(RunWithOutput(arguments, dir.path() / "stdout", dir.path() / "stderr"), 0)
+      << ReadAll(dir.path() / "stderr");
+  EXPECT_EQ(ReadAll(dir.path() / "stdout"),
+            IdsString(std::vector<int32_t>(greedy.begin(), greedy.begin() + 4)) + "\n");
+
+  const std::string error = ReadAll(dir.path() / "stderr");
+  const std::regex pattern(
+      R"(^\[uinfer\] prompt=16 tok \(\d+\.\d tok/s\) gen=4 tok \(\d+\.\d tok/s\) backend=ref quant=f32 threads=1\n$)");
+  EXPECT_TRUE(std::regex_match(error, pattern)) << error;
 }
 
 #else
