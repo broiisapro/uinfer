@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,6 +27,19 @@ void ExpectOpenError(const char* file, std::initializer_list<const char*> needle
     const std::string message = error.what();
     for (const char* needle : needles) {
       EXPECT_NE(message.find(needle), std::string::npos) << file << ": " << message;
+    }
+  }
+}
+
+template <typename Callable>
+void ExpectReadError(Callable&& call, std::initializer_list<const char*> needles) {
+  try {
+    call();
+    FAIL() << "expected uinfer::Error";
+  } catch (const uinfer::Error& error) {
+    const std::string message = error.what();
+    for (const char* needle : needles) {
+      EXPECT_NE(message.find(needle), std::string::npos) << message;
     }
   }
 }
@@ -152,6 +166,60 @@ TEST(Safetensors, MetadataRoundTrip) {
   ASSERT_EQ(metadata.count("producer"), 1u);
   EXPECT_EQ(metadata.at("producer"), "io_fixtures.py");
   EXPECT_EQ(file.find("__metadata__"), nullptr);
+}
+
+TEST(Safetensors, ReadTensorIntoMatchesTheMapping) {
+  const uinfer::SafetensorsFile file = uinfer::SafetensorsFile::open(Fixture("good.safetensors"));
+  for (const std::string& name : file.names()) {
+    const uinfer::TensorView* view = file.find(name);
+    ASSERT_NE(view, nullptr);
+    std::vector<std::byte> copied(view->nbytes + 4, std::byte{0xAB});
+    file.read_tensor_into(name, copied.data());
+    EXPECT_EQ(std::memcmp(copied.data(), view->data, view->nbytes), 0) << name;
+    // The read stops after the tensor's bytes and leaves the tail untouched.
+    EXPECT_EQ(copied[view->nbytes], std::byte{0xAB}) << name;
+  }
+}
+
+TEST(Safetensors, ReadTensorRangeCopiesTheRequestedSlice) {
+  const uinfer::SafetensorsFile file = uinfer::SafetensorsFile::open(Fixture("good.safetensors"));
+  const uinfer::TensorView* bf16 = file.find("matrix.bf16");
+  ASSERT_NE(bf16, nullptr);
+  ASSERT_EQ(bf16->nbytes, 12u);
+  const auto* values = reinterpret_cast<const uint16_t*>(bf16->data);
+
+  std::vector<uint16_t> middle(4, 0xFFFF);
+  file.read_tensor_range("matrix.bf16", 4, middle.data(), 8);
+  EXPECT_EQ(middle[0], values[2]);
+  EXPECT_EQ(middle[1], values[3]);
+  EXPECT_EQ(middle[2], values[4]);
+  EXPECT_EQ(middle[3], values[5]);
+
+  // A zero-length read at the end of the tensor is a no-op.
+  file.read_tensor_range("matrix.bf16", bf16->nbytes, nullptr, 0);
+
+  // Reading through the new API does not disturb the mapped bytes.
+  EXPECT_EQ(reinterpret_cast<const uint16_t*>(bf16->data)[0], values[0]);
+}
+
+TEST(Safetensors, ReadTensorRejectsBadRequests) {
+  const uinfer::SafetensorsFile file = uinfer::SafetensorsFile::open(Fixture("good.safetensors"));
+  std::byte byte = std::byte{0};
+
+  ExpectReadError([&] { file.read_tensor_into("no.such.tensor", &byte); },
+                  {"no.such.tensor", "no such tensor"});
+  ExpectReadError([&] { file.read_tensor_range("no.such.tensor", 0, &byte, 1); },
+                  {"no.such.tensor", "no such tensor"});
+  // matrix.f32 is 16 bytes: a 12..20 range is past the end.
+  ExpectReadError([&] { file.read_tensor_range("matrix.f32", 12, &byte, 8); },
+                  {"matrix.f32", "exceeds", "16 bytes"});
+  ExpectReadError([&] { file.read_tensor_range("matrix.f32", 17, &byte, 0); },
+                  {"matrix.f32", "exceeds"});
+  ExpectReadError(
+      [&] { file.read_tensor_range("matrix.f32", std::numeric_limits<uint64_t>::max(), &byte, 8); },
+      {"matrix.f32", "exceeds"});
+  ExpectReadError([&] { file.read_tensor_range("matrix.f32", 0, nullptr, 4); },
+                  {"matrix.f32", "destination is null"});
 }
 
 TEST(Safetensors, MoveKeepsViewsValidUntilDestroyed) {
