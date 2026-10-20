@@ -1,8 +1,10 @@
 #include <uinfer/model.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -144,46 +146,121 @@ const TensorView& RequireTensor(const SafetensorsFile& file, const std::string& 
   return *tensor;
 }
 
-void LoadF32(const TensorView& tensor, std::vector<float>& out) {
-  const int64_t count = tensor.numel();
-  out.resize(static_cast<size_t>(count));
-  if (tensor.dtype == DType::F32) {
-    std::memcpy(out.data(), tensor.data, tensor.nbytes);
-    return;
-  }
-  if (tensor.dtype == DType::BF16) {
-    if (count > 0) {
-      bf16_to_f32(reinterpret_cast<const uint16_t*>(tensor.data), out.data(),
-                  static_cast<size_t>(count));
-    }
-    return;
-  }
+// Source bytes copied per read. Every tensor is walked in blocks of this size,
+// so the file's bytes resident at any moment stay bounded by one block instead
+// of by the whole checkpoint mapping.
+constexpr size_t kSourceBlockBytes = 4u * 1024 * 1024;
+
+// Reusable staging buffers for source bytes and their f32 conversion; one
+// instance serves a whole load so the buffers are allocated once.
+struct SourceBuffer {
+  std::vector<std::byte> bytes;
+  std::vector<float> block;
+};
+
+[[noreturn]] void ThrowUnsupportedDtype(const TensorView& tensor) {
   throw Error("Weights::from_safetensors: tensor '" + tensor.name + "' has unsupported dtype " +
               DTypeName(tensor.dtype) + " (expected BF16 or F32)");
 }
 
+// Copies `count` elements of `tensor`, starting at element `first`, converted
+// to f32, into `dst`. Source bytes pass through `scratch` one block at a time.
+void ReadF32Elements(const SafetensorsFile& file, const TensorView& tensor, size_t first,
+                     size_t count, float* dst, SourceBuffer& scratch) {
+  if (tensor.dtype != DType::F32 && tensor.dtype != DType::BF16) {
+    ThrowUnsupportedDtype(tensor);
+  }
+  if (count == 0) {
+    return;
+  }
+  const size_t element_size = dtype_size(tensor.dtype);
+  size_t block_elements = kSourceBlockBytes / element_size;
+  if (block_elements == 0) {
+    block_elements = 1;
+  }
+  if (block_elements > count) {
+    block_elements = count;
+  }
+  scratch.bytes.resize(block_elements * element_size);
+
+  for (size_t done = 0; done < count; done += block_elements) {
+    const size_t batch = std::min(block_elements, count - done);
+    const size_t batch_bytes = batch * element_size;
+    file.read_tensor_range(tensor.name, static_cast<uint64_t>(first + done) * element_size,
+                           scratch.bytes.data(), batch_bytes);
+    if (tensor.dtype == DType::F32) {
+      std::memcpy(dst + done, scratch.bytes.data(), batch_bytes);
+    } else {
+      bf16_to_f32(reinterpret_cast<const uint16_t*>(scratch.bytes.data()), dst + done, batch);
+    }
+  }
+}
+
+void LoadF32(const SafetensorsFile& file, const TensorView& tensor, std::vector<float>& out,
+             SourceBuffer& scratch) {
+  out.resize(static_cast<size_t>(tensor.numel()));
+  ReadF32Elements(file, tensor, 0, static_cast<size_t>(tensor.numel()), out.data(), scratch);
+}
+
 std::vector<float> LoadF32(const SafetensorsFile& file, const std::string& name,
-                           const std::vector<int64_t>& shape) {
+                           const std::vector<int64_t>& shape, SourceBuffer& scratch) {
   std::vector<float> values;
-  LoadF32(RequireTensor(file, name, shape), values);
+  LoadF32(file, RequireTensor(file, name, shape), values, scratch);
   return values;
+}
+
+void LoadMatrixQ8(const SafetensorsFile& file, const TensorView& tensor, int rows, int cols,
+                  Q8Matrix& out, SourceBuffer& scratch) {
+  if (tensor.dtype != DType::F32 && tensor.dtype != DType::BF16) {
+    ThrowUnsupportedDtype(tensor);
+  }
+  const size_t element_size = dtype_size(tensor.dtype);
+  const size_t bytes_per_row = std::max<size_t>(static_cast<size_t>(cols) * element_size, 1);
+  size_t block_rows = kSourceBlockBytes / bytes_per_row;
+  if (block_rows == 0) {
+    block_rows = 1;
+  }
+
+  Q8Matrix matrix;
+  matrix.rows = rows;
+  matrix.cols = cols;
+  matrix.group = 0;
+  matrix.q.assign(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0);
+  matrix.scale.assign(static_cast<size_t>(rows), 0.0f);
+
+  // Convert and quantize row blocks straight from the source. quantize_rows_q8
+  // derives one scale per row and codes each row independently, so splitting
+  // the matrix gives bit-identical codes and scales to quantizing it whole.
+  std::vector<float>& block = scratch.block;
+  for (size_t first = 0; first < static_cast<size_t>(rows); first += block_rows) {
+    const size_t batch = std::min(block_rows, static_cast<size_t>(rows) - first);
+    const size_t batch_elements = batch * static_cast<size_t>(cols);
+    block.resize(batch_elements);
+    ReadF32Elements(file, tensor, first * static_cast<size_t>(cols), batch_elements, block.data(),
+                    scratch);
+    const Q8Matrix quantized = quantize_rows_q8(block.data(), static_cast<int>(batch), cols);
+    std::copy(quantized.q.begin(), quantized.q.end(), matrix.q.begin() + first * cols);
+    std::copy(quantized.scale.begin(), quantized.scale.end(), matrix.scale.begin() + first);
+  }
+  out = std::move(matrix);
 }
 
 void LoadMatrix(const SafetensorsFile& file, const std::string& name,
                 const std::vector<int64_t>& shape, bool quantize, std::vector<float>& out,
-                Q8Matrix& qout) {
+                Q8Matrix& qout, SourceBuffer& scratch) {
   const TensorView& tensor = RequireTensor(file, name, shape);
   if (!quantize) {
-    LoadF32(tensor, out);
+    LoadF32(file, tensor, out, scratch);
     return;
   }
   if (shape.size() != 2) {
     throw Error("Weights::from_safetensors: tensor '" + name + "' is not a matrix");
   }
-  std::vector<float> temporary;
-  LoadF32(tensor, temporary);
-  qout = quantize_rows_q8(temporary.data(), static_cast<int>(shape[0]), static_cast<int>(shape[1]));
-  std::vector<float>().swap(temporary);
+  if (shape[0] > std::numeric_limits<int>::max() || shape[1] > std::numeric_limits<int>::max()) {
+    throw Error("Weights::from_safetensors: tensor '" + name +
+                "' is too large for row-wise quantization");
+  }
+  LoadMatrixQ8(file, tensor, static_cast<int>(shape[0]), static_cast<int>(shape[1]), qout, scratch);
 }
 
 Q8Matrix QuantizeVector(std::vector<float>& values, int rows, int cols, const std::string& name) {
@@ -206,6 +283,7 @@ Weights Weights::from_safetensors(const SafetensorsFile& file, const ModelConfig
 
   Weights weights;
   weights.config = config;
+  SourceBuffer scratch;
   const auto shape_of = [&expected](const std::string& name) -> const std::vector<int64_t>& {
     return expected.at(name);
   };
@@ -215,18 +293,19 @@ Weights Weights::from_safetensors(const SafetensorsFile& file, const ModelConfig
   if (!config.tied_embeddings) {
     RequireTensor(file, "model.embed_tokens.weight", shape_of("model.embed_tokens.weight"));
   }
-  LoadMatrix(file, embed_name, shape_of(embed_name), quantize_q8, weights.embed, weights.q_embed);
-  weights.final_norm = LoadF32(file, "model.norm.weight", shape_of("model.norm.weight"));
+  LoadMatrix(file, embed_name, shape_of(embed_name), quantize_q8, weights.embed, weights.q_embed,
+             scratch);
+  weights.final_norm = LoadF32(file, "model.norm.weight", shape_of("model.norm.weight"), scratch);
   weights.layers.resize(static_cast<size_t>(config.n_layers));
   for (int layer = 0; layer < config.n_layers; ++layer) {
     const std::string prefix = "model.layers." + std::to_string(layer) + ".";
     LayerWeights& lw = weights.layers[static_cast<size_t>(layer)];
-    const auto load_vector = [&file, &shape_of](const std::string& name) {
-      return LoadF32(file, name, shape_of(name));
+    const auto load_vector = [&file, &shape_of, &scratch](const std::string& name) {
+      return LoadF32(file, name, shape_of(name), scratch);
     };
-    const auto load_matrix = [&file, &shape_of, quantize_q8](
+    const auto load_matrix = [&file, &shape_of, &scratch, quantize_q8](
                                  const std::string& name, std::vector<float>& out, Q8Matrix& qout) {
-      LoadMatrix(file, name, shape_of(name), quantize_q8, out, qout);
+      LoadMatrix(file, name, shape_of(name), quantize_q8, out, qout, scratch);
     };
     lw.attn_norm = load_vector(prefix + "input_layernorm.weight");
     load_matrix(prefix + "self_attn.q_proj.weight", lw.wq, lw.q_wq);
