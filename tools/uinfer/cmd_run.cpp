@@ -90,12 +90,12 @@ int RunRun(std::span<const std::string> arguments) {
     ids = tokenizer->encode(*prompt_text);
   } else {
     ids = ParseIds(*prompt_ids);
-    if (!print_ids) {
-      if (!has_tokenizer) {
-        throw Error("model directory '" + options.model.string() +
-                    "' has no tokenizer.json to decode the generated ids");
-      }
+    if (has_tokenizer) {
+      // The tokenizer supplies the EOS id even when only ids are printed.
       tokenizer.emplace(LoadTokenizer(options));
+    } else if (!print_ids) {
+      throw Error("model directory '" + options.model.string() +
+                  "' has no tokenizer.json to decode the generated ids");
     }
   }
 
