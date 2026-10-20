@@ -194,7 +194,9 @@ struct ForwardState {
         kernels(table),
         pool(threads == 0 ? ThreadPool::default_threads() : threads),
         rope(weights.config.max_pos, weights.config.head_dim, weights.config.rope_theta),
-        config(weights.config) {}
+        config(weights.config) {
+    scores.resize(static_cast<size_t>(config.n_heads) * config.max_pos);
+  }
 };
 
 std::shared_ptr<ForwardState> BuildForwardState(Weights weights, const LoadOptions& options) {
@@ -288,7 +290,6 @@ void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, 
   state.up.resize(static_cast<size_t>(n64 * intermediate));
   state.act.resize(static_cast<size_t>(n64 * intermediate));
   state.mlp.resize(static_cast<size_t>(n64 * hidden));
-  state.scores.resize(static_cast<size_t>(pos0 + n));
 
   if (hidden_states != nullptr) {
     hidden_states->clear();
@@ -335,26 +336,36 @@ void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, 
       }
     }
 
-    for (int i = 0; i < n; ++i) {
+    const auto attend_head = [&](int h, int i) {
       const int last = pos0 + i;
       const float* q_row = state.q.data() + static_cast<int64_t>(i) * q_dim;
       float* attn_row = state.attn.data() + static_cast<int64_t>(i) * q_dim;
-      for (int h = 0; h < n_heads; ++h) {
-        const int kv_head = h / groups;
-        const float* k_base = cache.k(layer, kv_head, 0);
-        for (int t = 0; t <= last; ++t) {
-          state.scores[static_cast<size_t>(t)] =
-              kernels.dot(q_row + h * head_dim, k_base + static_cast<int64_t>(t) * head_dim,
-                          head_dim) *
-              attn_scale;
+      const int kv_head = h / groups;
+      float* scores = state.scores.data() + static_cast<int64_t>(h) * config.max_pos;
+      const float* k_base = cache.k(layer, kv_head, 0);
+      for (int t = 0; t <= last; ++t) {
+        scores[t] = kernels.dot(q_row + h * head_dim, k_base + static_cast<int64_t>(t) * head_dim,
+                                head_dim) *
+                    attn_scale;
+      }
+      kernels.softmax(scores, last + 1);
+      float* out = attn_row + h * head_dim;
+      std::fill(out, out + head_dim, 0.0f);
+      const float* v_base = cache.v(layer, kv_head, 0);
+      for (int t = 0; t <= last; ++t) {
+        kernels.axpy(scores[t], v_base + static_cast<int64_t>(t) * head_dim, out, head_dim);
+      }
+    };
+    if (n == 1) {
+      state.pool.parallel_for(0, n_heads, 1, [&](int64_t begin, int64_t end) {
+        for (int64_t head = begin; head < end; ++head) {
+          attend_head(static_cast<int>(head), 0);
         }
-        kernels.softmax(state.scores.data(), last + 1);
-        float* out = attn_row + h * head_dim;
-        std::fill(out, out + head_dim, 0.0f);
-        const float* v_base = cache.v(layer, kv_head, 0);
-        for (int t = 0; t <= last; ++t) {
-          kernels.axpy(state.scores[static_cast<size_t>(t)],
-                       v_base + static_cast<int64_t>(t) * head_dim, out, head_dim);
+      });
+    } else {
+      for (int i = 0; i < n; ++i) {
+        for (int h = 0; h < n_heads; ++h) {
+          attend_head(h, i);
         }
       }
     }
