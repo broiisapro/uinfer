@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
@@ -17,6 +18,8 @@
 #include <nlohmann/json.hpp>
 
 #include <uinfer/kernels.h>
+#include <uinfer/kv_cache.h>
+#include <uinfer/model.h>
 #include <uinfer/npy.h>
 
 #include "../thresholds.h"
@@ -389,6 +392,72 @@ TEST(Cli, PplScoresNextTokenFromGoldenLogits) {
   const double got = document.at("ppl").get<double>();
   EXPECT_TRUE(std::isfinite(got)) << got;
   EXPECT_NEAR(got / expected, 1.0, 1e-5) << "uinfer=" << got << " golden=" << expected;
+}
+
+TEST(Cli, PplInt8JsonHasTop1VsF32) {
+  const TempDir dir;
+  const Prompt prompt = FirstPrompt();
+  const std::string arguments = "ppl --model " + TinyFixtureDir().string() + " --ids " +
+                                IdsString(prompt.ids) +
+                                " --ctx 16 --stride 16 --backend ref --quant int8 --threads 1"
+                                " --json";
+  ASSERT_EQ(RunWithOutput(arguments, dir.path() / "stdout", dir.path() / "stderr"), 0)
+      << ReadAll(dir.path() / "stderr");
+  const nlohmann::json document = nlohmann::json::parse(ReadAll(dir.path() / "stdout"));
+  ASSERT_TRUE(document.contains("ppl"));
+  ASSERT_TRUE(document.contains("n_scored"));
+  ASSERT_TRUE(document.contains("top1_vs_f32"));
+  EXPECT_EQ(document.at("n_scored").get<int>(), 15);
+  const double ppl = document.at("ppl").get<double>();
+  const double top1 = document.at("top1_vs_f32").get<double>();
+  EXPECT_TRUE(std::isfinite(ppl));
+  EXPECT_GT(ppl, 1.0);
+  EXPECT_TRUE(std::isfinite(top1));
+  EXPECT_GE(top1, 0.0);
+  EXPECT_LE(top1, 100.0);
+  // The tiny fixture's int8 weights keep the f32 top-1 at every scored position.
+  EXPECT_GE(top1, uinfer::thresholds::INT8_TOP1_VS_F32_PCT);
+}
+
+TEST(Cli, DumpLogitsInt8MatchesInProcessForward) {
+  const TempDir dir;
+  const Prompt prompt = FirstPrompt();
+  const std::filesystem::path out = dir.path() / "int8_logits.npy";
+  const std::string arguments = "dump-logits --model " + TinyFixtureDir().string() + " --ids " +
+                                IdsString(prompt.ids) + " --out " + out.string() +
+                                " --all --backend ref --quant int8 --threads 1";
+  ASSERT_EQ(RunWithOutput(arguments, dir.path() / "stdout", dir.path() / "stderr"), 0)
+      << ReadAll(dir.path() / "stderr");
+
+  const uinfer::NpyF32 got = uinfer::read_npy_f32(out);
+  ASSERT_EQ(got.shape, (std::vector<int64_t>{prompt.length, 512}));
+
+  uinfer::LoadOptions options;
+  options.backend = uinfer::Backend::Ref;
+  options.quant = uinfer::LoadOptions::Quant::Int8;
+  options.threads = 1;
+  options.max_seq = 512;
+  std::unique_ptr<uinfer::Qwen2Model> model = uinfer::Qwen2Model::load(TinyFixtureDir(), options);
+  uinfer::KVCache cache(model->config(), 512);
+  std::vector<float> expected(prompt.ids.size() * static_cast<size_t>(model->config().vocab));
+  model->forward(prompt.ids, 0, cache, expected, true);
+  EXPECT_LE(MaxAbsDiff(got.data, 0, expected, 0, expected.size()), 1e-6);
+}
+
+TEST(Cli, RunInt8PrintIds) {
+  const TempDir dir;
+  const Prompt prompt = FirstPrompt();
+  const std::vector<int32_t> greedy = FirstPromptGreedy();
+  const std::string arguments = "run --model " + TinyFixtureDir().string() + " --ids " +
+                                IdsString(prompt.ids) +
+                                " -n 4 --temp 0 --print-ids --backend ref --quant int8 "
+                                "--threads 1";
+  ASSERT_EQ(RunWithOutput(arguments, dir.path() / "stdout", dir.path() / "stderr"), 0)
+      << ReadAll(dir.path() / "stderr");
+  EXPECT_EQ(ReadAll(dir.path() / "stdout"),
+            IdsString(std::vector<int32_t>(greedy.begin(), greedy.begin() + 4)) + "\n");
+  EXPECT_NE(ReadAll(dir.path() / "stderr").find("quant=int8"), std::string::npos)
+      << ReadAll(dir.path() / "stderr");
 }
 
 TEST(Cli, RunPromptStreamsText) {
