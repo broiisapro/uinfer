@@ -1,0 +1,93 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <uinfer/model.h>
+#include <uinfer/tokenizer.h>
+
+namespace uinfer::cli {
+
+/// Version reported by `uinfer --version`, `uinfer info` and the records.
+inline constexpr std::string_view kVersion = "0.1.0";
+
+/// Exit code for invalid command-line input (unknown flag, bad value, missing
+/// required option); runtime failures use 1.
+inline constexpr int kUsageExit = 2;
+
+/// Invalid command-line input. main() prints what() and exits with kUsageExit.
+class UsageError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+/// Parsed options shared by every model command.
+struct ModelOptions {
+  std::filesystem::path model;
+  Backend backend = Backend::Auto;
+  LoadOptions::Quant quant = LoadOptions::Quant::F32;
+  int threads = 0;
+  int max_seq = 2048;
+};
+
+/// A parsed command line: value options (`--name value`, `--name=value`) and
+/// boolean flags (`--flag`). Unknown options and stray positional arguments
+/// throw UsageError.
+class CommandLine {
+ public:
+  CommandLine(std::span<const std::string> arguments,
+              std::initializer_list<std::string_view> value_options,
+              std::initializer_list<std::string_view> flag_options);
+
+  bool Has(std::string_view name) const;
+  std::optional<std::string> Find(std::string_view name) const;
+  /// The option's value; throws UsageError when it is missing.
+  std::string Require(std::string_view name) const;
+
+ private:
+  std::map<std::string, std::string> values_;
+  std::set<std::string> flags_;
+};
+
+/// Parses --model/--backend/--quant/--threads/--max-seq. Throws UsageError for
+/// bad values or (when require_model) a missing --model.
+ModelOptions ParseModelOptions(const CommandLine& command_line, bool require_model);
+
+/// Comma-separated token ids, e.g. "1,2,3"; whitespace around ids is ignored.
+std::vector<int32_t> ParseIds(std::string_view text);
+
+/// Strict typed option values; throw UsageError naming the option on bad input.
+double ParseTemperature(std::string_view text);
+double ParseTopP(std::string_view text);
+int ParseCount(std::string_view text, std::string_view name, int minimum);
+uint64_t ParseSeedOption(std::string_view text);
+
+/// Loads the model directory with the parsed options.
+std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options);
+
+/// Loads `<model>/tokenizer.json`.
+Tokenizer LoadTokenizer(const ModelOptions& options);
+
+/// "f32" or "int8", matching the CLI values and the benchmark record.
+const char* QuantName(LoadOptions::Quant quant);
+
+/// Resolved backend name of a loaded model ("ref", "neon", ...).
+std::string ResolvedBackend(const Qwen2Model& model);
+
+int RunInfo(std::span<const std::string> arguments);
+int RunDumpLogits(std::span<const std::string> arguments);
+int RunPpl(std::span<const std::string> arguments);
+int RunRun(std::span<const std::string> arguments);
+int RunChat(std::span<const std::string> arguments);
+int RunBench(std::span<const std::string> arguments);
+
+}  // namespace uinfer::cli
