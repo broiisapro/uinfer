@@ -412,12 +412,8 @@ void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, 
       kernels.gemm_q8(state.xn.data(), state.weights.q_embed.view(), nullptr, logits.data(), n,
                       state.pool);
     } else {
-      for (int i = 0; i < n; ++i) {
-        kernels.gemv_f32(state.weights.embed.data(),
-                         state.xn.data() + static_cast<int64_t>(i) * hidden, nullptr,
-                         logits.data() + static_cast<int64_t>(i) * config.vocab, config.vocab,
-                         hidden, state.pool);
-      }
+      kernels.gemm_f32(state.xn.data(), state.weights.embed.data(), nullptr, logits.data(), n,
+                       config.vocab, hidden, state.pool);
     }
   } else {
     const float* last_hidden = state.xn.data() + static_cast<int64_t>(n - 1) * hidden;
