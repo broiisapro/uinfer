@@ -1,7 +1,19 @@
+#include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
+#include <uinfer/error.h>
+#include <uinfer/kv_cache.h>
+#include <uinfer/model.h>
+#include <uinfer/tokenizer.h>
+
+#include "../../src/runtime/generate_internal.h"
 #include "cli.h"
 
 namespace uinfer::cli {
@@ -11,8 +23,8 @@ void PrintRunHelp() {
   std::printf(
       "Usage: uinfer run --model DIR (--prompt TEXT | --ids 1,2,3) -n N [options]\n"
       "\n"
-      "Generates tokens, streams text to stdout and prints the timing summary on\n"
-      "stderr. With --print-ids stdout carries only the generated ids.\n"
+      "Generates tokens and streams decoded text to stdout. The timing summary is\n"
+      "printed on stderr. With --print-ids stdout carries only the generated ids.\n"
       "\n"
       "Options:\n"
       "  -n N             number of tokens to generate (default: 32)\n"
@@ -26,6 +38,17 @@ void PrintRunHelp() {
       "  --max-seq L      KV cache capacity in positions (default: 2048)\n");
 }
 
+std::string JoinIds(const std::vector<int32_t>& ids) {
+  std::string text;
+  for (size_t index = 0; index < ids.size(); ++index) {
+    if (index > 0) {
+      text += ",";
+    }
+    text += std::to_string(ids[index]);
+  }
+  return text;
+}
+
 }  // namespace
 
 int RunRun(std::span<const std::string> arguments) {
@@ -37,8 +60,90 @@ int RunRun(std::span<const std::string> arguments) {
     PrintRunHelp();
     return 0;
   }
-  std::fprintf(stderr, "uinfer: run: not implemented\n");
-  return kUsageExit;
+
+  const ModelOptions options = ParseModelOptions(command_line, true);
+  const std::optional<std::string> prompt_text = command_line.Find("prompt");
+  const std::optional<std::string> prompt_ids = command_line.Find("ids");
+  if (prompt_text.has_value() == prompt_ids.has_value()) {
+    throw UsageError("specify exactly one of '--prompt' and '--ids'");
+  }
+  const int max_new_tokens =
+      command_line.Find("n").has_value() ? ParseCount(*command_line.Find("n"), "-n", 1) : 32;
+  const double temperature =
+      command_line.Find("temp").has_value() ? ParseTemperature(*command_line.Find("temp")) : 0.0;
+  const double top_p =
+      command_line.Find("top-p").has_value() ? ParseTopP(*command_line.Find("top-p")) : 1.0;
+  const uint64_t seed =
+      command_line.Find("seed").has_value() ? ParseSeedOption(*command_line.Find("seed")) : 0;
+  const bool print_ids = command_line.Has("print-ids");
+
+  std::unique_ptr<Qwen2Model> model = LoadModel(options);
+  const bool has_tokenizer = std::filesystem::is_regular_file(options.model / "tokenizer.json");
+  std::optional<Tokenizer> tokenizer;
+  std::vector<int32_t> ids;
+  if (prompt_text.has_value()) {
+    if (!has_tokenizer) {
+      throw Error("model directory '" + options.model.string() +
+                  "' has no tokenizer.json for --prompt");
+    }
+    tokenizer.emplace(LoadTokenizer(options));
+    ids = tokenizer->encode(*prompt_text);
+  } else {
+    ids = ParseIds(*prompt_ids);
+    if (!print_ids) {
+      if (!has_tokenizer) {
+        throw Error("model directory '" + options.model.string() +
+                    "' has no tokenizer.json to decode the generated ids");
+      }
+      tokenizer.emplace(LoadTokenizer(options));
+    }
+  }
+
+  GenerateOptions generate;
+  generate.max_new_tokens = max_new_tokens;
+  generate.sampler = {.temperature = static_cast<float>(temperature),
+                      .top_p = static_cast<float>(top_p),
+                      .seed = seed};
+  if (tokenizer.has_value()) {
+    if (const std::optional<int32_t> eos = tokenizer->special_id("<|endoftext|>")) {
+      generate.stop_ids.push_back(*eos);
+    }
+  }
+
+  KVCache cache(model->config(), options.max_seq);
+  std::optional<Tokenizer::StreamDecoder> decoder;
+  std::function<void(int32_t)> on_token;
+  if (tokenizer.has_value() && !print_ids) {
+    decoder.emplace(*tokenizer);
+    on_token = [&decoder](int32_t token) {
+      const std::string piece = decoder->push(token);
+      if (!piece.empty()) {
+        std::fwrite(piece.data(), 1, piece.size(), stdout);
+        std::fflush(stdout);
+      }
+    };
+  }
+
+  const GenerateResult result = Generate(*model, cache, ids, generate, on_token);
+
+  if (print_ids) {
+    const std::string text = JoinIds(result.ids);
+    std::printf("%s\n", text.c_str());
+  } else {
+    if (decoder.has_value()) {
+      const std::string rest = decoder->flush();
+      if (!rest.empty()) {
+        std::fwrite(rest.data(), 1, rest.size(), stdout);
+      }
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+  }
+
+  const std::string summary = FormatSummaryLine(result, ResolvedBackend(*model),
+                                                QuantName(options.quant), model->pool().size());
+  std::fprintf(stderr, "%s\n", summary.c_str());
+  return 0;
 }
 
 }  // namespace uinfer::cli
