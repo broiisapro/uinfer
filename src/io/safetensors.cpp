@@ -7,6 +7,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -77,6 +79,7 @@ struct SafetensorsFile::Impl {
   void* mapping = nullptr;
   size_t mapping_size = 0;
   std::map<std::string, TensorView> views;
+  std::map<std::string, uint64_t> file_offsets;
   std::map<std::string, std::string> metadata;
 
   ~Impl() {
@@ -130,6 +133,7 @@ SafetensorsFile SafetensorsFile::open(const std::filesystem::path& path) {
                 std::to_string(header_len) + " extends past the end of the file");
   }
   const std::byte* data = base + sizeof(uint64_t) + header_len;
+  const uint64_t data_offset = sizeof(uint64_t) + header_len;
   const uint64_t data_size = file_size - sizeof(uint64_t) - header_len;
 
   nlohmann::json header;
@@ -232,6 +236,7 @@ SafetensorsFile SafetensorsFile::open(const std::filesystem::path& path) {
     view.data = data + begin;
     view.nbytes = static_cast<size_t>(expected_bytes);
     impl->views.emplace(name, std::move(view));
+    impl->file_offsets.emplace(name, data_offset + begin);
     ranges.push_back({begin, end, name});
   }
 
@@ -283,6 +288,58 @@ std::vector<std::string> SafetensorsFile::names() const {
 const std::map<std::string, std::string>& SafetensorsFile::metadata() const {
   static const std::map<std::string, std::string> kEmpty;
   return impl_ == nullptr ? kEmpty : impl_->metadata;
+}
+
+void SafetensorsFile::read_tensor_range(std::string_view name, uint64_t offset, void* dst,
+                                        size_t nbytes) const {
+  const std::string tensor_name(name);
+  if (impl_ == nullptr) {
+    throw Error("safetensors: cannot read tensor '" + tensor_name + "': the file is not open");
+  }
+  const auto view_it = impl_->views.find(tensor_name);
+  if (view_it == impl_->views.end()) {
+    throw Error("safetensors: cannot read tensor '" + tensor_name + "': no such tensor");
+  }
+  const TensorView& view = view_it->second;
+  if (offset > view.nbytes || nbytes > view.nbytes - offset) {
+    throw Error("safetensors: tensor '" + tensor_name + "': range [" + std::to_string(offset) +
+                ", " + std::to_string(offset + nbytes) + ") exceeds the tensor's " +
+                std::to_string(view.nbytes) + " bytes");
+  }
+  if (nbytes == 0) {
+    return;
+  }
+  if (dst == nullptr) {
+    throw Error("safetensors: tensor '" + tensor_name + "': destination is null");
+  }
+
+  const uint64_t file_offset = impl_->file_offsets.at(tensor_name) + offset;
+  auto* out = static_cast<std::byte*>(dst);
+  size_t done = 0;
+  while (done < nbytes) {
+    const ssize_t got =
+        ::pread(impl_->fd, out + done, nbytes - done, static_cast<off_t>(file_offset + done));
+    if (got < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      throw Error("safetensors: tensor '" + tensor_name +
+                  "': read failed: " + std::strerror(errno));
+    }
+    if (got == 0) {
+      throw Error("safetensors: tensor '" + tensor_name + "': file ended before " +
+                  std::to_string(nbytes) + " bytes could be read");
+    }
+    done += static_cast<size_t>(got);
+  }
+}
+
+void SafetensorsFile::read_tensor_into(std::string_view name, void* dst) const {
+  const TensorView* view = find(name);
+  if (view == nullptr) {
+    throw Error("safetensors: cannot read tensor '" + std::string(name) + "': no such tensor");
+  }
+  read_tensor_range(name, 0, dst, view->nbytes);
 }
 
 }  // namespace uinfer
