@@ -43,11 +43,12 @@ class FunctionRef<R(A...)> {
 
 /// Persistent worker pool with deterministic work partitioning.
 ///
-/// Phase 1 note: this implementation is serial - the constructor records the
-/// requested size and parallel_for runs the callback on the calling thread.
-/// The interface (and therefore every caller) already matches the final
-/// std::thread pool, which is implemented in a later workstream; the
-/// partitioning contract below is fixed now and holds for both.
+/// The default build starts `n_threads - 1` worker threads and runs the first
+/// chunk of each parallel_for on the calling thread; workers park between
+/// calls and are joined on destruction. With OpenMP enabled, parallel_for
+/// uses an OpenMP team of the same size instead. A pool of one runs every
+/// chunk on the caller, and nested parallel_for calls run serially on the
+/// calling thread. The partitioning contract below holds regardless of timing.
 class ThreadPool {
  public:
   /// Creates a pool of `n_threads` logical workers, including the calling

@@ -13,8 +13,7 @@ namespace uinfer {
 const KernelTable& ref_kernels();
 
 #if UINFER_HAVE_NEON
-/// arm64 NEON table; starts with null entries and is filled by the NEON
-/// workstream.
+/// arm64 NEON table, complete for the f32 and q8 kernel sets.
 const KernelTable& neon_kernels();
 #endif
 
@@ -24,8 +23,7 @@ const KernelTable& accelerate_kernels();
 #endif
 
 #if UINFER_HAVE_AVX2
-/// x86_64 AVX2+FMA table; starts with null entries and is filled by the AVX2
-/// workstream.
+/// x86_64 AVX2+FMA table, complete for the f32 and q8 kernel sets.
 const KernelTable& avx2_kernels();
 #endif
 

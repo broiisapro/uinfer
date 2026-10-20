@@ -19,9 +19,10 @@ namespace uinfer {
 /// attention window).
 ///
 /// State: `size()` is the number of valid positions [0, size); a fresh cache
-/// has size 0. `set_size(n)` and `truncate(n)` move that boundary; truncate
-/// keeps the first n positions, and both require 0 <= n <= max_seq()
-/// (Error otherwise). `clear()` is truncate(0).
+/// has size 0. `set_size(n)` moves that boundary and requires
+/// 0 <= n <= max_seq(). `truncate(n)` keeps the first n positions and
+/// requires 0 <= n <= size(), so it never grows the sequence. `clear()` is
+/// truncate(0). Out-of-range values throw Error.
 ///
 /// Error behaviour: any accessor with `pos >= max_seq()` throws Error; a
 /// position >= size() is not an error at the pointer-accessor level (the
