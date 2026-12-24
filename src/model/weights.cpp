@@ -299,16 +299,16 @@ Weights detail::WeightsFromSafetensors(const SafetensorsFile& file, const ModelC
   const auto load_vector = [&](const std::string& name) {
     return LoadF32(file, in_file(name), expected.at(in_file(name)), scratch);
   };
-  const auto load_matrix = [&](const MatrixSlot& slot) {
+  const auto load_matrix = [&](const MatrixSlot& slot, LoadOptions::Quant target) {
     MatrixSlot source = slot;
     source.name = in_file(slot.name);
-    LoadMatrix(file, source, expected.at(source.name), quant, scratch);
+    LoadMatrix(file, source, expected.at(source.name), target, scratch);
   };
 
   if (weights.has_output_layer && !config.tied_embeddings) {
     RequireTensor(file, "model.embed_tokens.weight", expected.at("model.embed_tokens.weight"));
   }
-  load_matrix(EmbeddingSlot(weights));
+  load_matrix(EmbeddingSlot(weights), EmbeddingTarget(quant));
   if (has_final_norm) {
     weights.final_norm = load_vector("model.norm.weight");
   }
@@ -322,7 +322,7 @@ Weights detail::WeightsFromSafetensors(const SafetensorsFile& file, const ModelC
     lw.bv = load_vector(prefix + "self_attn.v_proj.bias");
     lw.mlp_norm = load_vector(prefix + "post_attention_layernorm.weight");
     for (const MatrixSlot& slot : LayerSlots(weights, layer)) {
-      load_matrix(slot);
+      load_matrix(slot, quant);
     }
   }
   weights.quant = quant;

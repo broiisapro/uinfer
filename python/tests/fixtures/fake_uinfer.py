@@ -23,6 +23,7 @@ execs it with the test interpreter); it has no third-party imports beyond numpy.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -63,8 +64,12 @@ def find_prompt(ids: list[int]) -> dict:
 
 
 def goldens_dir(model: Path) -> Path:
-    summary = load_json(SUMMARY_PATH)
-    return model.parent / "goldens" / f"{model.name}@{summary['model']['config_sha256']}"
+    config = model / "config.json"
+    if config.is_file():
+        digest = hashlib.sha256(config.read_bytes()).hexdigest()
+    else:
+        digest = load_json(SUMMARY_PATH)["model"]["config_sha256"]
+    return model.parent / "goldens" / f"{model.name}@{digest}"
 
 
 def perturb_logits(logits: np.ndarray, kind: str, sigma: float) -> np.ndarray:
