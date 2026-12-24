@@ -496,6 +496,11 @@ TEST(UinferFile, WeightsTheReaderWouldRefuseAreNotWritten) {
   weights.config.head_dim = 33;
   weights.q_embed.cols = 132;
   expect(weights, "132 columns are not a multiple of group 32");
+
+  // The file has no place to say that the output layer is missing.
+  weights = MakeWeights(Quant::Int8G32);
+  weights.has_output_layer = false;
+  expect(weights, "without an output layer");
 }
 
 TEST(UinferFile, AFailedWriteLeavesNothingBehind) {

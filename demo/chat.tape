@@ -20,12 +20,12 @@ Enter
 Wait+Line@60s /^>\s*$/
 Sleep 1s
 
-Type "Why does the sea have tides? Answer in two sentences."
+Type "Explain in two sentences what a hash table is."
 Enter
 Wait+Line@60s /^>\s*$/
 Sleep 2s
 
-Type "Now say it to a five-year-old."
+Type "Write a four-line poem about the sea at night."
 Enter
 Wait+Line@60s /^>\s*$/
 Sleep 4s

@@ -164,6 +164,7 @@ calls a script under `scripts/ci/` that can also be run by hand:
 | `python` | `ubuntu-latest` | `scripts/ci/python.sh`: `uv sync --project python --frozen` then `pytest python/tests -q` (no model downloads) |
 | `lint` | `ubuntu-latest` | `scripts/ci/lint.sh`: clang-format 23.1.3 from the locked dev group on every tracked C/C++ file, `gen_thresholds.py --check`, `check_no_foreign_kernels.sh --source-only`, and `uinfer-report --check` once there is a README |
 | `required` | `ubuntu-latest` | fails unless all seven jobs above succeeded, so a skipped or cancelled job cannot pass for a green one |
+| `metal` (nightly, optional) | `macos-latest` | `scripts/ci/metal.sh`, run by `macos-sanitizers.yml`: the `release-metal` preset and its device tests; fails if every one was skipped |
 
 `model-parity.yml` is deliberately not required. It runs every night and by hand on `macos-latest`:
 it builds the release preset, fetches and verifies the pinned models (cached by the hash of
@@ -239,7 +240,7 @@ own subdirectory. The Phase 1 runs consume the following:
 | Tokenizer | `Tokenizer`, `Tokenizer::StreamDecoder` in `src/tokenizer/` | `src/tokenizer/*`, `tests/tokenizer/*`, `python/uinfer_validate/tokenizer_golden.py`, `tests/fixtures/tokenizer/*`, `tests/fixtures/qwen2.5-tokenizer/*` |
 | Reference kernels + model | `src/kernels/ref/*`, `Weights`, `KVCache`, RoPE tables, `Qwen2Model::forward` | `src/kernels/ref/*`, `src/model/*`, `tests/model/*`, `tests/kernels/ref_test.cpp` |
 | NEON + Accelerate kernels | `neon_kernels()`, `accelerate_kernels()` in `src/kernels/neon/`, `src/kernels/accelerate/` | those directories, `tests/kernels/backend_param_test.cpp` |
-| AVX2 kernels + Rosetta | `avx2_kernels()` in `src/kernels/avx2/`, x86 part of `CpuInfo` | `src/kernels/avx2/*`, `cmake/x86_64.cmake`, `tests/kernels/*` (x86 cases) |
+| AVX2 kernels + Rosetta | `avx2_kernels()` in `src/kernels/avx2/`, x86 part of `CpuInfo` | `src/kernels/avx2/*`, the preset `x86_64-rosetta`, `tests/kernels/*` (x86 cases) |
 | Runtime | `ThreadPool` (full pool), `Sampler`, `Rng` wiring in `src/runtime/` | `src/runtime/{threadpool,sampler,rng}.cpp`, `tests/runtime/*` |
 | Validation + benchmark harness (Python) | `uinfer-parity`, `uinfer-bench`, `uinfer-report` in `python/uinfer_validate/` | `python/uinfer_validate/{golden_logits,parity,ppl_ref,bench_*,report,trace_top}.py`, `python/tests/*`, `scripts/build_llamacpp.sh`, `bench/llamacpp.lock` |
 | Int8 quantization | `quantize_rows_q8`, the int8 load path (`Weights::quantize_q8`), `gemv_q8`/`gemm_q8` entries | `src/quant/*`, `tests/quant/*`, new `q8_*.cpp` files under `src/kernels/{ref,neon,avx2}/` |

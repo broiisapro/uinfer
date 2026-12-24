@@ -109,7 +109,7 @@ where the contract says so: the f32 entries are required, those for other weight
 `avx2` fill every entry. `neon` checks the CPU at run time and uses the int8 and bf16 dot product and matrix
 instructions (SDOT, SMMLA, BFDOT, BFMMLA) only where they exist.
 
-Two more backends are off by default, and no CI job builds them:
+Two more backends are off by default. No pull request builds them; Metal is built and tested every night:
 
 - `sme` (`-DUINFER_SME=ON`, arm64 with SME) has an experimental f32 GEMM on the matrix unit. Its other f32
   and int8 entries call the NEON kernels, and the newer formats are missing.
@@ -166,9 +166,10 @@ preset (`cmake/Warnings.cmake` lists exceptions; there are none); formatting: `c
 
 CI checks (required on `main`): `build-test`, `sanitizers`, `tsan`, `avx2-x86_64`, `linux-arm64`,
 `python`, `lint`, all on GitHub's hosted runners, and `required`, which is green only when the other
-seven succeeded. Benchmarks and real-model downloads never run in required CI; `model-parity`
-and `macos-sanitizers` are separate, optional workflows that run every night and by hand: the required
-sanitizer jobs run on arm64 Linux, and only macOS has Accelerate and the thread scheduling classes.
+seven succeeded. Benchmarks and real-model downloads never run in required CI; three
+separate, optional workflows run every night and by hand. `model-parity` compares with PyTorch. `fuzz` feeds
+damaged files to every reader. `macos-sanitizers` runs the sanitizers on macOS, where Accelerate and the
+thread scheduling classes exist, tests the Metal backend, and builds the presets that no pull request uses.
 
 ### 10. Interface contracts
 
@@ -192,10 +193,10 @@ Summary:
 - `rng.h` / `sampler.h` — `Rng` (xoshiro256** seeded by SplitMix64), `SamplerConfig`, `Sampler`.
 - `cpu_info.h` — `CpuInfo` (brand, features, P/E core counts).
 - `metal.h` — `metal_available()`, `MetalForward`; without `UINFER_METAL` the first is false and the second throws.
-- Declared ahead of their implementation: `paged_kv.h` (`BlockTable`, `PagedKVPool`), `scheduler.h`
-  (`GenRequest`, `Scheduler`), `serve.h` (`ServeOptions`, `serve`), `speculative.h` (`SpecOptions`, `SpecStats`,
-  `speculative_generate`). The forward variants in `model.h` for paged caches, batches and hidden states
-  belong to this group too.
+- `paged_kv.h` — `BlockTable`, `PagedKVPool`: caches of several sequences in one pool of blocks. `forward_paged` and
+  `forward_batch` in `model.h` use it; no command does yet.
+- Declared ahead of their implementation: `scheduler.h` (`GenRequest`, `Scheduler`), `serve.h` (`ServeOptions`,
+  `serve`) and `speculative.h` (`SpecOptions`, `SpecStats`, `speculative_generate`).
 
 Interface changes go through a dedicated interface PR before any dependent work.
 

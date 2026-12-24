@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import shutil
 import struct
 import weakref
@@ -975,6 +976,7 @@ def arguments(model_dir: Path, out: Path, overrides: dict) -> list[str]:
 
 def test_main_writes_the_whole_model(model_dir, train_split, tmp_path, capsys):
     out = tmp_path / "model-int4.uinfer"
+    out.write_bytes(gptq.UINFER_MAGIC + b"an older file")
     threads = torch.get_num_threads()
     assert gptq.main(arguments(model_dir, out, {})) == 0
     torch.set_num_threads(threads)
@@ -1038,6 +1040,40 @@ def test_main_exits_2_before_loading_the_model(
     assert stopped.value.code == 2
     assert "models.lock has no record" in capsys.readouterr().err
     assert not out.exists()
+
+
+def test_only_a_uinfer_file_is_replaced(model_dir, train_split, tmp_path, monkeypatch, capsys):
+    class Reached(Exception):
+        pass
+
+    def stop(*_args):
+        raise Reached
+
+    monkeypatch.setattr(gptq, "verify_model", stop)  # the first step after the checks
+    weights = model_dir / "model.safetensors"
+    link = tmp_path / "link.uinfer"
+    link.symlink_to(weights)
+    second_name = tmp_path / "second-name.uinfer"
+    second_name.hardlink_to(weights)
+    broken_link = tmp_path / "broken.uinfer"
+    broken_link.symlink_to(tmp_path / "absent")
+    notes = tmp_path / "notes.txt"
+    notes.write_text("UIN", encoding="utf-8")
+    kept = [weights, model_dir / "config.json", model_dir / "tokenizer.json", notes]
+    before = [path.read_bytes() for path in kept]
+    for out in (*kept, link, second_name, broken_link, Path(os.devnull)):
+        with pytest.raises(SystemExit) as stopped:
+            gptq.main(arguments(model_dir, out, {}))
+        assert stopped.value.code == 2, out
+        assert f"--out is not a .uinfer file, so it is not replaced: {out}" in capsys.readouterr().err
+    assert [path.read_bytes() for path in kept] == before
+    assert link.is_symlink() and broken_link.is_symlink()
+
+    older = tmp_path / "older.uinfer"
+    older.write_bytes(gptq.UINFER_MAGIC + b"older")
+    for out in (older, tmp_path / "new.uinfer"):
+        with pytest.raises(Reached):
+            gptq.main(arguments(model_dir, out, {}))
 
 
 def test_calib_file_replaces_the_pinned_split(model_dir, train_split, tmp_path, monkeypatch):
