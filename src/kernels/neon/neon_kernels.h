@@ -12,6 +12,12 @@ void NeonGemvF32(const float* w, const float* x, const float* bias, float* y, in
                  ThreadPool& pool);
 void NeonGemmF32(const float* x, const float* w, const float* bias, float* y, int n, int m, int k,
                  ThreadPool& pool);
+// The two GEMMs NeonGemmF32 chooses between: row dots for a few tokens, packed
+// register tiles for more. Both accept any shape, so they can be compared.
+void NeonGemmF32RowDot(const float* x, const float* w, const float* bias, float* y, int n, int m,
+                       int k, ThreadPool& pool);
+void NeonGemmF32Tiled(const float* x, const float* w, const float* bias, float* y, int n, int m,
+                      int k, ThreadPool& pool);
 void NeonGemvQ8(const QMatrix8& w, const float* x, const float* bias, float* y, ThreadPool& pool);
 void NeonGemmQ8(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
                 ThreadPool& pool);
