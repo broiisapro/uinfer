@@ -14,6 +14,8 @@
 #include "kv_view.h"
 #include "qwen2_internal.h"
 #include "rope_table.h"
+#include "weight_format.h"
+#include "weight_matrix.h"
 
 namespace uinfer {
 namespace detail {
@@ -29,6 +31,10 @@ void ExpectElements(const std::vector<float>& values, int64_t expected, const st
 void ValidateLoadOptions(const LoadOptions& options) {
   if (options.threads < 0) {
     throw Error("Qwen2Model: threads must be >= 0, got " + std::to_string(options.threads));
+  }
+  if (options.efficiency_threads < 0) {
+    throw Error("Qwen2Model: efficiency_threads must be >= 0, got " +
+                std::to_string(options.efficiency_threads));
   }
   if (options.max_seq < 1) {
     throw Error("Qwen2Model: max_seq must be >= 1, got " + std::to_string(options.max_seq));
@@ -61,117 +67,50 @@ void ValidateConfigGeometry(const ModelConfig& config) {
   if (!(config.rope_theta > 0.0)) {
     throw Error("Qwen2Model: rope_theta must be positive");
   }
+  RequireTiedEmbeddings(config);
 }
 
-void ExpectQ8Matrix(const Q8Matrix& matrix, int64_t rows, int64_t cols, const std::string& name) {
-  if (matrix.rows != rows || matrix.cols != cols || matrix.group != 0 ||
-      static_cast<int64_t>(matrix.scale.size()) != rows ||
-      static_cast<int64_t>(matrix.q.size()) != rows * cols) {
-    throw Error("Qwen2Model: " + name + " is not a " + std::to_string(rows) + "x" +
-                std::to_string(cols) + " per-row-scaled q8 matrix");
+void ValidateWeights(Weights& weights) {
+  const ModelConfig& config = weights.config;
+  ValidateConfigGeometry(config);
+  const int64_t hidden = config.hidden;
+  const int64_t q_dim = static_cast<int64_t>(config.n_heads) * config.head_dim;
+  const int64_t kv_dim = static_cast<int64_t>(config.n_kv_heads) * config.head_dim;
+  if (weights.is_q8 != IsInt8Storage(weights.quant)) {
+    throw Error(std::string("Qwen2Model: is_q8 does not match the weight format ") +
+                quant_name(weights.quant));
   }
-}
-
-void ExpectF32MatricesEmpty(const LayerWeights& lw, const std::string& prefix) {
-  const std::pair<const char*, const std::vector<float>&> matrices[] = {
-      {"self_attn.q_proj.weight", lw.wq},  {"self_attn.k_proj.weight", lw.wk},
-      {"self_attn.v_proj.weight", lw.wv},  {"self_attn.o_proj.weight", lw.wo},
-      {"mlp.gate_proj.weight", lw.w_gate}, {"mlp.up_proj.weight", lw.w_up},
-      {"mlp.down_proj.weight", lw.w_down},
-  };
-  for (const auto& matrix : matrices) {
-    if (!matrix.second.empty()) {
-      throw Error("Qwen2Model: " + prefix + matrix.first + " must be empty in int8 mode");
+  CheckSlot(EmbeddingSlot(weights), weights.quant);
+  ExpectElements(weights.final_norm, hidden, "model.norm.weight");
+  if (static_cast<int64_t>(weights.layers.size()) != config.n_layers) {
+    throw Error("Qwen2Model: expected " + std::to_string(config.n_layers) + " layers, got " +
+                std::to_string(weights.layers.size()));
+  }
+  for (int layer = 0; layer < config.n_layers; ++layer) {
+    const LayerWeights& lw = weights.layers[static_cast<size_t>(layer)];
+    const std::string prefix = "layer " + std::to_string(layer) + " ";
+    ExpectElements(lw.attn_norm, hidden, prefix + "input_layernorm.weight");
+    ExpectElements(lw.mlp_norm, hidden, prefix + "post_attention_layernorm.weight");
+    ExpectElements(lw.bq, q_dim, prefix + "self_attn.q_proj.bias");
+    ExpectElements(lw.bk, kv_dim, prefix + "self_attn.k_proj.bias");
+    ExpectElements(lw.bv, kv_dim, prefix + "self_attn.v_proj.bias");
+    for (const MatrixSlot& slot : LayerSlots(weights, layer)) {
+      CheckSlot(slot, weights.quant);
     }
-  }
-}
-
-void ValidateF32Weights(const Weights& weights) {
-  const ModelConfig& config = weights.config;
-  const int64_t hidden = config.hidden;
-  const int64_t q_dim = static_cast<int64_t>(config.n_heads) * config.head_dim;
-  const int64_t kv_dim = static_cast<int64_t>(config.n_kv_heads) * config.head_dim;
-  ExpectElements(weights.embed, static_cast<int64_t>(config.vocab) * hidden,
-                 "model.embed_tokens.weight");
-  ExpectElements(weights.final_norm, hidden, "model.norm.weight");
-  if (static_cast<int64_t>(weights.layers.size()) != config.n_layers) {
-    throw Error("Qwen2Model: expected " + std::to_string(config.n_layers) + " layers, got " +
-                std::to_string(weights.layers.size()));
-  }
-  for (int layer = 0; layer < config.n_layers; ++layer) {
-    const LayerWeights& lw = weights.layers[static_cast<size_t>(layer)];
-    const std::string prefix = "layer " + std::to_string(layer) + " ";
-    ExpectElements(lw.attn_norm, hidden, prefix + "input_layernorm.weight");
-    ExpectElements(lw.mlp_norm, hidden, prefix + "post_attention_layernorm.weight");
-    ExpectElements(lw.wq, q_dim * hidden, prefix + "self_attn.q_proj.weight");
-    ExpectElements(lw.wk, kv_dim * hidden, prefix + "self_attn.k_proj.weight");
-    ExpectElements(lw.wv, kv_dim * hidden, prefix + "self_attn.v_proj.weight");
-    ExpectElements(lw.wo, hidden * q_dim, prefix + "self_attn.o_proj.weight");
-    ExpectElements(lw.bq, q_dim, prefix + "self_attn.q_proj.bias");
-    ExpectElements(lw.bk, kv_dim, prefix + "self_attn.k_proj.bias");
-    ExpectElements(lw.bv, kv_dim, prefix + "self_attn.v_proj.bias");
-    ExpectElements(lw.w_gate, static_cast<int64_t>(config.intermediate) * hidden,
-                   prefix + "mlp.gate_proj.weight");
-    ExpectElements(lw.w_up, static_cast<int64_t>(config.intermediate) * hidden,
-                   prefix + "mlp.up_proj.weight");
-    ExpectElements(lw.w_down, hidden * config.intermediate, prefix + "mlp.down_proj.weight");
-  }
-}
-
-void ValidateQ8Weights(const Weights& weights) {
-  const ModelConfig& config = weights.config;
-  const int64_t hidden = config.hidden;
-  const int64_t q_dim = static_cast<int64_t>(config.n_heads) * config.head_dim;
-  const int64_t kv_dim = static_cast<int64_t>(config.n_kv_heads) * config.head_dim;
-  if (!weights.embed.empty()) {
-    throw Error("Qwen2Model: model.embed_tokens.weight must be empty in int8 mode");
-  }
-  ExpectQ8Matrix(weights.q_embed, config.vocab, hidden, "model.embed_tokens.weight");
-  ExpectElements(weights.final_norm, hidden, "model.norm.weight");
-  if (static_cast<int64_t>(weights.layers.size()) != config.n_layers) {
-    throw Error("Qwen2Model: expected " + std::to_string(config.n_layers) + " layers, got " +
-                std::to_string(weights.layers.size()));
-  }
-  for (int layer = 0; layer < config.n_layers; ++layer) {
-    const LayerWeights& lw = weights.layers[static_cast<size_t>(layer)];
-    const std::string prefix = "layer " + std::to_string(layer) + " ";
-    ExpectElements(lw.attn_norm, hidden, prefix + "input_layernorm.weight");
-    ExpectElements(lw.mlp_norm, hidden, prefix + "post_attention_layernorm.weight");
-    ExpectElements(lw.bq, q_dim, prefix + "self_attn.q_proj.bias");
-    ExpectElements(lw.bk, kv_dim, prefix + "self_attn.k_proj.bias");
-    ExpectElements(lw.bv, kv_dim, prefix + "self_attn.v_proj.bias");
-    ExpectF32MatricesEmpty(lw, prefix);
-    ExpectQ8Matrix(lw.q_wq, q_dim, hidden, prefix + "self_attn.q_proj.weight");
-    ExpectQ8Matrix(lw.q_wk, kv_dim, hidden, prefix + "self_attn.k_proj.weight");
-    ExpectQ8Matrix(lw.q_wv, kv_dim, hidden, prefix + "self_attn.v_proj.weight");
-    ExpectQ8Matrix(lw.q_wo, hidden, q_dim, prefix + "self_attn.o_proj.weight");
-    ExpectQ8Matrix(lw.q_gate, config.intermediate, hidden, prefix + "mlp.gate_proj.weight");
-    ExpectQ8Matrix(lw.q_up, config.intermediate, hidden, prefix + "mlp.up_proj.weight");
-    ExpectQ8Matrix(lw.q_down, hidden, config.intermediate, prefix + "mlp.down_proj.weight");
-  }
-}
-
-void ValidateWeights(const Weights& weights) {
-  ValidateConfigGeometry(weights.config);
-  if (weights.is_q8) {
-    ValidateQ8Weights(weights);
-  } else {
-    ValidateF32Weights(weights);
-  }
-}
-
-void RequireInt8Kernels(const KernelTable& kernels) {
-  if (kernels.gemv_q8 == nullptr || kernels.gemm_q8 == nullptr) {
-    throw Error(std::string("Qwen2Model: backend ") + kernels.name +
-                " has no int8 kernel path (gemv_q8/gemm_q8 are null); --quant int8 requires "
-                "a backend with q8 support");
   }
 }
 
 }  // namespace
 
+// The matrices of one layer, ready to multiply.
+struct LayerLinears {
+  Linear wq, wk, wv, wo, gate, up, down;
+};
+
 struct ForwardState {
   Weights weights;
+  Linear embed;
+  std::vector<LayerLinears> linears;
   const KernelTable* kernels = nullptr;
   ThreadPool pool;
   RopeTable rope;
@@ -189,30 +128,47 @@ struct ForwardState {
   std::vector<float> act;
   std::vector<float> mlp;
   std::vector<float> scores;
+  InputBuffer input;
 
-  ForwardState(Weights model_weights, const KernelTable* table, int threads)
+  ForwardState(Weights model_weights, const KernelTable* table, const ThreadPoolOptions& threads)
       : weights(std::move(model_weights)),
         kernels(table),
-        pool(threads == 0 ? ThreadPool::default_threads() : threads),
+        pool(threads),
         rope(weights.config.max_pos, weights.config.head_dim, weights.config.rope_theta),
         config(weights.config) {
     scores.resize(static_cast<size_t>(config.n_heads) * config.max_pos);
+    embed = MakeLinear(EmbeddingSlot(weights), weights.quant);
+    for (int layer = 0; layer < config.n_layers; ++layer) {
+      const std::vector<MatrixSlot> slots = LayerSlots(weights, layer);
+      const auto linear = [&](size_t index) { return MakeLinear(slots[index], weights.quant); };
+      linears.push_back(
+          {linear(0), linear(1), linear(2), linear(3), linear(4), linear(5), linear(6)});
+    }
   }
+  // The matrices point into the weights.
+  ForwardState(const ForwardState&) = delete;
+  ForwardState& operator=(const ForwardState&) = delete;
 };
 
 std::shared_ptr<ForwardState> BuildForwardState(Weights weights, const LoadOptions& options) {
   ValidateLoadOptions(options);
   const KernelTable* kernels = RequireKernels(options.backend);
-  if (options.quant == LoadOptions::Quant::Int8) {
-    RequireInt8Kernels(*kernels);
-    if (!weights.is_q8) {
-      weights.quantize_q8();
-    }
-  } else if (weights.is_q8) {
-    throw Error("Qwen2Model: q8 weights require LoadOptions::Quant::Int8");
-  }
+  RequireQuant(*kernels, options.quant);
   ValidateWeights(weights);
-  return std::make_shared<ForwardState>(std::move(weights), kernels, options.threads);
+  if (weights.quant == LoadOptions::Quant::F32) {
+    ConvertWeights(weights, options.quant);
+  } else if (SameStorage(weights.quant, options.quant)) {
+    weights.quant = options.quant;
+  } else {
+    throw Error(std::string("Qwen2Model: ") + quant_name(weights.quant) +
+                " weights cannot be used as " + quant_name(options.quant));
+  }
+  const ThreadPoolOptions threads = {
+      .threads = options.threads == 0 ? ThreadPool::default_threads() : options.threads,
+      .efficiency_threads = options.efficiency_threads,
+      .schedule = options.schedule,
+  };
+  return std::make_shared<ForwardState>(std::move(weights), kernels, threads);
 }
 
 namespace {
@@ -270,24 +226,12 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
   const int q_dim = n_heads * head_dim;
   const int kv_dim = n_kv_heads * head_dim;
   const int64_t n64 = n;
-  const bool q8 = state.weights.is_q8;
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-  const auto matmul = [&](const float* x, const std::vector<float>& f32, const Q8Matrix& q,
-                          const float* bias, float* y, int rows, int cols) {
-    if (q8) {
-      if (n > 1) {
-        kernels.gemm_q8(x, q.view(), bias, y, n, state.pool);
-      } else {
-        kernels.gemv_q8(q.view(), x, bias, y, state.pool);
-      }
-      return;
-    }
-    if (n > 1) {
-      kernels.gemm_f32(x, f32.data(), bias, y, n, rows, cols, state.pool);
-    } else {
-      kernels.gemv_f32(f32.data(), x, bias, y, rows, cols, state.pool);
-    }
+  const auto prepare = [&](const float* x, int rows, int cols) {
+    return PrepareInput(kernels, state.weights.quant, x, rows, cols, state.input);
   };
+  const auto multiply = [&](const Linear& w, const LinearInput& input, const float* bias,
+                            float* y) { Multiply(kernels, w, input, bias, y, n, state.pool); };
 
   state.x.resize(static_cast<size_t>(n64 * hidden));
   state.xn.resize(static_cast<size_t>(n64 * hidden));
@@ -308,12 +252,7 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
 
   for (int i = 0; i < n; ++i) {
     float* destination = state.x.data() + static_cast<int64_t>(i) * hidden;
-    if (q8) {
-      dequantize_row_q8(state.weights.q_embed.view(), tokens[i], destination);
-    } else {
-      const float* row = state.weights.embed.data() + static_cast<int64_t>(tokens[i]) * hidden;
-      std::copy(row, row + hidden, destination);
-    }
+    CopyRow(state.embed, tokens[i], destination);
   }
   if (hidden_states != nullptr) {
     hidden_states->insert(hidden_states->end(), state.x.begin(), state.x.end());
@@ -321,14 +260,16 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
 
   for (int layer = 0; layer < config.n_layers; ++layer) {
     const LayerWeights& lw = state.weights.layers[static_cast<size_t>(layer)];
+    const LayerLinears& linears = state.linears[static_cast<size_t>(layer)];
 
     for (int i = 0; i < n; ++i) {
       kernels.rmsnorm(state.x.data() + static_cast<int64_t>(i) * hidden, lw.attn_norm.data(),
                       state.xn.data() + static_cast<int64_t>(i) * hidden, hidden, config.rms_eps);
     }
-    matmul(state.xn.data(), lw.wq, lw.q_wq, lw.bq.data(), state.q.data(), q_dim, hidden);
-    matmul(state.xn.data(), lw.wk, lw.q_wk, lw.bk.data(), state.k.data(), kv_dim, hidden);
-    matmul(state.xn.data(), lw.wv, lw.q_wv, lw.bv.data(), state.v.data(), kv_dim, hidden);
+    const LinearInput attn_input = prepare(state.xn.data(), n, hidden);
+    multiply(linears.wq, attn_input, lw.bq.data(), state.q.data());
+    multiply(linears.wk, attn_input, lw.bk.data(), state.k.data());
+    multiply(linears.wv, attn_input, lw.bv.data(), state.v.data());
 
     for (int i = 0; i < n; ++i) {
       const int pos = pos0 + i;
@@ -389,7 +330,7 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
       }
     }
 
-    matmul(state.attn.data(), lw.wo, lw.q_wo, nullptr, state.proj.data(), hidden, q_dim);
+    multiply(linears.wo, prepare(state.attn.data(), n, q_dim), nullptr, state.proj.data());
     for (int i = 0; i < n; ++i) {
       kernels.axpy(1.0f, state.proj.data() + static_cast<int64_t>(i) * hidden,
                    state.x.data() + static_cast<int64_t>(i) * hidden, hidden);
@@ -399,14 +340,15 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
       kernels.rmsnorm(state.x.data() + static_cast<int64_t>(i) * hidden, lw.mlp_norm.data(),
                       state.xn.data() + static_cast<int64_t>(i) * hidden, hidden, config.rms_eps);
     }
-    matmul(state.xn.data(), lw.w_gate, lw.q_gate, nullptr, state.gate.data(), intermediate, hidden);
-    matmul(state.xn.data(), lw.w_up, lw.q_up, nullptr, state.up.data(), intermediate, hidden);
+    const LinearInput mlp_input = prepare(state.xn.data(), n, hidden);
+    multiply(linears.gate, mlp_input, nullptr, state.gate.data());
+    multiply(linears.up, mlp_input, nullptr, state.up.data());
     for (int i = 0; i < n; ++i) {
       kernels.silu_mul(state.gate.data() + static_cast<int64_t>(i) * intermediate,
                        state.up.data() + static_cast<int64_t>(i) * intermediate,
                        state.act.data() + static_cast<int64_t>(i) * intermediate, intermediate);
     }
-    matmul(state.act.data(), lw.w_down, lw.q_down, nullptr, state.mlp.data(), hidden, intermediate);
+    multiply(linears.down, prepare(state.act.data(), n, intermediate), nullptr, state.mlp.data());
     for (int i = 0; i < n; ++i) {
       kernels.axpy(1.0f, state.mlp.data() + static_cast<int64_t>(i) * hidden,
                    state.x.data() + static_cast<int64_t>(i) * hidden, hidden);
@@ -427,22 +369,11 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
   }
 
   if (all_logits) {
-    if (q8) {
-      kernels.gemm_q8(state.xn.data(), state.weights.q_embed.view(), nullptr, logits.data(), n,
-                      state.pool);
-    } else {
-      kernels.gemm_f32(state.xn.data(), state.weights.embed.data(), nullptr, logits.data(), n,
-                       config.vocab, hidden, state.pool);
-    }
+    multiply(state.embed, prepare(state.xn.data(), n, hidden), nullptr, logits.data());
   } else {
     const float* last_hidden = state.xn.data() + static_cast<int64_t>(n - 1) * hidden;
-    if (q8) {
-      kernels.gemv_q8(state.weights.q_embed.view(), last_hidden, nullptr, logits.data(),
-                      state.pool);
-    } else {
-      kernels.gemv_f32(state.weights.embed.data(), last_hidden, nullptr, logits.data(),
-                       config.vocab, hidden, state.pool);
-    }
+    Multiply(kernels, state.embed, prepare(last_hidden, 1, hidden), nullptr, logits.data(), 1,
+             state.pool);
   }
 }
 
@@ -531,17 +462,9 @@ Qwen2Model::~Qwen2Model() = default;
 std::unique_ptr<Qwen2Model> Qwen2Model::load(const std::filesystem::path& dir,
                                              const LoadOptions& options) {
   detail::ValidateLoadOptions(options);
-  const KernelTable* kernels = detail::RequireKernels(options.backend);
-  if (options.quant == LoadOptions::Quant::Int8) {
-    detail::RequireInt8Kernels(*kernels);
-  }
-  const ModelConfig config = ModelConfig::from_json(dir / "config.json");
-  Weights weights;
-  {
-    SafetensorsFile file = SafetensorsFile::open(dir / "model.safetensors");
-    weights = Weights::from_safetensors(file, config, options.quant == LoadOptions::Quant::Int8);
-  }
-  return from_weights(std::move(weights), options);
+  detail::RequireSource(dir, options.quant);
+  detail::RequireQuant(*detail::RequireKernels(options.backend), options.quant);
+  return from_weights(detail::LoadWeights(dir, options.quant), options);
 }
 
 std::unique_ptr<Qwen2Model> Qwen2Model::from_weights(Weights weights, const LoadOptions& options) {
