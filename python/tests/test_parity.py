@@ -7,6 +7,7 @@ directory, so every PASS and FAIL path runs hermetically.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -529,3 +530,48 @@ def test_int4_engine_error_fails(editing, capsys, monkeypatch, variable):
 def test_int4_needs_a_backend_that_has_it(editing, capsys):
     assert run_parity(editing, checks="int4", backends="accelerate,metal") == 1
     assert capsys.readouterr().out.startswith("INT4 FAIL no ")
+
+
+def add_other_model(workspace, monkeypatch) -> Path:
+    """A second model with goldens and a summary of its own; returns their folder."""
+    other = workspace.root / "model" / "Qwen2.5-1.5B-Instruct"
+    other.mkdir()
+    (other / "config.json").write_text("{}", encoding="utf-8")
+    digest = hashlib.sha256(b"{}").hexdigest()
+    (first,) = workspace.goldens.iterdir()
+    goldens = workspace.goldens / f"{other.name}@{digest}"
+    shutil.copytree(first, goldens)
+    summary = json.loads((FIXTURES / "goldens_summary.json").read_text(encoding="utf-8"))
+    summary["model"]["config_sha256"] = digest
+    (goldens / "goldens_summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    # Its goldens only: finding the first model's would be a wrong comparison.
+    shutil.rmtree(first)
+    workspace.model = other
+    return goldens
+
+
+def test_another_model_uses_its_own_goldens_and_summary(workspace, capsys, monkeypatch):
+    goldens = add_other_model(workspace, monkeypatch)
+    assert run_parity(workspace, checks="logits,greedy") == 0
+    assert re.search(r"^GREEDY PASS prompts=3 tokens=32 identical=3$", capsys.readouterr().out, re.M)
+
+    path = goldens / "goldens_summary.json"
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    for prompt in summary["prompts"]:
+        prompt["greedy32"][0] += 1
+        prompt["greedy_top2_margin"][0] = 1.0
+    path.write_text(json.dumps(summary), encoding="utf-8")
+    assert run_parity(workspace, checks="greedy") == 1
+
+
+def test_another_model_without_a_summary_is_refused(workspace, capsys, monkeypatch):
+    goldens = add_other_model(workspace, monkeypatch)
+    (goldens / "goldens_summary.json").unlink()
+    assert run_parity(workspace, checks="greedy") == 1
+    assert "golden_logits.py" in capsys.readouterr().err
+
+
+def test_another_model_has_no_perplexity_reference(workspace, capsys, monkeypatch):
+    add_other_model(workspace, monkeypatch)
+    assert run_parity(workspace, checks="logits,ppl") == 2
+    assert "ppl" in capsys.readouterr().err
