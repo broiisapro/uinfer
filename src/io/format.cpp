@@ -44,7 +44,8 @@ std::string FileError(const std::filesystem::path& path, const std::string& deta
   return "uinfer file '" + path.string() + "': " + detail;
 }
 
-// How the linears and the embedding are stored for one quant.
+// How the linears are stored for one quant, and the embedding with them unless
+// it takes the other choice that int4 has.
 struct Storage {
   const char* kind = "f32";
   int group = 0;           // Required group; 0 for the kinds without groups.
@@ -73,6 +74,11 @@ Storage StorageFor(Quant quant) {
   throw Error("uinfer file: unknown quant value");
 }
 
+// The embedding of an int4 model may be stored like this instead.
+constexpr Storage kInt8Embedding = {"q8_row"};
+
+bool EmbeddingMayBeInt8(Quant quant) { return quant == Quant::Int4 || quant == Quant::Int4Rtn; }
+
 bool IsQ8(Quant quant) { return std::string(StorageFor(quant).kind).starts_with("q8"); }
 
 // One tensor of the model: its name and shape, and the members of Weights that
@@ -90,6 +96,7 @@ struct Slot {
   Pointer<Q8Matrix> q8 = nullptr;
   Pointer<Q4Matrix> q4 = nullptr;
   Pointer<BF16Matrix> bf16 = nullptr;
+  bool is_embedding = false;
 
   bool is_matrix() const { return cols != 0; }
   // Never overflows: both factors come from positive ints.
@@ -114,7 +121,7 @@ std::vector<Slot<W>> SlotsOf(W& weights) {
   std::vector<Slot<W>> slots;
   slots.push_back({config.tied_embeddings ? "model.embed_tokens.weight" : "lm_head.weight",
                    config.vocab, hidden, &weights.embed, &weights.q_embed, &weights.q4_embed,
-                   &weights.bf_embed});
+                   &weights.bf_embed, /*is_embedding=*/true});
   for (size_t i = 0; i < weights.layers.size(); ++i) {
     auto& layer = weights.layers[i];
     const std::string prefix = "model.layers." + std::to_string(i) + ".";
@@ -312,6 +319,23 @@ void CheckMatrixShape(const std::filesystem::path& out, const Slot<const Weights
   }
 }
 
+// Whether the embedding is written from `q8`. An int4 model has it in exactly one
+// of two members; two would leave open which one is meant.
+bool WritesInt8Embedding(const std::filesystem::path& out, const Slot<const Weights>& slot,
+                         Quant quant) {
+  if (!slot.is_embedding || !EmbeddingMayBeInt8(quant)) {
+    return false;
+  }
+  const bool int4 = !slot.q4->q.empty();
+  const bool int8 = !slot.q8->q.empty();
+  if (int4 == int8) {
+    throw Error(
+        FileError(out, "tensor '" + slot.name + "' is stored " +
+                           (int4 ? "both in int4 and in int8" : "neither in int4 nor in int8")));
+  }
+  return int8;
+}
+
 template <typename T>
 Block BlockOf(const std::vector<T>& values) {
   return {values.data(), values.size() * sizeof(T)};
@@ -354,7 +378,9 @@ void write_uinfer(const std::filesystem::path& out, const Weights& weights, Quan
 
   int common_group = -1;
   for (const Slot<const Weights>& slot : SlotsOf(weights)) {
-    const Storage wanted = slot.is_matrix() ? storage : Storage{};
+    const Storage wanted = !slot.is_matrix()                       ? Storage{}
+                           : WritesInt8Embedding(out, slot, quant) ? kInt8Embedding
+                                                                   : storage;
     const std::string kind = wanted.kind;
     int group = 0;
     Block data;
@@ -667,10 +693,14 @@ Weights read_uinfer(const std::filesystem::path& path) {
   for (const Slot<Weights>& slot : slots) {
     const Entry& entry = entries.at(slot.name);
     const std::string where = FileError(path, "tensor '" + slot.name + "': ");
-    const Storage wanted = slot.is_matrix() ? storage : Storage{};
+    const bool may_be_int8 = slot.is_embedding && EmbeddingMayBeInt8(*quant);
+    const Storage wanted = !slot.is_matrix()                                  ? Storage{}
+                           : may_be_int8 && entry.kind == kInt8Embedding.kind ? kInt8Embedding
+                                                                              : storage;
     if (entry.kind != wanted.kind) {
-      throw Error(where + "kind '" + entry.kind + "', expected '" + wanted.kind + "' for quant " +
-                  quant_text);
+      throw Error(where + "kind '" + entry.kind + "', expected '" + wanted.kind + "'" +
+                  (may_be_int8 ? std::string(" or '") + kInt8Embedding.kind + "'" : "") +
+                  " for quant " + quant_text);
     }
     if (entry.shape != slot.shape()) {
       throw Error(where + "'shape' does not match the config");

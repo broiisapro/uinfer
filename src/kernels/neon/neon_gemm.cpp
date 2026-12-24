@@ -10,7 +10,8 @@
 namespace uinfer {
 namespace {
 
-// Tiled f32 GEMM: Y[N,M] = X[N,K] W[M,K]^T + bias.
+// Tiled f32 GEMM: Y[N,M] = X[N,K] W[M,K]^T + bias. Weights in another format
+// are widened to f32 one packed panel at a time and use the same tiles.
 //
 // The register tile is 8 tokens x 12 weight rows. Its 24 accumulators plus
 // three weight vectors and two token vectors use 29 of the 32 vector
@@ -166,10 +167,13 @@ constexpr TileFn kTiles[kTokens + 1] = {nullptr,     TileNx12<1>, TileNx12<2>,
                                         TileNx12<3>, TileNx12<4>, TileNx12<5>,
                                         TileNx12<6>, TileNx12<7>, Tile8x12};
 
+// Packs weight rows [row, row + rows) and terms [col, col + depth) for a tile.
+using PackPanelFn = FunctionRef<void(int64_t row, int rows, int col, int depth, float* out)>;
+
 // The weight rows [begin, end) for all n tokens. `shared_x` holds the tokens packed
 // by PackBlock, for n <= kTokenBlock; if it is null, they are packed here.
-void GemmRows(const float* x, const float* w, const float* bias, float* y, int n, int m, int k,
-              int64_t begin, int64_t end, const float* shared_x) {
+void GemmRows(const float* x, const float* bias, float* y, int n, int m, int k, int64_t begin,
+              int64_t end, const float* shared_x, PackPanelFn pack_panel) {
   const int depth_max = std::min(k, kDepth);
   const int tokens_max = shared_x == nullptr ? std::min(n, kTokenBlock) : 0;
   const std::unique_ptr<float[]> packed(
@@ -199,7 +203,7 @@ void GemmRows(const float* x, const float* w, const float* bias, float* y, int n
       }
       for (int64_t r = begin; r < end; r += kRows) {
         const int rows = static_cast<int>(std::min<int64_t>(end - r, kRows));
-        PackRows(w + r * k + j, k, rows, depth, packed_w);
+        pack_panel(r, rows, j, depth, packed_w);
         for (int i = 0; i < block_tokens; i += kTokens) {
           const int tokens = std::min(block_tokens - i, kTokens);
           const TileFn tile = kTiles[tokens];
@@ -247,14 +251,12 @@ void PackBlock(const float* x, int tokens, int k, float* out, ThreadPool& pool) 
   });
 }
 
-}  // namespace
-
-void NeonGemmF32Tiled(const float* x, const float* w, const float* bias, float* y, int n, int m,
-                      int k, ThreadPool& pool) {
+void TiledGemm(const float* x, const float* bias, float* y, int n, int m, int k,
+               PackPanelFn pack_panel, ThreadPool& pool) {
   if (pool.schedule() == Schedule::Static) {
     // One chunk per thread: packing in each costs less than another parallel step.
     pool.parallel_for(0, m, kRowGrain, [&](int64_t begin, int64_t end) {
-      GemmRows(x, w, bias, y, n, m, k, begin, end, nullptr);
+      GemmRows(x, bias, y, n, m, k, begin, end, nullptr, pack_panel);
     });
     return;
   }
@@ -267,9 +269,36 @@ void NeonGemmF32Tiled(const float* x, const float* w, const float* bias, float* 
     float* block_y = y + static_cast<int64_t>(block) * m;
     PackBlock(block_x, tokens, k, packed.get(), pool);
     pool.parallel_for(0, m, kRowGrain, [&](int64_t begin, int64_t end) {
-      GemmRows(block_x, w, bias, block_y, tokens, m, k, begin, end, packed.get());
+      GemmRows(block_x, bias, block_y, tokens, m, k, begin, end, packed.get(), pack_panel);
     });
   }
+}
+
+}  // namespace
+
+void NeonGemmF32Tiled(const float* x, const float* w, const float* bias, float* y, int n, int m,
+                      int k, ThreadPool& pool) {
+  TiledGemm(
+      x, bias, y, n, m, k,
+      [&](int64_t row, int rows, int col, int depth, float* out) {
+        PackRows(w + row * k + col, k, rows, depth, out);
+      },
+      pool);
+}
+
+void NeonGemmWidened(const float* x, const float* bias, float* y, int n, int m, int k,
+                     FunctionRef<void(int64_t row, int col, int count, float* out)> widen,
+                     ThreadPool& pool) {
+  TiledGemm(
+      x, bias, y, n, m, k,
+      [&](int64_t row, int rows, int col, int depth, float* out) {
+        float wide[kRows * kDepth];
+        for (int r = 0; r < rows; ++r) {
+          widen(row + r, col, depth, wide + static_cast<int64_t>(r) * kDepth);
+        }
+        PackRows(wide, kDepth, rows, depth, out);
+      },
+      pool);
 }
 
 }  // namespace uinfer
