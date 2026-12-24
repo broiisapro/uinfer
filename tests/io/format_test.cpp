@@ -118,6 +118,15 @@ uinfer::Weights MakeWeights(Quant quant, bool tied = true) {
   return weights;
 }
 
+// Int4 linears with the embedding in int8, one scale per row.
+uinfer::Weights MakeInt8EmbeddingWeights(Quant quant, bool tied = true) {
+  uinfer::Weights weights = MakeWeights(quant, tied);
+  Bits bits;
+  weights.q4_embed = {};
+  weights.q_embed = {bits.make<int8_t>(7 * 128), bits.make<float>(7), 7, 128, 0};
+  return weights;
+}
+
 template <typename T>
 bool SameBits(const std::vector<T>& a, const std::vector<T>& b) {
   return a.size() == b.size() &&
@@ -258,6 +267,7 @@ size_t FilesIn(const std::filesystem::path& dir) {
 
 const std::string kQ = "model.layers.0.self_attn.q_proj.weight";
 const std::string kNorm = "model.norm.weight";
+const std::string kEmbedding = "model.embed_tokens.weight";
 
 class Convert : public ::testing::TestWithParam<Quant> {};
 
@@ -435,6 +445,18 @@ TEST(UinferFile, RefusedWeightsLeaveTheOldFileAlone) {
   weights.layers[0].q4_wo.group = 64;
   weights.layers[0].q4_wo.scale_f16.resize(256);
   expect_error(weights, Quant::Int4, "differs from the other tensors'");
+
+  // Int4 takes its embedding from exactly one of two members.
+  weights = MakeInt8EmbeddingWeights(Quant::Int4);
+  weights.q4_embed = MakeWeights(Quant::Int4).q4_embed;
+  expect_error(weights, Quant::Int4, "both in int4 and in int8");
+  weights.q4_embed = {};
+  weights.q_embed = {};
+  expect_error(weights, Quant::Int4, "neither in int4 nor in int8");
+  weights = MakeInt8EmbeddingWeights(Quant::Int4);
+  weights.q_embed.group = 32;
+  weights.q_embed.scale.resize(7 * 4);
+  expect_error(weights, Quant::Int4, "expected 0");
 
   weights = MakeWeights(Quant::Bf16);
   std::swap(weights.layers[0].bf_gate.rows, weights.layers[0].bf_gate.cols);
@@ -618,6 +640,63 @@ TEST(UinferFile, Int4GroupsMustAllBeEqual) {
   parts.tensor(kQ)["scale_bytes"] = 512;
   WriteFile(path, parts.join());
   ExpectReadError(path, {kQ, "differs from the other tensors'"});
+}
+
+TEST(UinferFile, Int4RoundTripWithInt8Embedding) {
+  const uinfer_test::TempDir dir;
+  const std::filesystem::path first = dir.path() / "first.uinfer";
+  const std::filesystem::path second = dir.path() / "second.uinfer";
+  for (const Quant quant : {Quant::Int4, Quant::Int4Rtn}) {
+    for (const bool tied : {true, false}) {
+      SCOPED_TRACE(std::string(uinfer::quant_name(quant)) + (tied ? " tied" : " untied"));
+      const uinfer::Weights weights = MakeInt8EmbeddingWeights(quant, tied);
+      uinfer::write_uinfer(first, weights, quant);
+      Parts parts(ReadFile(first));
+      const Json& entry = parts.tensor(tied ? kEmbedding : "lm_head.weight");
+      EXPECT_EQ(entry.at("kind"), "q8_row");
+      EXPECT_EQ(entry.at("group"), 0);
+      EXPECT_EQ(entry.at("data_bytes"), 7 * 128);
+      EXPECT_EQ(entry.at("scale_bytes"), 7 * 4);
+      EXPECT_EQ(parts.tensor(kQ).at("kind"), "q4_group");
+
+      const uinfer::Weights loaded = uinfer::read_uinfer(first);
+      EXPECT_EQ(loaded.quant, quant);
+      EXPECT_FALSE(loaded.is_q8);
+      ExpectSameWeights(weights, loaded);
+      uinfer::write_uinfer(second, loaded, quant);
+      EXPECT_TRUE(ReadFile(first) == ReadFile(second));
+    }
+  }
+}
+
+TEST(UinferFile, OnlyTheEmbeddingOfInt4MayBeInt8) {
+  const uinfer_test::TempDir dir;
+  const std::filesystem::path path = dir.path() / "model.uinfer";
+  uinfer::write_uinfer(path, MakeInt8EmbeddingWeights(Quant::Int4), Quant::Int4);
+  const std::string good = ReadFile(path);
+  const auto expect_error = [&](const std::string& bytes, const std::string& tensor,
+                                const char* key, const Json& value, const std::string& needle) {
+    Parts parts(bytes);
+    parts.tensor(tensor)[key] = value;
+    WriteFile(path, parts.join());
+    ExpectReadError(path, {tensor, needle});
+  };
+  expect_error(good, kQ, "kind", "q8_row", "expected 'q4_group'");
+  expect_error(good, kEmbedding, "kind", "q8_group", "expected 'q4_group' or 'q8_row'");
+  expect_error(good, kEmbedding, "kind", "f32", "expected 'q4_group' or 'q8_row'");
+  expect_error(good, kEmbedding, "group", 32, "expected 0");
+  expect_error(good, kEmbedding, "scale_bytes", 14, "scale_bytes");
+
+  // The linears still need one common group, whatever the embedding has.
+  Parts parts(good);
+  parts.tensor(kQ)["group"] = 64;
+  parts.tensor(kQ)["scale_bytes"] = 512;
+  WriteFile(path, parts.join());
+  ExpectReadError(path, {"differs from the other tensors'"});
+
+  // No other quant has the choice.
+  uinfer::write_uinfer(path, MakeWeights(Quant::Int8G32), Quant::Int8G32);
+  expect_error(ReadFile(path), kEmbedding, "kind", "q8_row", "expected 'q8_group'");
 }
 
 TEST_F(DamagedUinferFile, UnknownHeaderKeysAreIgnored) {
