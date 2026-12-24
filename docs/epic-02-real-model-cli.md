@@ -17,7 +17,7 @@ teacher-forced top-1 agreement (#93).
 | #73 int8 weight-only path | #87 | Per-row int8 linears and embedding, q8 forward branches, backend rejection |
 | #74 real-model parity | #93 | PyTorch fp32 logits/greedy/perplexity/int8 comparison over the real Qwen2.5-0.5B |
 | #75 decode hot path | #96 | Allocation-free warm decode and threaded attention heads |
-| #76 CLI skeleton | #88 | Six subcommands, shared option parsing, `info`, `dump-logits`, `ppl` |
+| #76 CLI skeleton | #88 | The first subcommands, shared option parsing, `info`, `dump-logits`, `ppl` |
 | #77 generation loop | #90 | `Generate`, `uinfer run`, streaming UTF-8, exact summary line |
 | #78 chat | #94 | ChatML template, interactive and one-shot chat, multi-turn KV reuse |
 | #79 benchmark record | #95 | `uinfer bench` table/JSON record and the demo tape |
@@ -43,7 +43,8 @@ documented accelerate q8 entries are the only skipped tests (#89).
 `Qwen2Model::load(dir, options)` reads `config.json`, opens `model.safetensors`, maps the Hugging Face
 tensor names into `Weights`, converts each BF16 tensor to f32 exactly (a 16-bit left shift), validates
 every shape against the config, and closes the file before returning (#86). Tied checkpoints need no
-`lm_head.weight`; an untied checkpoint's `lm_head.weight` is mapped into the single embedding matrix.
+`lm_head.weight`; a checkpoint with a separate output matrix is refused with an error (since #114), because `Weights` has
+room for only one.
 Missing and unexpected tensor names are reported together, sorted within each group, and an unsupported
 dtype is rejected with the tensor name. A backend that is not compiled in or not supported at runtime
 fails before the checkpoint is opened, so a bad `--backend` is a fast error (#86).
@@ -150,8 +151,8 @@ re-measured value matches the reference within 0.1% (#93).
 
 ### CLI subcommands and their contract (#88, #90, #94, #95, #99, #101)
 
-One executable dispatches six subcommands from `tools/uinfer/main.cpp`; every subcommand accepts
-`--help`, and the shared options are `--model`, `--backend`, `--quant`, `--threads` and `--max-seq`
+One executable dispatches every subcommand from `tools/uinfer/main.cpp`: the ones below, and `convert`,
+which was added later and writes a model as one `.uinfer` file (#114). Every subcommand accepts `--help`, and the shared options are `--model`, `--backend`, `--quant`, `--threads` and `--max-seq`
 (#88). Exit codes are 0 for success, 2 for a usage error (unknown flag, stray argument, missing or
 invalid value) and 1 for a runtime failure (#88).
 
