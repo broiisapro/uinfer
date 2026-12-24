@@ -155,7 +155,7 @@ FIXTURES = REPO_ROOT / "tests" / "fixtures" / "qwen-parity"
 PROMPTS_PATH = FIXTURES / "prompts.json"
 SUMMARY_PATH = FIXTURES / "goldens_summary.json"
 PPL_PATH = FIXTURES / "hf_ppl.json"
-HIDDEN_SUMMARY_PATH = REPO_ROOT / "tests" / "fixtures" / "vibevoice" / "hidden_summary.json"
+HIDDEN_SUMMARY_PATH = REPO_ROOT / "tests" / "fixtures" / "qwen-parity" / "vibevoice_hidden_summary.json"
 EXCERPT_PATH = REPO_ROOT / "tests" / "fixtures" / "wikitext2_test_excerpt.txt"
 
 CHECKS = ("logits", "greedy", "ppl", "int8", "int8-dot", "bf16", "int4", "hidden")

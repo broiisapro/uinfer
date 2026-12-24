@@ -29,7 +29,7 @@ Outputs, float32, in ``<model dir>/../goldens/<model>@<config sha256>/``:
 - ``<prompt>.tts.npy``: ``[n, hidden]`` after the second decoder;
 - ``text_type.npy``: ``[hidden]``, the type vector.
 
-``tests/fixtures/vibevoice/hidden_summary.json`` (committed) holds their
+``tests/fixtures/qwen-parity/vibevoice_hidden_summary.json`` (committed) holds their
 checksums, which ``uinfer-parity --check hidden`` verifies, and the versions
 used. ``--check`` recomputes everything and compares it with that file without
 writing anything. Run only one real-model process at a time.
@@ -58,7 +58,7 @@ from uinfer_validate.golden_logits import (  # noqa: E402
     sha256_file,
 )
 
-SUMMARY_PATH = REPO_ROOT / "tests" / "fixtures" / "vibevoice" / "hidden_summary.json"
+SUMMARY_PATH = PROMPTS_PATH.with_name("vibevoice_hidden_summary.json")
 REPO = "microsoft/VibeVoice-Realtime-0.5B"
 PACKAGE_COMMIT = "16fb2cb1217c9934a886e1948ffb06120caa2df5"
 TEXT_TYPE = 1
@@ -85,6 +85,18 @@ def verify_model(model_dir: Path) -> dict:
         "config_sha256": pins["config.json"][1],
         "weights_sha256": pins["model.safetensors"][1],
     }
+
+
+def refuse_random_weights(missing: list[str]) -> None:
+    """Raise when a tensor this reference uses was not in the checkpoint.
+
+    transformers fills missing tensors with random numbers and only warns. The
+    checkpoint does lack a part of the speech encoder, which is not used here.
+    """
+    used = ("model.language_model.", "model.tts_language_model.", "model.tts_input_types.")
+    random = sorted(name for name in missing if name.startswith(used))
+    if random:
+        raise SystemExit(f"hidden_ref: not in the checkpoint: {', '.join(random[:3])}")
 
 
 def reference_states(model, ids: list[int]) -> tuple[np.ndarray, np.ndarray]:
@@ -134,9 +146,14 @@ def main(argv: list[str] | None = None) -> int:
 
     torch.use_deterministic_algorithms(True)
     torch.set_num_threads(args.threads)
-    model = VibeVoiceStreamingForConditionalGenerationInference.from_pretrained(
-        model_dir, torch_dtype=torch.float32, attn_implementation="eager"
-    ).eval()
+    model, loading = VibeVoiceStreamingForConditionalGenerationInference.from_pretrained(
+        model_dir,
+        torch_dtype=torch.float32,
+        attn_implementation="eager",
+        output_loading_info=True,
+    )
+    refuse_random_weights(loading["missing_keys"])
+    model.eval()
 
     arrays = {"text_type": model.model.tts_input_types.weight[TEXT_TYPE].detach().numpy()}
     prompts = json.loads(PROMPTS_PATH.read_text(encoding="utf-8"))["prompts"]
@@ -178,7 +195,6 @@ def main(argv: list[str] | None = None) -> int:
     dest.mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
         (dest / name).write_bytes(data)
-    SUMMARY_PATH.parent.mkdir(parents=True, exist_ok=True)
     SUMMARY_PATH.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"hidden_ref: wrote {len(files)} arrays to {dest} and {SUMMARY_PATH}")
     return 0

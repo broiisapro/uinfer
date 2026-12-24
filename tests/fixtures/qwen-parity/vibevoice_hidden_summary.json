@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "model": {
+    "repo": "microsoft/VibeVoice-Realtime-0.5B",
+    "revision": "6bce5f06044837fe6d2c5d7a71a84f0416bd57e4",
+    "config_sha256": "caee2691e790b04054bbe14a753b40149fa7c0c16fadb58d9adf5412343dcf57",
+    "weights_sha256": "7758b150b8139deb48ac1ff6f181f745c8fedd5511232fd974b3eb217d83b514",
+    "dtype": "float32",
+    "device": "cpu",
+    "attn_implementation": "eager"
+  },
+  "environment": {
+    "vibevoice_commit": "16fb2cb1217c9934a886e1948ffb06120caa2df5",
+    "torch": "2.14.1",
+    "transformers": "4.51.3"
+  },
+  "files": {
+    "text_type.npy": {
+      "shape": [
+        896
+      ],
+      "sha256": "4cd5ca818f11758831285158ab9c17deee9695187f7e465f1fcb4353dcb23401"
+    },
+    "prose.lm.npy": {
+      "shape": [
+        16,
+        896
+      ],
+      "sha256": "f47ec8b05985b990ff0f2c8d8e05af49edc825cf129b844c94d03b18cca391e5"
+    },
+    "prose.tts.npy": {
+      "shape": [
+        16,
+        896
+      ],
+      "sha256": "b4321d70af60aee3c554b2405920ed4df3cdeced8e059924006007eda0c92403"
+    },
+    "python.lm.npy": {
+      "shape": [
+        64,
+        896
+      ],
+      "sha256": "ec23251af262a49cfc51a5b65ccfb2afe908cfcbe80d3bf934c8a45c1fb5f985"
+    },
+    "python.tts.npy": {
+      "shape": [
+        64,
+        896
+      ],
+      "sha256": "5ddbbc7084cc5a637003acbd71e3b22dfb73990810285262d3e7f3ae24f0626a"
+    },
+    "mixed.lm.npy": {
+      "shape": [
+        256,
+        896
+      ],
+      "sha256": "a83dbe39491c8b43b1d1221ace070e50cde6130a06920ca2448c0711e9c373f4"
+    },
+    "mixed.tts.npy": {
+      "shape": [
+        256,
+        896
+      ],
+      "sha256": "d833277f585d9264c7fe0b08b6d4c912cbfce0a460b8b52cd1bd094a32081f36"
+    }
+  }
+}

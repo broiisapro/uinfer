@@ -1,4 +1,4 @@
-"""``uinfer-parity --check hidden`` with a stand-in engine and small arrays."""
+"""``uinfer-parity --check hidden`` with a stand-in engine, and its reference script."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from uinfer_validate import parity
+from uinfer_validate import hidden_ref, parity
 from uinfer_validate.thresholds import HIDDEN_MAX_ABS
 
 HIDDEN = 8
@@ -137,3 +137,26 @@ def test_missing_reference_fails(workspace, capsys):
     assert run(workspace) == 1
     output = capsys.readouterr().out
     assert output.startswith("HIDDEN FAIL") and "hidden_ref.py" in output
+
+
+def test_reference_refuses_random_language_model_weights():
+    hidden_ref.refuse_random_weights(["model.acoustic_tokenizer.encoder.norm.weight"])
+    for name in (
+        "model.language_model.layers.3.mlp.up_proj.weight",
+        "model.tts_language_model.norm.weight",
+        "model.tts_input_types.weight",
+    ):
+        with pytest.raises(SystemExit, match="not in the checkpoint"):
+            hidden_ref.refuse_random_weights(["model.acoustic_tokenizer.x", name])
+
+
+def test_committed_summary_covers_both_decoders_and_is_the_pinned_model():
+    summary = json.loads(hidden_ref.SUMMARY_PATH.read_text(encoding="utf-8"))
+    prompts = json.loads(parity.PROMPTS_PATH.read_text(encoding="utf-8"))["prompts"]
+    shapes = {name: record["shape"] for name, record in summary["files"].items()}
+    expected = {f"{p['name']}.{stage}.npy": [len(p["ids"]), 896] for p in prompts for stage in ("lm", "tts")}
+    assert shapes == {"text_type.npy": [896], **expected}
+    pins = hidden_ref.read_lock()[hidden_ref.REPO]
+    assert summary["model"]["weights_sha256"] == pins["model.safetensors"][1]
+    assert summary["environment"]["vibevoice_commit"] == hidden_ref.PACKAGE_COMMIT
+    assert hidden_ref.PACKAGE_COMMIT in Path(hidden_ref.__file__).read_text(encoding="utf-8").split("# ///")[1]
