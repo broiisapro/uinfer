@@ -55,7 +55,8 @@ To repeat the PyTorch comparison:
 
 ```bash
 uv sync --project python --frozen
-uv run --project python python python/uinfer_validate/golden_logits.py --hidden --model models/Qwen2.5-0.5B
+uv run --project python python python/uinfer_validate/golden_logits.py --model models/Qwen2.5-0.5B
+git checkout -- tests/fixtures/qwen-parity/goldens_summary.json   # keep the committed reference
 uv run --project python uinfer-parity --model models/Qwen2.5-0.5B \
   --engine build/release/bin/uinfer --check logits,greedy,ppl,int8 --backends neon,ref,accelerate
 ```
