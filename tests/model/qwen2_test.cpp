@@ -1,20 +1,27 @@
 #include <uinfer/model.h>
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include <uinfer/error.h>
 #include <uinfer/kernels.h>
 #include <uinfer/kv_cache.h>
+#include <uinfer/safetensors.h>
 
 #include "../../src/model/qwen2_internal.h"
 #include "../thresholds.h"
@@ -190,6 +197,107 @@ TEST(Qwen2, TensorErrorsListEveryNameSorted) {
   const size_t first = message.find("model.layers.2.input_layernorm.weight");
   const size_t second = message.find("model.layers.2.mlp.down_proj.weight");
   EXPECT_LT(first, second) << message;
+}
+
+// The tiny checkpoint after `edit` changed its header and data.
+template <typename Edit>
+std::filesystem::path WriteEditedCheckpoint(const std::filesystem::path& folder, Edit&& edit) {
+  std::ifstream input(uinfer::test::TinyFixturePath("model.safetensors"), std::ios::binary);
+  uint64_t size = 0;
+  input.read(reinterpret_cast<char*>(&size), sizeof(size));
+  std::string text(size, ' ');
+  input.read(text.data(), static_cast<std::streamsize>(size));
+  std::string data{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+  nlohmann::json header = nlohmann::json::parse(text);
+  edit(header, data);
+  text = header.dump();
+  text.resize((text.size() + 7) / 8 * 8, ' ');
+  size = text.size();
+  std::filesystem::create_directories(folder);
+  const std::filesystem::path path = folder / "model.safetensors";
+  std::ofstream output(path, std::ios::binary);
+  output.write(reinterpret_cast<const char*>(&size), sizeof(size));
+  output << text << data;
+  return path;
+}
+
+class EditedCheckpoint : public testing::Test {
+ protected:
+  void SetUp() override {
+    std::string pattern =
+        (std::filesystem::temp_directory_path() / "uinfer_edited_XXXXXX").string();
+    ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
+    folder_ = pattern;
+  }
+  void TearDown() override {
+    std::error_code ignored;
+    std::filesystem::remove_all(folder_, ignored);
+  }
+  std::filesystem::path folder_;
+  uinfer::ModelConfig config_ =
+      uinfer::ModelConfig::from_json(uinfer::test::TinyFixturePath("config.json"));
+};
+
+TEST_F(EditedCheckpoint, SeparateOutputMatrixIsNotTheEmbedding) {
+  std::vector<float> head(static_cast<size_t>(config_.vocab) * config_.hidden);
+  for (size_t i = 0; i < head.size(); ++i) {
+    head[i] = 0.001f * static_cast<float>(i % 997);
+  }
+  const auto path = WriteEditedCheckpoint(folder_, [&](nlohmann::json& header, std::string& data) {
+    const size_t begin = data.size();
+    data.append(reinterpret_cast<const char*>(head.data()), head.size() * sizeof(float));
+    header["lm_head.weight"] = {{"dtype", "F32"},
+                                {"shape", {config_.vocab, config_.hidden}},
+                                {"data_offsets", {begin, data.size()}}};
+  });
+  const uinfer::SafetensorsFile file = uinfer::SafetensorsFile::open(path);
+  config_.tied_embeddings = false;
+  EXPECT_EQ(uinfer::Weights::from_safetensors(file, config_, false).embed, head);
+  // With one matrix for both, the second one is a mistake.
+  config_.tied_embeddings = true;
+  EXPECT_THROW(uinfer::Weights::from_safetensors(file, config_, false), uinfer::Error);
+}
+
+TEST_F(EditedCheckpoint, TensorsOfAnotherShapeAreNamed) {
+  for (const std::string name : {"model.layers.1.mlp.up_proj.weight", "model.norm.weight"}) {
+    const auto path = WriteEditedCheckpoint(folder_, [&](nlohmann::json& header, std::string&) {
+      nlohmann::json& shape = header.at(name).at("shape");
+      // As many elements as before, so that only the shape is wrong.
+      shape = shape.size() == 2 ? nlohmann::json{shape[1], shape[0]} : nlohmann::json{1, shape[0]};
+    });
+    const uinfer::SafetensorsFile file = uinfer::SafetensorsFile::open(path);
+    for (const bool quantize : {false, true}) {
+      const std::string message =
+          CaptureErrorMessage([&] { uinfer::Weights::from_safetensors(file, config_, quantize); });
+      EXPECT_NE(message.find("'" + name + "' has shape"), std::string::npos) << message;
+    }
+  }
+}
+
+// Both would read or write past the end of a buffer.
+TEST(Qwen2, ForwardRefusesPositionsAndCachesItHasNoRoomFor) {
+  uinfer::LoadOptions options;
+  options.backend = uinfer::Backend::Ref;
+  options.threads = 1;
+  const auto model = uinfer::Qwen2Model::load(uinfer::test::TinyFixturePath(""), options);
+  const uinfer::ModelConfig& config = model->config();
+  std::vector<float> logits(static_cast<size_t>(config.vocab));
+  const std::vector<int32_t> tokens = {1, 2, 3};
+  uinfer::KVCache longer(config, config.max_pos + 8);
+  longer.set_size(config.max_pos - 2);
+  EXPECT_THROW(model->forward(tokens, longer.size(), longer, logits), uinfer::Error);
+  EXPECT_EQ(longer.size(), config.max_pos - 2);
+  EXPECT_NO_THROW(model->forward(std::span(tokens).first(2), config.max_pos - 2, longer, logits));
+
+  for (int uinfer::ModelConfig::* field :
+       {&uinfer::ModelConfig::n_layers, &uinfer::ModelConfig::n_kv_heads,
+        &uinfer::ModelConfig::head_dim}) {
+    uinfer::ModelConfig other = config;
+    other.*field /= 2;
+    uinfer::KVCache cache(other, 16);
+    EXPECT_THROW(model->forward(tokens, 0, cache, logits), uinfer::Error);
+    EXPECT_EQ(cache.size(), 0);
+  }
 }
 
 TEST(Qwen2, LoadRejectsUnavailableBackend) {
