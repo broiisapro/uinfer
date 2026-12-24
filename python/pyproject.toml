@@ -19,6 +19,7 @@ dependencies = [
 uinfer-parity = "uinfer_validate.cli:parity"
 uinfer-bench = "uinfer_validate.cli:bench"
 uinfer-report = "uinfer_validate.cli:report"
+uinfer-gptq = "uinfer_validate.gptq:main"
 
 [dependency-groups]
 dev = [
