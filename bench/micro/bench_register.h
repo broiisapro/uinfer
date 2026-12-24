@@ -13,4 +13,7 @@ void RegisterGemmBenchmarks();
 /// a compiled backend has, and says on stderr which ones none of them has.
 void RegisterQuantBenchmarks();
 
+/// Registers the memory read bandwidth measurements.
+void RegisterBandwidthBenchmarks();
+
 }  // namespace uinfer::bench
