@@ -8,8 +8,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <uinfer/cpu_info.h>
@@ -99,6 +101,67 @@ TEST(NeonPaths, Int8DotMatchesRef) {
         std::vector<float> row(kRows + 1, kGuard);
         uinfer::NeonGemvQ8DotIsa(path, w, x.data(), x_scales[0], bias.data(), row.data(), three);
         EXPECT_EQ(std::memcmp(row.data(), got.data(), kRows * sizeof(float)), 0);
+      }
+    }
+  }
+}
+
+// The int8 GEMMs with f32 inputs. NeonGemmQ8 takes one by CPU and shape.
+TEST(NeonPaths, Int8GemmMatchesRef) {
+  const uinfer::CpuInfo& cpu = uinfer::CpuInfo::get();
+  using Gemm = std::function<void(const float*, const uinfer::QMatrix8&, const float*, float*, int,
+                                  uinfer::ThreadPool&)>;
+  std::vector<std::pair<std::string, Gemm>> paths = {{"widen", uinfer::NeonGemmQ8Widen},
+                                                     {"tiled", uinfer::NeonGemmQ8Tiled}};
+  const auto split = [](NeonInt8Isa isa) {
+    return [isa](const float* x, const uinfer::QMatrix8& w, const float* bias, float* y, int n,
+                 uinfer::ThreadPool& pool) {
+      ASSERT_TRUE(uinfer::NeonGemmQ8SplitIsa(isa, x, w, bias, y, n, pool));
+    };
+  };
+  if (cpu.dotprod) {
+    paths.emplace_back("split, SDOT", split(NeonInt8Isa::DotProd));
+  }
+  if (cpu.dotprod && cpu.i8mm) {
+    paths.emplace_back("split, SMMLA", split(NeonInt8Isa::I8mm));
+  }
+  uinfer::ThreadPool one(1);
+  uinfer::ThreadPool three(3);
+  std::mt19937 rng(5);
+  for (const int cols : {5, 17, 513, 2049}) {
+    std::vector<int8_t> q(static_cast<size_t>(kRows) * cols);
+    std::generate(q.begin(), q.end(),
+                  [&] { return static_cast<int8_t>(static_cast<int>(rng() % 255) - 127); });
+    const auto scale = Random(kRows, 6, 0.001f, 0.02f);
+    const auto bias = Random(kRows, 7, -1.0f, 1.0f);
+    uinfer::QMatrix8 w;
+    w.q = q.data();
+    w.scale = scale.data();
+    w.rows = kRows;
+    w.cols = cols;
+    for (const int n : {2, 4, 7, 8, 9, 32}) {
+      const auto x = Random(static_cast<size_t>(n) * cols, 8, -2.0f, 2.0f);
+      std::vector<float> want(static_cast<size_t>(n) * kRows);
+      Ref().gemm_q8(x.data(), w, bias.data(), want.data(), n, one);
+      std::vector<double> magnitude(want.size());
+      for (int i = 0; i < n; ++i) {
+        for (int r = 0; r < kRows; ++r) {
+          double sum = std::fabs(double{bias[static_cast<size_t>(r)]});
+          for (int j = 0; j < cols; ++j) {
+            sum += std::fabs(double{x[static_cast<size_t>(i) * cols + j]} *
+                             q[static_cast<size_t>(r) * cols + j] * scale[static_cast<size_t>(r)]);
+          }
+          magnitude[static_cast<size_t>(i) * kRows + r] = sum;
+        }
+      }
+      for (const auto& [name, gemm] : paths) {
+        SCOPED_TRACE(name + ", " + std::to_string(n) + " tokens, " + std::to_string(cols) +
+                     " columns");
+        std::vector<float> got(want.size() + 1, kGuard), again(got);
+        gemm(x.data(), w, bias.data(), got.data(), n, one);
+        ExpectNear(got, want, magnitude, uinfer::thresholds::INT8_KERNEL_REL_TOL);
+        gemm(x.data(), w, bias.data(), again.data(), n, three);
+        EXPECT_EQ(std::memcmp(got.data(), again.data(), got.size() * sizeof(float)), 0);
       }
     }
   }
