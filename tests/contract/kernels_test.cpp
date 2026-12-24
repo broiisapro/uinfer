@@ -108,19 +108,16 @@ TEST(Contract, OptionalKernelEntriesDefaultToNull) {
   ExpectNewEntriesNull(table);
 }
 
-// No backend implements the optional entries yet, and each table is still
-// complete for f32.
-TEST(Contract, OptionalKernelEntriesAreNullOnEveryBackend) {
-  for (const uinfer::Backend backend :
-       {uinfer::Backend::Ref, uinfer::Backend::Neon, uinfer::Backend::Accelerate,
-        uinfer::Backend::Avx2, uinfer::Backend::Sme}) {
-    SCOPED_TRACE(uinfer::backend_name(backend));
-    const KernelTable* table = uinfer::kernels_for(backend);
-    if (table != nullptr) {
-      EXPECT_NE(table->gemv_f32, nullptr);
-      ExpectNewEntriesNull(*table);
-    }
+// Accelerate stays an f32 backend.
+TEST(Contract, AccelerateHasOnlyF32Entries) {
+  const KernelTable* table = uinfer::kernels_for(uinfer::Backend::Accelerate);
+  if (table == nullptr) {
+    GTEST_SKIP() << "accelerate is not available in this build";
   }
+  EXPECT_NE(table->gemv_f32, nullptr);
+  EXPECT_EQ(table->gemv_q8, nullptr);
+  EXPECT_EQ(table->gemm_q8, nullptr);
+  ExpectNewEntriesNull(*table);
 }
 
 TEST(Contract, MetalHasNoKernelTable) {
