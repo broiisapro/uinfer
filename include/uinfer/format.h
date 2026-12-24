@@ -41,8 +41,9 @@ namespace uinfer {
 // "tensors" has one entry for every tensor the model needs, in any order, under
 // its Hugging Face name (the names Weights::from_safetensors lists). The
 // embedding is stored once: as "model.embed_tokens.weight" when
-// tie_word_embeddings is true, as "lm_head.weight" when it is false. Every key
-// shown above is present in every entry.
+// tie_word_embeddings is true, as "lm_head.weight" when it is false. A file of
+// the second kind can be written and read, but Qwen2Model does not run it. Every
+// key shown above is present in every entry.
 //
 //   kind      data block, row-major          data_bytes      scale block, scale_bytes
 //   f32       f32, any shape                 4 * elements    none, 0
