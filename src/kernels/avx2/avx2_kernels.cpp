@@ -9,6 +9,8 @@
 #include <immintrin.h>
 
 #include "../backends.h"
+#include "avx2_gemm_f32.h"
+#include "avx2_quant.h"
 
 namespace uinfer {
 namespace {
@@ -110,6 +112,10 @@ void GemvF32(const float* w, const float* x, const float* bias, float* y, int m,
 
 void GemmF32(const float* x, const float* w, const float* bias, float* y, int n, int m, int k,
              ThreadPool& pool) {
+  if (Avx2PackingPays(n, m)) {
+    Avx2PackedGemmF32(x, w, bias, y, n, m, k, pool);
+    return;
+  }
   pool.parallel_for(0, m, kRowGrain, [&](int64_t begin, int64_t end) {
     for (int64_t r = begin; r < end; ++r) {
       const float* row = w + r * k;
@@ -404,6 +410,16 @@ const KernelTable& avx2_kernels() {
       .silu_mul = SiluMul,
       .dot = Dot,
       .axpy = Axpy,
+      .quantize_act_q8 = Avx2QuantizeActQ8,
+      .gemv_q8_dot = Avx2GemvQ8Dot,
+      .gemm_q8_dot = Avx2GemmQ8Dot,
+      .gemv_q8g = Avx2GemvQ8G,
+      .gemm_q8g = Avx2GemmQ8G,
+      .gemv_bf16 = Avx2GemvBF16,
+      .gemm_bf16 = Avx2GemmBF16,
+      .gemv_q4 = Avx2GemvQ4,
+      .gemm_q4 = Avx2GemmQ4,
+      .rmsnorm_quant_q8 = Avx2RmsNormQuantQ8,
   };
   return table;
 }
