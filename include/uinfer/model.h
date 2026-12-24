@@ -233,6 +233,11 @@ class Qwen2Model {
   /// The model's architecture parameters.
   const ModelConfig& config() const;
 
+  /// The most positions one sequence can have on this model: `config().max_pos`,
+  /// and on the metal backend at most LoadOptions::max_seq, because the keys and
+  /// values on the device are allocated once for that many.
+  int max_positions() const;
+
   /// The kernel table selected at construction (never nullptr).
   const KernelTable& kernels() const;
 
@@ -240,7 +245,8 @@ class Qwen2Model {
   ThreadPool& pool();
 
   /// Runs the forward pass over `tokens[0..n-1]` (n >= 1) at positions
-  /// `[pos0, pos0 + n)` (0-based; pos0 >= 0, pos0 + n <= cache.max_seq()).
+  /// `[pos0, pos0 + n)` (0-based; pos0 >= 0, pos0 + n <= cache.max_seq(); on
+  /// the metal backend also <= max_positions()).
   ///
   /// For every layer: keys and values are written into `cache` at position
   /// `pos0 + i` before attention reads them, attention is causal over
@@ -253,9 +259,12 @@ class Qwen2Model {
   /// token, in token order). Values are pre-softmax f32 (the LM head output
   /// after the final RMSNorm); a sampler applies temperature/top-p itself.
   ///
-  /// The cache grows by n positions (cache.set_size(cache.size() + n)).
+  /// Afterwards `cache.size()` is `pos0 + n`. A `pos0` below the old size goes
+  /// back to that position: what followed it is dropped.
+  ///
   /// Throws Error on invalid `tokens` size, out-of-range positions, or a
-  /// short `logits` buffer.
+  /// short `logits` buffer. These are checked before anything is computed, and
+  /// the cache stays as it was.
   void forward(std::span<const int32_t> tokens, int pos0, KVCache& cache, std::span<float> logits,
                bool all_logits = false);
 
