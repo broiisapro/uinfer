@@ -81,7 +81,7 @@ class Engine {
     int kv_blocks = 1;
     /// Called on the engine's thread before every step; the tests use it to hold
     /// the engine at a known point.
-    std::function<void(const Engine&)> before_step;
+    std::function<void(const Engine&)> before_step = {};
   };
 
   /// The model and the tokenizer must outlive the engine, and nothing else may
