@@ -284,6 +284,12 @@ def compare_summary(committed: dict, fresh: dict) -> list[str]:
         if not ok:
             differences.append(name)
 
+    def close(old, new) -> bool:
+        if old is None:
+            return False
+        old, new = np.asarray(old, dtype=np.float64), np.asarray(new, dtype=np.float64)
+        return old.shape == new.shape and np.allclose(old, new, rtol=0.0, atol=1e-6)
+
     check("schema", committed.get("schema") == fresh["schema"])
     c_prompts = {prompt["name"]: prompt for prompt in committed.get("prompts", [])}
     f_prompts = {prompt["name"]: prompt for prompt in fresh["prompts"]}
@@ -293,21 +299,9 @@ def compare_summary(committed: dict, fresh: dict) -> list[str]:
         fresh_prompt = f_prompts[name]
         check(f"{name}.ids", committed_prompt.get("ids") == fresh_prompt["ids"])
         check(f"{name}.greedy32", committed_prompt.get("greedy32") == fresh_prompt["greedy32"])
-        for key in ("greedy_top2_margin",):
-            old = committed_prompt.get(key)
-            new = fresh_prompt[key]
-            check(
-                f"{name}.{key}",
-                old is not None
-                and np.allclose(np.asarray(old, dtype=np.float64), np.asarray(new, dtype=np.float64), rtol=0.0, atol=1e-6),
-            )
         check(f"{name}.top5_ids", committed_prompt.get("top5_ids") == fresh_prompt["top5_ids"])
-        old_top5 = committed_prompt.get("top5_logits")
-        check(
-            f"{name}.top5_logits",
-            old_top5 is not None
-            and np.allclose(np.asarray(old_top5, dtype=np.float64), np.asarray(fresh_prompt["top5_logits"], dtype=np.float64), rtol=0.0, atol=1e-6),
-        )
+        for numbers in ("greedy_top2_margin", "top5_logits"):
+            check(f"{name}.{numbers}", close(committed_prompt.get(numbers), fresh_prompt[numbers]))
         check(
             f"{name}.logits_shape",
             committed_prompt.get("logits_shape") == fresh_prompt["logits_shape"],
