@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -130,6 +132,8 @@ struct ForwardState {
   std::vector<float> act;
   std::vector<float> mlp;
   std::vector<float> scores;
+  std::vector<int32_t> tokens;
+  std::vector<RowPlace> places;
   InputBuffer input;
 
   ForwardState(Weights model_weights, const KernelTable* table, const ThreadPoolOptions& threads)
@@ -226,10 +230,12 @@ void ValidateForwardCall(const ModelConfig& config, std::span<const int32_t> tok
   }
 }
 
-// The forward pass over validated input. Reads and writes keys and values only
-// through `kv`; the caller records the new sequence length.
-void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, const KvView& kv,
-               std::span<float> logits, bool all_logits, std::vector<float>* hidden_states) {
+// The forward pass over validated input. Row i is tokens[i] at places[i]; rows of
+// one sequence come in order of position. Reads and writes keys and values only
+// through the places; the caller records the new sequence lengths.
+void RunLayers(ForwardState& state, std::span<const int32_t> tokens,
+               std::span<const RowPlace> places, std::span<float> logits, bool all_logits,
+               std::vector<float>* hidden_states) {
   const ModelConfig& config = state.config;
   const KernelTable& kernels = *state.kernels;
   const int n = static_cast<int>(tokens.size());
@@ -283,7 +289,7 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
     multiply(linears.qkv, normalize(lw.attn_norm), linears.qkv_bias.data(), state.qkv.data());
 
     for (int i = 0; i < n; ++i) {
-      const int pos = pos0 + i;
+      const auto& [pos, kv] = places[static_cast<size_t>(i)];
       float* q_row = state.qkv.data() + static_cast<int64_t>(i) * qkv_dim;
       float* k_row = q_row + q_dim;
       const float* v_row = k_row + kv_dim;
@@ -298,7 +304,7 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
     }
 
     const auto attend_head = [&](int h, int i) {
-      const int last = pos0 + i;
+      const auto& [last, kv] = places[static_cast<size_t>(i)];
       const float* q_row = state.qkv.data() + static_cast<int64_t>(i) * qkv_dim;
       float* attn_row = state.attn.data() + static_cast<int64_t>(i) * q_dim;
       const int kv_head = h / groups;
@@ -326,19 +332,14 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
         begin = end;
       }
     };
-    if (n == 1) {
-      state.pool.parallel_for(0, n_heads, 1, [&](int64_t begin, int64_t end) {
-        for (int64_t head = begin; head < end; ++head) {
-          attend_head(static_cast<int>(head), 0);
-        }
-      });
-    } else {
-      for (int i = 0; i < n; ++i) {
-        for (int h = 0; h < n_heads; ++h) {
-          attend_head(h, i);
+    // Every head has its own `scores`, so heads can run at the same time.
+    state.pool.parallel_for(0, n_heads, 1, [&](int64_t begin, int64_t end) {
+      for (int64_t head = begin; head < end; ++head) {
+        for (int i = 0; i < n; ++i) {
+          attend_head(static_cast<int>(head), i);
         }
       }
-    }
+    });
 
     multiply(linears.wo, prepare(state.attn.data(), n, q_dim), nullptr, state.proj.data());
     for (int i = 0; i < n; ++i) {
@@ -379,6 +380,16 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
     Multiply(kernels, state.embed, prepare(last_hidden, 1, hidden), nullptr, logits.data(), 1,
              state.pool);
   }
+}
+
+// RunLayers for consecutive tokens of one sequence.
+void RunSequence(ForwardState& state, std::span<const int32_t> tokens, int pos0, const KvView& kv,
+                 std::span<float> logits, bool all_logits, std::vector<float>* hidden_states) {
+  state.places.clear();
+  for (int i = 0; i < static_cast<int>(tokens.size()); ++i) {
+    state.places.push_back({pos0 + i, kv});
+  }
+  RunLayers(state, tokens, state.places, logits, all_logits, hidden_states);
 }
 
 // Extends a sequence's block table to `positions` positions. Unless commit() is
@@ -428,7 +439,7 @@ void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, 
                 std::span<float> logits, bool all_logits, std::vector<float>* hidden_states) {
   ValidateForwardCall(state.config, tokens, pos0, cache.max_seq(), cache.config(), logits.size(),
                       all_logits);
-  RunLayers(state, tokens, pos0, KvView(cache), logits, all_logits, hidden_states);
+  RunSequence(state, tokens, pos0, KvView(cache), logits, all_logits, hidden_states);
   cache.set_size(cache.size() + static_cast<int>(tokens.size()));
 }
 
@@ -443,9 +454,53 @@ void RunForwardPaged(ForwardState& state, std::span<const int32_t> tokens, int p
   }
   const int new_size = pos0 + static_cast<int>(tokens.size());
   TableGrowth growth(pool, table, new_size);
-  RunLayers(state, tokens, pos0, KvView(pool, table), logits, all_logits, nullptr);
+  RunSequence(state, tokens, pos0, KvView(pool, table), logits, all_logits, nullptr);
   growth.commit();
   table.size = new_size;
+}
+
+void RunForwardBatch(ForwardState& state, std::span<const BatchItem> items, PagedKVPool& pool,
+                     std::span<float> logits) {
+  if (items.empty()) {
+    throw Error("Qwen2Model::forward_batch: needs at least one item");
+  }
+  std::set<const BlockTable*> tables;
+  for (const BatchItem& item : items) {
+    if (item.table == nullptr) {
+      throw Error("Qwen2Model::forward_batch: an item has no table");
+    }
+    if (!tables.insert(item.table).second) {
+      throw Error("Qwen2Model::forward_batch: two items share a table");
+    }
+    ValidateForwardCall(state.config, {&item.token, 1}, item.pos, state.config.max_pos,
+                        pool.config(), logits.size(), false);
+    if (item.pos != item.table->size) {
+      throw Error("Qwen2Model::forward_batch: pos " + std::to_string(item.pos) +
+                  " must equal the table's size " + std::to_string(item.table->size));
+    }
+  }
+  if (logits.size() / static_cast<size_t>(state.config.vocab) < items.size()) {
+    throw Error("Qwen2Model::forward_batch: logits buffer has " + std::to_string(logits.size()) +
+                " elements, expected at least " +
+                std::to_string(items.size() * static_cast<size_t>(state.config.vocab)));
+  }
+  // When a later sequence finds the pool empty, the earlier ones give back what
+  // they took.
+  std::deque<TableGrowth> growths;
+  state.tokens.clear();
+  state.places.clear();
+  for (const BatchItem& item : items) {
+    growths.emplace_back(pool, *item.table, item.pos + 1);
+    state.tokens.push_back(item.token);
+    state.places.push_back({item.pos, KvView(pool, *item.table)});
+  }
+  RunLayers(state, state.tokens, state.places, logits, true, nullptr);
+  for (TableGrowth& growth : growths) {
+    growth.commit();
+  }
+  for (const BatchItem& item : items) {
+    ++item.table->size;
+  }
 }
 
 const ModelConfig& ForwardStateConfig(const ForwardState& state) { return state.config; }
@@ -493,6 +548,11 @@ void Qwen2Model::forward(std::span<const int32_t> tokens, int pos0, KVCache& cac
 void Qwen2Model::forward_paged(std::span<const int32_t> tokens, int pos0, PagedKVPool& pool,
                                BlockTable& table, std::span<float> logits, bool all_logits) {
   detail::RunForwardPaged(*impl_->state, tokens, pos0, pool, table, logits, all_logits);
+}
+
+void Qwen2Model::forward_batch(std::span<const BatchItem> items, PagedKVPool& pool,
+                               std::span<float> logits) {
+  detail::RunForwardBatch(*impl_->state, items, pool, logits);
 }
 
 }  // namespace uinfer

@@ -42,6 +42,11 @@ void RunForwardPaged(ForwardState& state, std::span<const int32_t> tokens, int p
                      PagedKVPool& pool, BlockTable& table, std::span<float> logits,
                      bool all_logits);
 
+/// One token of each sequence in `items` in one pass; row b of `logits` belongs
+/// to `items[b]`. On any error no table and no block has changed.
+void RunForwardBatch(ForwardState& state, std::span<const BatchItem> items, PagedKVPool& pool,
+                     std::span<float> logits);
+
 /// Accessors for the state's config, kernel table and pool (the same values
 /// Qwen2Model exposes publicly).
 const ModelConfig& ForwardStateConfig(const ForwardState& state);

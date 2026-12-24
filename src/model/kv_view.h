@@ -49,4 +49,11 @@ class KvView {
   const BlockTable* table_ = nullptr;
 };
 
+/// Where one input row belongs: its position in its sequence, and that
+/// sequence's keys and values.
+struct RowPlace {
+  int pos = 0;
+  KvView kv;
+};
+
 }  // namespace uinfer::detail
