@@ -47,7 +47,7 @@ ctest --preset release
   --temp 0 -n 32 --prompt "What is the capital of Canada? Answer in one word."
 ```
 
-On Linux, install `clang`, `cmake` 3.28 or newer and `ninja`, and use the preset `linux-x64` or `linux-arm64` in place of `release`. The program is then in `build/<preset>/bin/`.
+On Linux, install `git`, `curl`, `clang`, `cmake` 3.28 or newer and `ninja` (the package is called `ninja-build` on Ubuntu, and 24.04 has all of them), and use the preset `linux-x64` or `linux-arm64` in place of `release`. The program is then in `build/<preset>/bin/`.
 
 The other commands are `run`, `bench`, `ppl`, `dump-logits`, `convert` and `info`; each one explains itself with `--help`. `convert` writes a model as one `.uinfer` file, which loads without converting the weights again.
 
