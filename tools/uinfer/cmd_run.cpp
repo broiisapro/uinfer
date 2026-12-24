@@ -32,8 +32,12 @@ void PrintRunHelp() {
       "  --top-p P        nucleus threshold (default: 1.0)\n"
       "  --seed S         sampling seed (default: 0)\n"
       "  --print-ids      print generated ids instead of decoded text\n"
-      "  --backend B      ref, neon, accelerate, avx2 or auto (default: auto)\n"
-      "  --quant Q        f32 or int8 (default: f32)\n"
+      "  --tokenizer DIR  folder with tokenizer.json (default: next to the weights)\n"
+      "  --backend B      ref, neon, accelerate, avx2, sme, metal or auto\n"
+      "                   (default: auto)\n"
+      "  --quant Q        weight format: f32, int8, int8-dot, int8-g32, int8-g64,\n"
+      "                   int8-g128, bf16, int4 or int4-rtn (default: f32, or what\n"
+      "                   a .uinfer file holds); see 'uinfer info'\n"
       "  --threads K      worker threads, 0 = performance cores (default: 0)\n"
       "  --threads-e N    extra threads for efficiency cores (default: 0)\n"
       "  --schedule S     static or dynamic (default: dynamic with --threads-e,\n"
@@ -55,10 +59,11 @@ std::string JoinIds(const std::vector<int32_t>& ids) {
 }  // namespace
 
 int RunRun(std::span<const std::string> arguments) {
-  const CommandLine command_line(arguments,
-                                 {"model", "prompt", "ids", "n", "temp", "top-p", "seed", "backend",
-                                  "quant", "threads", "threads-e", "schedule", "max-seq"},
-                                 {"print-ids", "help"});
+  const CommandLine command_line(
+      arguments,
+      {"model", "tokenizer", "prompt", "ids", "n", "temp", "top-p", "seed", "backend", "quant",
+       "threads", "threads-e", "schedule", "max-seq"},
+      {"print-ids", "help"});
   if (command_line.Has("help")) {
     PrintRunHelp();
     return 0;
@@ -81,13 +86,13 @@ int RunRun(std::span<const std::string> arguments) {
   const bool print_ids = command_line.Has("print-ids");
 
   std::unique_ptr<Qwen2Model> model = LoadModel(options);
-  const bool has_tokenizer = std::filesystem::is_regular_file(options.model / "tokenizer.json");
+  const bool has_tokenizer = std::filesystem::is_regular_file(TokenizerFile(options));
   std::optional<Tokenizer> tokenizer;
   std::vector<int32_t> ids;
   if (prompt_text.has_value()) {
     if (!has_tokenizer) {
-      throw Error("model directory '" + options.model.string() +
-                  "' has no tokenizer.json for --prompt");
+      throw Error("--prompt needs a tokenizer, but there is no '" +
+                  TokenizerFile(options).string() + "'; see --tokenizer");
     }
     tokenizer.emplace(LoadTokenizer(options));
     ids = tokenizer->encode(*prompt_text);
@@ -97,8 +102,8 @@ int RunRun(std::span<const std::string> arguments) {
       // The tokenizer supplies the EOS id even when only ids are printed.
       tokenizer.emplace(LoadTokenizer(options));
     } else if (!print_ids) {
-      throw Error("model directory '" + options.model.string() +
-                  "' has no tokenizer.json to decode the generated ids");
+      throw Error("decoding the generated ids needs a tokenizer, but there is no '" +
+                  TokenizerFile(options).string() + "'; see --tokenizer and --print-ids");
     }
   }
 
@@ -144,7 +149,7 @@ int RunRun(std::span<const std::string> arguments) {
   }
 
   const std::string summary = FormatSummaryLine(result, ResolvedBackend(*model),
-                                                QuantName(options.quant), model->pool().size());
+                                                quant_name(options.quant), model->pool().size());
   std::fprintf(stderr, "%s\n", summary.c_str());
   return 0;
 }

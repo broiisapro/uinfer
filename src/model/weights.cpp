@@ -321,6 +321,7 @@ Weights Weights::from_safetensors(const SafetensorsFile& file, const ModelConfig
     load_matrix(prefix + "mlp.down_proj.weight", lw.w_down, lw.q_down);
   }
   weights.is_q8 = quantize_q8;
+  weights.quant = quantize_q8 ? LoadOptions::Quant::Int8 : LoadOptions::Quant::F32;
   return weights;
 }
 
@@ -350,6 +351,7 @@ void Weights::quantize_q8() {
     lw.q_down = QuantizeVector(lw.w_down, hidden, intermediate, prefix + "mlp.down_proj.weight");
   }
   is_q8 = true;
+  quant = LoadOptions::Quant::Int8;
 }
 
 }  // namespace uinfer
