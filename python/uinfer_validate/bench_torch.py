@@ -103,6 +103,8 @@ def benchmark_variant(
     )
     model.to(device)
     model.eval()
+    # Without an end token every run generates all the tokens its speed counts.
+    model.generation_config.eos_token_id = None
     input_ids = torch.tensor([prompt_ids(model_dir, pp)], dtype=torch.long, device=device)
 
     def synchronize() -> None:
@@ -125,12 +127,15 @@ def benchmark_variant(
         for _ in range(repetitions):
             elapsed, _ = timed(lambda: model(input_ids, use_cache=False))
             pp_samples.append(pp / elapsed)
-            full_elapsed, _ = timed(
+            full_elapsed, output = timed(
                 lambda: model.generate(input_ids, do_sample=False, max_new_tokens=tg + 1, use_cache=True)
             )
             first_elapsed, _ = timed(
                 lambda: model.generate(input_ids, do_sample=False, max_new_tokens=1, use_cache=True)
             )
+            generated = output.shape[1] - pp
+            if generated != tg + 1:
+                raise RuntimeError(f"bench_torch: generated {generated} tokens instead of {tg + 1}")
             tg_samples.append(tg / (full_elapsed - first_elapsed))
 
     version = f"torch {torch.__version__} / transformers {transformers.__version__}"
