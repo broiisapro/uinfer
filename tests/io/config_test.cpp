@@ -186,6 +186,9 @@ TEST(Config, RejectsValuesOfTheWrongTypeOrSize) {
   expect("rope_theta", "\"1e6\"", "must be a number");
   expect("tie_word_embeddings", "1", "must be a boolean");
   expect("use_sliding_window", "0", "must be a boolean");
+  // Fine as doubles, but infinite and zero in the f32 that is stored.
+  expect("rms_norm_eps", "1e300", "is out of range");
+  expect("rms_norm_eps", "1e-300", "is out of range");
   WriteConfig(path, "{\"hidden_size\": ");
   ExpectConfigError(path, {"malformed JSON"});
 }
