@@ -13,6 +13,7 @@
 
 #include "qwen2_internal.h"
 #include "rope_table.h"
+#include "weight_format.h"
 
 namespace uinfer {
 namespace detail {
@@ -64,6 +65,7 @@ void ValidateConfigGeometry(const ModelConfig& config) {
   if (!(config.rope_theta > 0.0)) {
     throw Error("Qwen2Model: rope_theta must be positive");
   }
+  RequireTiedEmbeddings(config);
 }
 
 void ExpectQ8Matrix(const Q8Matrix& matrix, int64_t rows, int64_t cols, const std::string& name) {
@@ -163,14 +165,6 @@ void ValidateWeights(const Weights& weights) {
   }
 }
 
-void RequireInt8Kernels(const KernelTable& kernels) {
-  if (kernels.gemv_q8 == nullptr || kernels.gemm_q8 == nullptr) {
-    throw Error(std::string("Qwen2Model: backend ") + kernels.name +
-                " has no int8 kernel path (gemv_q8/gemm_q8 are null); --quant int8 requires "
-                "a backend with q8 support");
-  }
-}
-
 }  // namespace
 
 struct ForwardState {
@@ -206,8 +200,8 @@ struct ForwardState {
 std::shared_ptr<ForwardState> BuildForwardState(Weights weights, const LoadOptions& options) {
   ValidateLoadOptions(options);
   const KernelTable* kernels = RequireKernels(options.backend);
+  RequireQuant(*kernels, options.quant);
   if (options.quant == LoadOptions::Quant::Int8) {
-    RequireInt8Kernels(*kernels);
     if (!weights.is_q8) {
       weights.quantize_q8();
     }
@@ -456,17 +450,9 @@ Qwen2Model::~Qwen2Model() = default;
 std::unique_ptr<Qwen2Model> Qwen2Model::load(const std::filesystem::path& dir,
                                              const LoadOptions& options) {
   detail::ValidateLoadOptions(options);
-  const KernelTable* kernels = detail::RequireKernels(options.backend);
-  if (options.quant == LoadOptions::Quant::Int8) {
-    detail::RequireInt8Kernels(*kernels);
-  }
-  const ModelConfig config = ModelConfig::from_json(dir / "config.json");
-  Weights weights;
-  {
-    SafetensorsFile file = SafetensorsFile::open(dir / "model.safetensors");
-    weights = Weights::from_safetensors(file, config, options.quant == LoadOptions::Quant::Int8);
-  }
-  return from_weights(std::move(weights), options);
+  detail::RequireSource(dir, options.quant);
+  detail::RequireQuant(*detail::RequireKernels(options.backend), options.quant);
+  return from_weights(detail::LoadWeights(dir, options.quant), options);
 }
 
 std::unique_ptr<Qwen2Model> Qwen2Model::from_weights(Weights weights, const LoadOptions& options) {
