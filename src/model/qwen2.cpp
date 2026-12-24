@@ -693,6 +693,10 @@ ThreadPool& Qwen2Model::pool() {
   return impl_->metal ? impl_->metal->pool() : detail::ForwardStatePool(*impl_->state);
 }
 
+int Qwen2Model::max_positions() const {
+  return impl_->metal != nullptr ? impl_->metal->max_positions() : config().max_pos;
+}
+
 void Qwen2Model::forward(std::span<const int32_t> tokens, int pos0, KVCache& cache,
                          std::span<float> logits, bool all_logits) {
   if (impl_->metal) {
