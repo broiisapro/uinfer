@@ -60,7 +60,8 @@ class SpeculativeDecoder {
   /// The draft stops early after proposing a stop token, because nothing can
   /// follow it. Every pass appends one token of the target's own on top of the
   /// accepted ones, except when an accepted stop token ends the sequence.
-  /// Throws Error when finished() or when the round does not fit in a cache.
+  /// Throws Error when finished() or when the round does not fit in a cache. After
+  /// a failed pass the tokens and caches are as before the round.
   RoundResult round(int k);
 
   /// The prompt followed by every token appended so far.
@@ -72,6 +73,8 @@ class SpeculativeDecoder {
  private:
   bool IsStop(int32_t token) const;
   void Propose(int k);
+  /// A round without the rollback at its end.
+  RoundResult ProposeAndVerify(int k);
   /// The target's distribution in row `row` of the last forward pass.
   std::vector<double> TargetProbabilities(size_t row) const;
 

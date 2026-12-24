@@ -166,6 +166,32 @@ TEST(Spec, RollbackKeepsCachesConsistent) {
   }
 }
 
+// The target runs out of room after the draft has made its guesses. Smaller
+// rounds must then go on as if nothing had happened.
+TEST(Spec, RoundThatFailsChangesNothing) {
+  const std::unique_ptr<Qwen2Model> target = Target();
+  const std::unique_ptr<Qwen2Model> draft = PerturbedDraft();
+  const std::vector<int32_t>& prompt = Prompt(0);
+  const int length = static_cast<int>(prompt.size());
+  KVCache target_cache(target->config(), length + 3);
+  KVCache draft_cache(draft->config(), length + 32);
+  SpeculativeDecoder decoder(*target, *draft, target_cache, draft_cache, prompt, kGreedy, {},
+                             [] { return 0.5; });
+  const std::vector<int32_t> before = decoder.tokens();
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_THROW(decoder.round(8), uinfer::Error);
+    EXPECT_EQ(decoder.tokens(), before);
+    ASSERT_EQ(target_cache.size(), length);
+    ASSERT_EQ(draft_cache.size(), length);
+  }
+  ASSERT_NO_FATAL_FAILURE(ExpectCacheHolds(*draft, draft_cache, decoder.tokens()));
+  while (target_cache.size() < length + 3) {
+    decoder.round(std::min(1, length + 2 - target_cache.size()));
+  }
+  const std::vector<int32_t> expected = TargetGreedy(*target, prompt, 4);
+  EXPECT_TRUE(std::equal(expected.begin(), expected.end(), decoder.tokens().begin() + length));
+}
+
 TEST(Spec, RoundWithoutProposalsUsesOnlyTheTarget) {
   const std::unique_ptr<Qwen2Model> target = Target();
   const std::unique_ptr<Qwen2Model> draft = PerturbedDraft();

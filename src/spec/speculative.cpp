@@ -118,6 +118,26 @@ RoundResult SpeculativeDecoder::round(int k) {
   if (finished()) {
     throw Error("speculative_generate: the sequence already ended with a stop token");
   }
+  // Whatever happens, both caches end up with exactly the tokens before the newest
+  // one: rejected proposals are dropped, and so is everything a pass that failed
+  // left behind. When every proposal was accepted the draft cache is already
+  // shorter than that, because the draft never processed its last proposal.
+  const auto roll_back = [this] {
+    const int processed = static_cast<int>(tokens_.size()) - 1;
+    target_cache_.truncate(std::min(target_cache_.size(), processed));
+    draft_cache_.truncate(std::min(draft_cache_.size(), processed));
+  };
+  try {
+    const RoundResult result = ProposeAndVerify(k);
+    roll_back();
+    return result;
+  } catch (...) {
+    roll_back();
+    throw;
+  }
+}
+
+RoundResult SpeculativeDecoder::ProposeAndVerify(int k) {
   Propose(k);
 
   // The target processes the pending token and all proposals in one pass. Row i
@@ -145,13 +165,6 @@ RoundResult SpeculativeDecoder::round(int k) {
   if (!rejected && !finished()) {
     tokens_.push_back(SampleIndex(TargetProbabilities(accepted), uniform_()));
   }
-
-  // Drop the rejected proposals and leave the newest token pending. When every
-  // proposal was accepted the draft cache is already shorter than that, because
-  // the draft never processed its last proposal.
-  const int processed = static_cast<int>(tokens_.size()) - 1;
-  target_cache_.truncate(processed);
-  draft_cache_.truncate(std::min(draft_cache_.size(), processed));
   return {.proposed = static_cast<int>(proposals_.size()), .accepted = static_cast<int>(accepted)};
 }
 

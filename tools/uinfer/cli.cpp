@@ -144,11 +144,11 @@ std::string QuantChoices() {
   return text;
 }
 
-LoadOptions::Quant ParseQuantOption(std::string_view text) {
+LoadOptions::Quant ParseQuantOption(std::string_view text, const char* option) {
   const std::optional<LoadOptions::Quant> quant = parse_quant(text);
   if (!quant.has_value()) {
-    throw UsageError("invalid value for '--quant': '" + std::string(text) + "' (expected " +
-                     QuantChoices() + ")");
+    throw UsageError("invalid value for '" + std::string(option) + "': '" + std::string(text) +
+                     "' (expected " + QuantChoices() + ")");
   }
   return *quant;
 }

@@ -27,9 +27,14 @@ std::optional<DraftOptions> ParseDraftOptions(const CommandLine& command_line,
   options.model.model = *path;
   options.model.quant = LoadOptions::Quant::F32;
   if (quant.has_value()) {
-    options.model.quant = ParseQuantOption(*quant);
+    options.model.quant = ParseQuantOption(*quant, "--draft-quant");
   } else if (detail::IsUinferFile(options.model.model)) {
     options.model.quant = detail::ReadUinferQuant(options.model.model);
+  }
+  if (options.model.quant != LoadOptions::Quant::F32 &&
+      options.model.backend == Backend::Accelerate) {
+    throw UsageError(std::string("a draft model with ") + quant_name(options.model.quant) +
+                     " weights is not supported by the accelerate backend (it runs f32 only)");
   }
   if (k.has_value()) {
     options.k = ParseCount(*k, "--spec-k", 1);
@@ -43,6 +48,7 @@ GenerateResult GenerateWithDraft(Qwen2Model& target, Qwen2Model& draft, KVCache&
                                  const std::function<void(int32_t)>& on_token) {
   using Clock = std::chrono::steady_clock;
   std::optional<Clock::time_point> first_token;
+  Clock::duration in_callback{};
   SpecOptions spec;
   spec.k = k;
   spec.stop_ids = options.stop_ids;
@@ -51,7 +57,9 @@ GenerateResult GenerateWithDraft(Qwen2Model& target, Qwen2Model& draft, KVCache&
       first_token = Clock::now();
     }
     if (on_token) {
+      const Clock::time_point call = Clock::now();
       on_token(token);
+      in_callback += Clock::now() - call;
     }
   };
   Rng rng(options.sampler.seed);
@@ -66,7 +74,7 @@ GenerateResult GenerateWithDraft(Qwen2Model& target, Qwen2Model& draft, KVCache&
   // No token is reported when the very first one is a stop token.
   const Clock::time_point prefill_end = first_token.value_or(end);
   result.prefill_seconds = std::chrono::duration<double>(prefill_end - start).count();
-  result.decode_seconds = std::chrono::duration<double>(end - prefill_end).count();
+  result.decode_seconds = std::chrono::duration<double>(end - prefill_end - in_callback).count();
   return result;
 }
 

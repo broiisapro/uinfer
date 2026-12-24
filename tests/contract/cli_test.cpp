@@ -848,6 +848,20 @@ TEST(Cli, DraftModelKeepsTheGreedyOutput) {
   EXPECT_NE(ReadAll(dir.path() / "err").find("draft: accepted "), std::string::npos);
 }
 
+TEST(Cli, WrongDraftFormatsAreNamedBeforeAModelIsLoaded) {
+  const TempDir dir;
+  const auto error_of = [&](const std::string& options) {
+    EXPECT_EQ(RunWithOutput("run --model missing --ids 1 --draft missing " + options,
+                            dir.path() / "out", dir.path() / "err"),
+              2)
+        << options;
+    return ReadAll(dir.path() / "err");
+  };
+  EXPECT_NE(error_of("--draft-quant q4").find("'--draft-quant'"), std::string::npos);
+  const std::string accelerate = error_of("--backend accelerate --draft-quant int8");
+  EXPECT_NE(accelerate.find("draft model with int8"), std::string::npos) << accelerate;
+}
+
 TEST(Cli, BenchMeasuresPromptsWithAndWithoutADraftModel) {
   const TempDir dir;
   const std::filesystem::path model = MakeTinyModelDir(dir, false);
