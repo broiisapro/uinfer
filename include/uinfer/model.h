@@ -11,6 +11,7 @@
 #include "uinfer/config.h"
 #include "uinfer/kernels.h"
 #include "uinfer/kv_cache.h"
+#include "uinfer/paged_kv.h"
 #include "uinfer/quant.h"
 #include "uinfer/safetensors.h"
 #include "uinfer/threadpool.h"
@@ -164,6 +165,16 @@ struct Weights {
   void quantize_q8();
 };
 
+/// One sequence's part of a Qwen2Model::forward_batch call.
+struct BatchItem {
+  /// The token to run.
+  int32_t token = 0;
+  /// Its position; must equal `table->size`.
+  int pos = 0;
+  /// The sequence's blocks (not null). Every item has its own table.
+  BlockTable* table = nullptr;
+};
+
 /// A ready-to-run Qwen2 model: weights, kernel table, and a worker pool.
 ///
 /// Construction is thread-safe and the resulting object is immutable except
@@ -214,6 +225,36 @@ class Qwen2Model {
   /// short `logits` buffer.
   void forward(std::span<const int32_t> tokens, int pos0, KVCache& cache, std::span<float> logits,
                bool all_logits = false);
+
+  /// forward() with the keys and values in blocks of a shared pool: the same
+  /// computation and the same `logits`, bit for bit on `ref` and within the
+  /// kernel tolerance on other backends.
+  ///
+  /// `pos0` must equal `table.size`. The blocks for the new positions are taken
+  /// from `pool` and appended to `table`, whose size grows by n. The pool must
+  /// have this model's layers, KV heads and head_dim, and `pos0 + n` must not
+  /// exceed config().max_pos.
+  ///
+  /// Throws Error like forward(), and when the pool has too few free blocks. After
+  /// an Error the table is unchanged and every block taken by this call is free
+  /// again.
+  void forward_paged(std::span<const int32_t> tokens, int pos0, PagedKVPool& pool,
+                     BlockTable& table, std::span<float> logits, bool all_logits = false);
+
+  /// Runs one token of each of B sequences (B = items.size() >= 1) in one pass
+  /// that reads every weight matrix once.
+  ///
+  /// `logits` is row-major `[B, vocab]`; row b belongs to `items[b]`. Each table
+  /// grows by one position, taking a block from `pool` when it needs one. Row b
+  /// is what forward_paged() would give for `items[b]` alone: bit for bit on
+  /// `ref`, within the kernel tolerance on other backends, because they may use
+  /// a different kernel for one row than for several.
+  ///
+  /// Throws Error when two items share a table, a `pos` is not its table's size,
+  /// a token is out of range, `logits` is too short, or the pool has too few
+  /// free blocks for all items together. After an Error no table has changed and
+  /// every block taken by this call is free again.
+  void forward_batch(std::span<const BatchItem> items, PagedKVPool& pool, std::span<float> logits);
 
   ~Qwen2Model();
 
