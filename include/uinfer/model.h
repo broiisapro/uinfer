@@ -150,8 +150,9 @@ struct LayerWeights {
 /// Embedding / LM head: a row-major `[vocab, hidden]` matrix in exactly one of
 /// `embed` (f32), `q_embed` (int8), `q4_embed` (int4) and `bf_embed` (bf16). It
 /// is stored like the linears, except that int4 linears may come with either
-/// `q4_embed` or `q_embed`. When `config.tied_embeddings` is true the LM head
-/// reuses it, otherwise the loader maps the separate lm_head tensor into it.
+/// `q4_embed` or `q_embed`. The LM head reuses it. A model with a separate
+/// output matrix (`config.tied_embeddings` false) would need two matrices, but
+/// there is room for one, so Qwen2Model throws Error for such a model.
 /// The embedding lookup copies (f32) or converts to f32 (the others) exactly
 /// one row.
 ///
