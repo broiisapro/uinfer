@@ -1,10 +1,10 @@
+#include "neon_block_gemm.h"
 #include "neon_kernels.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <string>
 
 #include <arm_neon.h>
@@ -25,19 +25,20 @@ namespace {
 
 constexpr int64_t kRowGrain = 16;
 
-// GEMM tile: 8 tokens x 8 weight rows, 16 int32x4 accumulators.
-constexpr int kTileTokens = 8;
-constexpr int kTileRows = 8;
-// Terms per block, a multiple of 8: both packed panels take 16 KiB of L1.
-constexpr int kDepth = 2048;
-constexpr int kTokenBlock = 128;
 // Below this many tokens, packing costs more than the tiles save.
 constexpr int kTiledMinTokens = 8;
 
-void CheckRowScales(const QMatrix8& w, const char* kernel) {
+// The most products of 127 * 127 that always fit in an int32 sum.
+constexpr int kMaxExactCols = 133144;
+
+void CheckMatrix(const QMatrix8& w, const char* kernel) {
   if (w.group != 0) {
     throw Error(std::string(kernel) + ": needs one scale per row (group 0), got group " +
                 std::to_string(w.group));
+  }
+  if (w.cols > kMaxExactCols) {
+    throw Error(std::string(kernel) + ": cols must be <= " + std::to_string(kMaxExactCols) +
+                " for an exact int32 sum, got " + std::to_string(w.cols));
   }
 }
 
@@ -94,38 +95,14 @@ UINFER_TARGET_DOTPROD int32_t DotSdot(const int8_t* a, const int8_t* b, int n) {
 
 // ---- tiles ----
 
-// Interleaves `count` byte rows (stride `stride`) in units of `Unit` bytes:
-// out[depth / Unit][lanes][Unit]. Missing rows and the last partial unit are
-// zero, which adds nothing to a sum.
-template <int Unit>
-void PackBytes(const int8_t* src, int64_t stride, int count, int lanes, int depth, int8_t* out) {
-  const int whole = depth / Unit * Unit;
-  if (count < lanes || whole < depth) {
-    std::memset(out, 0,
-                static_cast<size_t>((depth + Unit - 1) / Unit) * static_cast<size_t>(lanes) * Unit);
-  }
-  for (int i = 0; i < count; ++i) {
-    const int8_t* row = src + i * stride;
-    int8_t* dst = out + static_cast<int64_t>(i) * Unit;
-    for (int j = 0; j < whole; j += Unit) {
-      std::memcpy(dst, row + j, Unit);
-      dst += static_cast<int64_t>(lanes) * Unit;
-    }
-    if (whole < depth) {
-      std::memcpy(dst, row + whole, static_cast<size_t>(depth - whole));
-    }
-  }
-}
-
-// sums[Tokens][8] += packed tokens x packed rows.
-using TileFn = void (*)(const int8_t* x, const int8_t* w, int units, int32_t* sums);
+// sums[Tokens][8] += packed tokens x packed rows, see neon_block_gemm.h.
 
 template <int Tokens>
 UINFER_TARGET_DOTPROD void TileSdot(const int8_t* x, const int8_t* w, int units, int32_t* sums) {
   int32x4_t acc[Tokens][2];
   for (int i = 0; i < Tokens; ++i) {
-    acc[i][0] = vld1q_s32(sums + i * kTileRows);
-    acc[i][1] = vld1q_s32(sums + i * kTileRows + 4);
+    acc[i][0] = vld1q_s32(sums + i * kBlockRows);
+    acc[i][1] = vld1q_s32(sums + i * kBlockRows + 4);
   }
   for (int u = 0; u < units; ++u) {
     const int8x16_t w0 = vld1q_s8(w);
@@ -138,11 +115,11 @@ UINFER_TARGET_DOTPROD void TileSdot(const int8_t* x, const int8_t* w, int units,
       acc[i][1] = vdotq_s32(acc[i][1], w1, xv);
     }
     x += Tokens * 4;
-    w += kTileRows * 4;
+    w += kBlockRows * 4;
   }
   for (int i = 0; i < Tokens; ++i) {
-    vst1q_s32(sums + i * kTileRows, acc[i][0]);
-    vst1q_s32(sums + i * kTileRows + 4, acc[i][1]);
+    vst1q_s32(sums + i * kBlockRows, acc[i][0]);
+    vst1q_s32(sums + i * kBlockRows + 4, acc[i][1]);
   }
 }
 
@@ -166,11 +143,11 @@ UINFER_TARGET_I8MM void TileSmmla(const int8_t* x, const int8_t* w, int units, i
       acc[i][3] = vmmlaq_s32(acc[i][3], xv, wv[3]);
     }
     x += Pairs * 16;
-    w += kTileRows * 8;
+    w += kBlockRows * 8;
   }
   for (int i = 0; i < Pairs; ++i) {
-    int32_t* first = sums + i * 2 * kTileRows;
-    int32_t* second = first + kTileRows;
+    int32_t* first = sums + i * 2 * kBlockRows;
+    int32_t* second = first + kBlockRows;
     for (int v = 0; v < 4; ++v) {
       vst1_s32(first + v * 2, vadd_s32(vld1_s32(first + v * 2), vget_low_s32(acc[i][v])));
       vst1_s32(second + v * 2, vadd_s32(vld1_s32(second + v * 2), vget_high_s32(acc[i][v])));
@@ -178,76 +155,21 @@ UINFER_TARGET_I8MM void TileSmmla(const int8_t* x, const int8_t* w, int units, i
   }
 }
 
-struct TileSet {
-  int unit;        // bytes of one row that stay together
-  int token_step;  // tokens are padded to a multiple of this
-  void (*pack)(const int8_t* src, int64_t stride, int count, int lanes, int depth, int8_t* out);
-  TileFn tiles[kTileTokens + 1];  // indexed by padded token count
-};
+using Int8Gemm = BlockGemm<int8_t, int8_t, int8_t, int32_t>;
 
-constexpr TileSet kSdotTiles = {4,
+constexpr Int8Gemm kSdotGemm = {4,
                                 1,
-                                &PackBytes<4>,
+                                &PackUnits<4, int8_t>,
+                                &PackUnits<4, int8_t>,
                                 {nullptr, TileSdot<1>, TileSdot<2>, TileSdot<3>, TileSdot<4>,
                                  TileSdot<5>, TileSdot<6>, TileSdot<7>, TileSdot<8>}};
 
-constexpr TileSet kSmmlaTiles = {8,
+constexpr Int8Gemm kSmmlaGemm = {8,
                                  2,
-                                 &PackBytes<8>,
+                                 &PackUnits<8, int8_t>,
+                                 &PackUnits<8, int8_t>,
                                  {nullptr, nullptr, TileSmmla<1>, nullptr, TileSmmla<2>, nullptr,
                                   TileSmmla<3>, nullptr, TileSmmla<4>}};
-
-void GemmTiled(const TileSet& set, const int8_t* xq, const float* x_scales, const QMatrix8& w,
-               const float* bias, float* y, int n, ThreadPool& pool) {
-  const int k = w.cols;
-  pool.parallel_for(0, w.rows, kRowGrain, [&](int64_t begin, int64_t end) {
-    const size_t depth_max = (static_cast<size_t>(std::min(k, kDepth)) + 7) / 8 * 8;
-    const size_t tokens_max = static_cast<size_t>(std::min(n, kTokenBlock)) + 1;
-    const std::unique_ptr<int8_t[]> packed_x(new int8_t[depth_max * tokens_max]);
-    const int64_t row_count = (end - begin + kTileRows - 1) / kTileRows * kTileRows;
-    const std::unique_ptr<int32_t[]> sums(new int32_t[static_cast<size_t>(row_count) * tokens_max]);
-    alignas(64) int8_t packed_w[kTileRows * kDepth];
-
-    for (int block = 0; block < n; block += kTokenBlock) {
-      const int block_tokens = std::min(n - block, kTokenBlock);
-      const int8_t* block_x = xq + static_cast<int64_t>(block) * k;
-      std::memset(sums.get(), 0, static_cast<size_t>(row_count) * tokens_max * sizeof(int32_t));
-      const auto padded = [&](int i) {
-        const int tokens = std::min(block_tokens - i, kTileTokens);
-        return (tokens + set.token_step - 1) / set.token_step * set.token_step;
-      };
-      for (int j = 0; j < k; j += kDepth) {
-        const int depth = std::min(k - j, kDepth);
-        const int units = (depth + set.unit - 1) / set.unit;
-        const int64_t token_bytes = static_cast<int64_t>(units) * set.unit;
-        for (int i = 0; i < block_tokens; i += kTileTokens) {
-          set.pack(block_x + static_cast<int64_t>(i) * k + j, k,
-                   std::min(block_tokens - i, kTileTokens), padded(i), depth,
-                   packed_x.get() + i * token_bytes);
-        }
-        for (int64_t r = begin; r < end; r += kTileRows) {
-          set.pack(w.q + r * k + j, k, static_cast<int>(std::min<int64_t>(end - r, kTileRows)),
-                   kTileRows, depth, packed_w);
-          int32_t* panel = sums.get() + (r - begin) * static_cast<int64_t>(tokens_max);
-          for (int i = 0; i < block_tokens; i += kTileTokens) {
-            set.tiles[padded(i)](packed_x.get() + i * token_bytes, packed_w, units,
-                                 panel + static_cast<int64_t>(i) * kTileRows);
-          }
-        }
-      }
-      for (int64_t r = begin; r < end; ++r) {
-        const int64_t tile = (r - begin) / kTileRows * kTileRows;
-        const int32_t* column =
-            sums.get() + tile * static_cast<int64_t>(tokens_max) + (r - begin - tile);
-        for (int i = 0; i < block_tokens; ++i) {
-          y[static_cast<int64_t>(block + i) * w.rows + r] =
-              Finish(column[static_cast<int64_t>(i) * kTileRows], w.scale[r], x_scales[block + i],
-                     bias, r);
-        }
-      }
-    }
-  });
-}
 
 NeonInt8Isa BestIsa() {
   static const NeonInt8Isa best = [] {
@@ -264,7 +186,7 @@ NeonInt8Isa BestIsa() {
 
 void NeonGemvQ8DotIsa(NeonInt8Isa isa, const QMatrix8& w, const int8_t* xq, float x_scale,
                       const float* bias, float* y, ThreadPool& pool) {
-  CheckRowScales(w, "gemv_q8_dot");
+  CheckMatrix(w, "gemv_q8_dot");
   const auto dot = (isa == NeonInt8Isa::Base) ? &DotBase : &DotSdot;
   pool.parallel_for(0, w.rows, kRowGrain, [&](int64_t begin, int64_t end) {
     for (int64_t r = begin; r < end; ++r) {
@@ -275,10 +197,14 @@ void NeonGemvQ8DotIsa(NeonInt8Isa isa, const QMatrix8& w, const int8_t* xq, floa
 
 void NeonGemmQ8DotIsa(NeonInt8Isa isa, const int8_t* xq, const float* x_scales, const QMatrix8& w,
                       const float* bias, float* y, int n, ThreadPool& pool) {
-  CheckRowScales(w, "gemm_q8_dot");
+  CheckMatrix(w, "gemm_q8_dot");
   if (isa != NeonInt8Isa::Base && n >= kTiledMinTokens) {
-    GemmTiled(isa == NeonInt8Isa::I8mm ? kSmmlaTiles : kSdotTiles, xq, x_scales, w, bias, y, n,
-              pool);
+    RunBlockGemm(
+        isa == NeonInt8Isa::I8mm ? kSmmlaGemm : kSdotGemm, xq, w.q, w.rows, w.cols, n, y,
+        [&](int32_t sum, int64_t i, int64_t r) {
+          return Finish(sum, w.scale[r], x_scales[i], bias, r);
+        },
+        pool);
     return;
   }
   const auto dot = (isa == NeonInt8Isa::Base) ? &DotBase : &DotSdot;
@@ -305,6 +231,9 @@ void NeonGemmQ8Dot(const int8_t* xq, const float* x_scales, const QMatrix8& w, c
 // scale = max|x| / 127, q = x / scale rounded half away from zero. The division
 // (not a multiplication by 1 / scale) keeps the codes equal to the reference.
 void NeonQuantizeActQ8(const float* x, int n, int8_t* q, float* scale) {
+  if (n < 0) {
+    throw Error("quantize_act_q8: n must be >= 0, got " + std::to_string(n));
+  }
   float32x4_t max_v = vdupq_n_f32(0.0f);
   int i = 0;
   for (; i + 16 <= n; i += 16) {

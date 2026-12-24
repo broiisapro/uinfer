@@ -46,6 +46,16 @@ void NeonGemvQ8DotIsa(NeonInt8Isa isa, const QMatrix8& w, const int8_t* xq, floa
                       const float* bias, float* y, ThreadPool& pool);
 void NeonGemmQ8DotIsa(NeonInt8Isa isa, const int8_t* xq, const float* x_scales, const QMatrix8& w,
                       const float* bias, float* y, int n, ThreadPool& pool);
+void NeonGemvBf16(const QMatrixBF16& w, const float* x, const float* bias, float* y,
+                  ThreadPool& pool);
+void NeonGemmBf16(const float* x, const QMatrixBF16& w, const float* bias, float* y, int n,
+                  ThreadPool& pool);
+// As above: Widen runs on every arm64 CPU, Bf16 needs the BF16 extension.
+enum class NeonBf16Isa { Widen, Bf16 };
+void NeonGemvBf16Isa(NeonBf16Isa isa, const QMatrixBF16& w, const float* x, const float* bias,
+                     float* y, ThreadPool& pool);
+void NeonGemmBf16Isa(NeonBf16Isa isa, const float* x, const QMatrixBF16& w, const float* bias,
+                     float* y, int n, ThreadPool& pool);
 void NeonRmsNorm(const float* x, const float* w, float* y, int n, float eps);
 void NeonRope(float* v, int n_heads, int head_dim, int pos, const float* cos, const float* sin);
 void NeonSoftmax(float* x, int n);
