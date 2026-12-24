@@ -23,6 +23,8 @@ using uinfer::BlockTable;
 using uinfer::PagedKVPool;
 
 constexpr int kSequences = 8;
+// Every rotation of the batch once.
+constexpr int kSteps = 8;
 
 std::unique_ptr<uinfer::Qwen2Model> WideModel(uinfer::Backend backend, Quant quant, int threads) {
   uinfer::LoadOptions options;
@@ -54,14 +56,17 @@ double LargestDifference(uinfer::Qwen2Model& model, int block_tokens) {
   std::vector<BlockTable> batched(kSequences);
   std::vector<BlockTable> alone(kSequences);
   std::vector<float> logits(row);
-  const int prompt_lengths[kSequences] = {1, 15, 16, 17, 3, 31, 8, 24};
+  // Prompts that end just before, at and just after a block boundary.
+  const int prompt_lengths[kSequences] = {
+      1, block_tokens - 1,     block_tokens,     block_tokens + 1,
+      3, 2 * block_tokens - 1, block_tokens / 2, block_tokens * 3 / 2};
   for (int s = 0; s < kSequences; ++s) {
     const std::vector<int32_t> prompt = Prompt(s, prompt_lengths[s], vocab);
     model.forward_paged(prompt, 0, pool, batched[static_cast<size_t>(s)], logits);
     model.forward_paged(prompt, 0, pool, alone[static_cast<size_t>(s)], logits);
   }
   double largest = 0.0;
-  for (int step = 0; step < 12; ++step) {
+  for (int step = 0; step < kSteps; ++step) {
     std::vector<int> members;
     for (int i = 0; i < kSequences; ++i) {
       const int s = (i * 3 + step) % kSequences;
@@ -69,7 +74,7 @@ double LargestDifference(uinfer::Qwen2Model& model, int block_tokens) {
         members.push_back(s);
       }
     }
-    if (step == 11) {
+    if (step == kSteps - 1) {
       members.resize(1);
     }
     std::vector<BatchItem> items;
@@ -102,7 +107,7 @@ TEST(Batch, EachSequenceMatchesSingle) {
       continue;
     }
     for (const int threads : {1, 4}) {
-      EXPECT_EQ(LargestDifference(*WideModel(uinfer::Backend::Ref, quant, threads), 16), 0.0)
+      EXPECT_EQ(LargestDifference(*WideModel(uinfer::Backend::Ref, quant, threads), 4), 0.0)
           << uinfer::quant_name(quant) << " threads=" << threads;
     }
   }
