@@ -52,8 +52,9 @@ class Engine {
   Buffer make_buffer(size_t bytes);
   Buffer make_buffer(const void* data, size_t bytes);
 
-  // One command buffer: encode calls run in order, finish() waits for them and
-  // throws Error if the device reported one.
+  // One command buffer: each encode call sees the results of the ones before it,
+  // unless independent() came in between. finish() waits for all of them and throws
+  // Error if the device reported one.
   class Pass {
    public:
     explicit Pass(Engine& engine);
@@ -74,10 +75,18 @@ class Engine {
                    MTL::Buffer* out, uint32_t tokens, const AttentionParams& params);
     void silu_mul(MTL::Buffer* gate, MTL::Buffer* up, MTL::Buffer* out, size_t n);
     void add(MTL::Buffer* x, MTL::Buffer* y, size_t n);
+    // Promises that the next call neither reads nor writes what the last one
+    // writes, nor writes what it reads, nor any call since the last one without
+    // this promise. The device may then run them side by side.
+    void independent() { independent_ = true; }
     void finish();
 
    private:
+    // Every public call starts here: waits for the calls before it.
+    void begin();
     void run(const char* kernel, MTL::Size grid);
+    // `groups` threadgroups of one SIMD group each.
+    void run_groups(const char* kernel, MTL::Size groups);
     void matmul_part(const char* tile, const Matrix& w, MatmulParams params, uint32_t token_tiles,
                      uint32_t row_tiles);
 
@@ -85,6 +94,7 @@ class Engine {
     NS::SharedPtr<NS::AutoreleasePool> pool_;
     MTL::CommandBuffer* commands_ = nullptr;
     MTL::ComputeCommandEncoder* encoder_ = nullptr;
+    bool independent_ = false;
   };
 
  private:
