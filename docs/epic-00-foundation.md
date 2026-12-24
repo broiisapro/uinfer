@@ -164,6 +164,7 @@ calls a script under `scripts/ci/` that can also be run by hand:
 | `python` | `ubuntu-latest` | `scripts/ci/python.sh`: `uv sync --project python --frozen` then `pytest python/tests -q` (no model downloads) |
 | `lint` | `ubuntu-latest` | `scripts/ci/lint.sh`: clang-format 23.1.3 from the locked dev group on every tracked C/C++ file, `gen_thresholds.py --check`, `check_no_foreign_kernels.sh --source-only`, and `uinfer-report --check` once there is a README |
 | `required` | `ubuntu-latest` | fails unless all seven jobs above succeeded, so a skipped or cancelled job cannot pass for a green one |
+| `metal` (nightly, optional) | `macos-latest` | `scripts/ci/metal.sh`, run by `macos-sanitizers.yml`: the `release-metal` preset and its device tests; fails if every one was skipped |
 
 `model-parity.yml` is deliberately not required. It runs every night and by hand on `macos-latest`:
 it builds the release preset, fetches and verifies the pinned models (cached by the hash of
