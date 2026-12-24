@@ -1,3 +1,7 @@
+#if UINFER_HAVE_SME
+#include <uinfer/cpu_info.h>
+#endif
+
 #include <optional>
 #include <string_view>
 
@@ -10,8 +14,8 @@
 namespace uinfer {
 namespace {
 
-// The f32 path needs all of these; q8 entries are filled in later and do not
-// gate availability.
+// The f32 path needs all of these; the entries for other weight formats are
+// filled in backend by backend and do not gate availability.
 bool HasAllF32Entries(const KernelTable& table) {
   return table.gemv_f32 != nullptr && table.gemm_f32 != nullptr && table.rmsnorm != nullptr &&
          table.rope != nullptr && table.softmax != nullptr && table.silu_mul != nullptr &&
@@ -66,6 +70,18 @@ const KernelTable* kernels_for(Backend backend) {
 #else
       return nullptr;
 #endif
+    case Backend::Sme:
+#if UINFER_HAVE_SME
+      if (!CpuInfo::get().sme) {
+        return nullptr;
+      }
+      return HasAllF32Entries(sme_kernels()) ? &sme_kernels() : nullptr;
+#else
+      return nullptr;
+#endif
+    case Backend::Metal:
+      // The graphics backend runs whole forward passes, not single kernels.
+      return nullptr;
     case Backend::Auto:
       return kernels_for(resolve_auto());
   }
@@ -82,6 +98,10 @@ const char* backend_name(Backend backend) {
       return "accelerate";
     case Backend::Avx2:
       return "avx2";
+    case Backend::Sme:
+      return "sme";
+    case Backend::Metal:
+      return "metal";
     case Backend::Auto:
       return "auto";
   }
@@ -100,6 +120,12 @@ std::optional<Backend> parse_backend(std::string_view name) {
   }
   if (name == "avx2") {
     return Backend::Avx2;
+  }
+  if (name == "sme") {
+    return Backend::Sme;
+  }
+  if (name == "metal") {
+    return Backend::Metal;
   }
   if (name == "auto") {
     return Backend::Auto;

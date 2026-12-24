@@ -1,0 +1,58 @@
+name: native-setup
+description: Install the C++ build tools and restore the dependency and compiler caches.
+
+inputs:
+  cache-name:
+    description: Name that keeps this job's caches apart from the other jobs' caches.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install build tools (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      run: |
+        for tool in cmake ninja ccache; do
+          command -v "$tool" >/dev/null 2>&1 || brew install "$tool"
+        done
+
+    - name: Install build tools (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          ccache clang cmake ninja-build
+
+    - name: Configure the build environment
+      shell: bash
+      run: |
+        {
+          echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent"
+          echo "CCACHE_DIR=$HOME/.cache/uinfer-ccache"
+          echo "CCACHE_MAXSIZE=300M"
+          echo "CTEST_PARALLEL_LEVEL=2"
+          echo "TMPDIR=$RUNNER_TEMP"
+        } >> "$GITHUB_ENV"
+
+    # Only the downloaded sources: generated build files always start fresh.
+    - name: Cache pinned dependencies
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/uinfer-fetchcontent/*/*-src
+          ~/.cache/uinfer-fetchcontent/*/*-subbuild
+        key: fetchcontent-${{ inputs.cache-name }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/Dependencies.cmake') }}
+
+    # Caches are immutable, so every run saves a new one and restores the latest.
+    - name: Cache compiler output
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/uinfer-ccache
+        key: ccache-${{ inputs.cache-name }}-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          ccache-${{ inputs.cache-name }}-${{ runner.os }}-${{ runner.arch }}-
