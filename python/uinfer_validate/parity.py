@@ -1,4 +1,4 @@
-"""Correctness harness ``uinfer-parity`` (FR-1.17–1.19, FR-1.21).
+"""Correctness harness ``uinfer-parity`` (FR-1.17–1.19, FR-1.21, FR-2.1, FR-2.3, FR-3.4).
 
 The harness drives the engine **only through its CLI contract** and
 compares against the committed HF fp32 goldens. The contract below is fixed by
@@ -11,7 +11,7 @@ Engine CLI contract
 ::
 
     uinfer dump-logits --model DIR --ids 1,2,3 --out f.npy
-                       [--backend B] [--quant f32|int8] [--threads K]
+                       [--backend B] [--quant f32|int8|int8-dot|bf16] [--threads K]
                        [--all] [--hidden DIR]
 
 Writes ``f.npy`` in NumPy ``.npy`` format: float32, shape ``[n_positions,
@@ -25,7 +25,7 @@ success, non-zero on any error.
 ::
 
     uinfer ppl --model DIR --file F --ctx 512 --stride 512
-               [--backend B] [--quant f32|int8] [--json]
+               [--backend B] [--quant f32|int8|int8-dot|int4|int4-rtn] [--json]
 
 Non-overlapping ``ctx``-token windows advanced by ``stride``; the first token
 of each window is context-only and not scored; natural log, ``exp(mean NLL)``.
@@ -54,9 +54,10 @@ Harness usage
 
 ::
 
-    uinfer-parity --model DIR --engine PATH --check logits,greedy,ppl,int8
-                  [--backends ref,neon,accelerate] [--dump-hidden]
-                  [--threads K] [--goldens-dir DIR]
+    uinfer-parity --model DIR --engine PATH
+                  --check logits,greedy,ppl,int8,int8-dot,bf16,int4
+                  [--backends ref,neon,accelerate,metal] [--dump-hidden]
+                  [--threads K] [--goldens-dir DIR] [--int4-model FILE]
 
 ``--check`` defaults to ``logits,greedy,ppl``. The logits check runs for every
 requested backend and prints, per backend::
@@ -64,13 +65,31 @@ requested backend and prints, per backend::
     PARITY PASS backend=<b> dtype=f32 max_abs_diff=<x> top1=100.00%
     PARITY DETAIL backend=<b> mean_abs_diff=<x> kl_hf_uinfer=<x>
 
-or the same lines with ``FAIL``. Greedy, PPL and INT8 run on the first
+or the same lines with ``FAIL``. The ``metal`` backend is held to
+``METAL_MAX_ABS``, every other backend to ``PARITY_MAX_ABS_F32``. A NaN logit
+always fails. Greedy, PPL and INT8 run on the first
 requested backend (INT8 skips ``accelerate``, which has no int8 path) and
 print::
 
     GREEDY PASS prompts=3 tokens=32 identical=3
     PPL PASS uinfer=<x> hf=<y> rel=<z>
     INT8 PASS ppl_f32=<a> ppl_int8=<b> ratio=<r> top1_vs_f32=<p>%
+
+INT8DOT runs on the first requested backend that has the path and compares the
+``--quant int8-dot`` perplexity with f32. BF16 compares ``--quant bf16`` logits
+with the same fp32 goldens as f32, once per requested backend that has the path.
+``accelerate`` and ``metal`` have neither. They print, or ``FAIL``::
+
+    INT8DOT PASS ratio=<r> ppl_f32=<a> ppl_int8dot=<b>
+    BF16 PASS max_abs_diff=<x> top1=<y>% backend=<b>
+
+INT4 runs on the same backend as INT8DOT. It compares two int4 perplexities:
+the GPTQ weights of ``--int4-model`` (default ``model-int4.uinfer`` in the model
+directory, written by ``uinfer-gptq``) and ``--quant int4-rtn``, the same
+checkpoint with plain rounding. GPTQ must stay within ``GPTQ_INT4_PPL_RATIO``
+of f32 and be better than plain rounding::
+
+    INT4 PASS gptq_ratio=<r> gptq_ppl=<a> rtn_ppl=<b>
 
 A greedy divergence is allowed only at a step whose HF top-2 margin is below
 ``thresholds.GREEDY_MARGIN_EXCEPTION``; allowed divergences are reported on the
@@ -90,6 +109,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
@@ -99,9 +119,14 @@ from pathlib import Path
 import numpy as np
 
 from uinfer_validate.thresholds import (
+    BF16_MAX_ABS,
+    BF16_TOP1_PCT,
+    GPTQ_INT4_PPL_RATIO,
     GREEDY_MARGIN_EXCEPTION,
     INT8_PPL_RATIO,
     INT8_TOP1_VS_F32_PCT,
+    INT8DOT_PPL_RATIO,
+    METAL_MAX_ABS,
     PARITY_MAX_ABS_F32,
     PARITY_TOP1_PCT,
     PPL_REL,
@@ -114,7 +139,10 @@ SUMMARY_PATH = FIXTURES / "goldens_summary.json"
 PPL_PATH = FIXTURES / "hf_ppl.json"
 EXCERPT_PATH = REPO_ROOT / "tests" / "fixtures" / "wikitext2_test_excerpt.txt"
 
-CHECKS = ("logits", "greedy", "ppl", "int8")
+CHECKS = ("logits", "greedy", "ppl", "int8", "int8-dot", "bf16", "int4")
+# Backends without the int8-dot, bf16 and int4 paths.
+NO_DOT_BF16_INT4 = ("accelerate", "metal")
+INT4_MODEL_NAME = "model-int4.uinfer"
 DEFAULT_CHECKS = "logits,greedy,ppl"
 DEFAULT_BACKENDS = "ref"
 GREEDY_TOKENS = 32
@@ -208,8 +236,9 @@ def logits_report(hf: np.ndarray, got: np.ndarray) -> dict:
 
 
 def evaluate_logits(backend: str, report: dict) -> tuple[bool, list[str]]:
+    max_abs = METAL_MAX_ABS if backend == "metal" else PARITY_MAX_ABS_F32
     ok = (
-        report["max_abs_diff"] <= PARITY_MAX_ABS_F32
+        report["max_abs_diff"] <= max_abs
         and report["top1_pct"] >= PARITY_TOP1_PCT
     )
     status = "PASS" if ok else "FAIL"
@@ -220,6 +249,15 @@ def evaluate_logits(backend: str, report: dict) -> tuple[bool, list[str]]:
         f"mean_abs_diff={_fmt(report['mean_abs_diff'])} kl_hf_uinfer={_fmt(report['kl'])}",
     ]
     return ok, lines
+
+
+def evaluate_bf16(backend: str, report: dict) -> tuple[bool, list[str]]:
+    ok = report["max_abs_diff"] <= BF16_MAX_ABS and report["top1_pct"] >= BF16_TOP1_PCT
+    status = "PASS" if ok else "FAIL"
+    return ok, [
+        f"BF16 {status} max_abs_diff={_fmt(report['max_abs_diff'])} "
+        f"top1={report['top1_pct']:.2f}% backend={backend}"
+    ]
 
 
 def greedy_report(golden_ids: list[int], margins: list[float], got_ids: list[int]) -> dict:
@@ -312,6 +350,28 @@ def evaluate_int8(ppl_f32: float, ppl_int8: float, top1_vs_f32: float | None) ->
     return ok, lines
 
 
+def evaluate_int8dot(ppl_f32: float, ppl_dot: float) -> tuple[bool, list[str]]:
+    # A perplexity is finite and positive; anything else must not produce a
+    # small ratio that passes.
+    valid = all(math.isfinite(value) and value > 0 for value in (ppl_f32, ppl_dot))
+    ratio = ppl_dot / ppl_f32 if valid else math.nan
+    ok = ratio <= INT8DOT_PPL_RATIO
+    status = "PASS" if ok else "FAIL"
+    return ok, [
+        f"INT8DOT {status} ratio={ratio:.4f} ppl_f32={_fmt(ppl_f32)} ppl_int8dot={_fmt(ppl_dot)}"
+    ]
+
+
+def evaluate_int4(ppl_f32: float, ppl_gptq: float, ppl_rtn: float) -> tuple[bool, list[str]]:
+    valid = all(math.isfinite(value) and value > 0 for value in (ppl_f32, ppl_gptq, ppl_rtn))
+    ratio = ppl_gptq / ppl_f32 if valid else math.nan
+    ok = ratio <= GPTQ_INT4_PPL_RATIO and ppl_gptq < ppl_rtn
+    status = "PASS" if ok else "FAIL"
+    return ok, [
+        f"INT4 {status} gptq_ratio={ratio:.4f} gptq_ppl={_fmt(ppl_gptq)} rtn_ppl={_fmt(ppl_rtn)}"
+    ]
+
+
 def hidden_report(golden: np.ndarray, got: np.ndarray) -> tuple[list[float], int | None]:
     if golden.shape != got.shape:
         raise EngineError(f"hidden shape {got.shape} != golden {golden.shape}")
@@ -358,14 +418,17 @@ def check_logits(
     backends: list[str],
     dest: Path,
     want_hidden: bool,
+    quant: str = "f32",
 ) -> tuple[bool, list[str]]:
+    """Compare ``--quant f32`` or ``bf16`` logits with the goldens, per backend."""
+    bf16 = quant == "bf16"
+    error_prefix = "BF16 FAIL backend={}" if bf16 else "PARITY FAIL backend={} dtype=f32"
     ok = True
     lines: list[str] = []
     for backend in backends:
         worst = {"max_abs_diff": 0.0, "mean_abs_diff": 0.0, "top1_pct": 100.0, "kl": 0.0}
         backend_ok = True
         for prompt in prompts:
-            golden = np.load(dest / f"{prompt['name']}.npy")
             with tempfile.TemporaryDirectory(prefix="uinfer-parity-") as tmp:
                 out = Path(tmp) / "logits.npy"
                 arguments = [
@@ -379,7 +442,7 @@ def check_logits(
                     "--backend",
                     backend,
                     "--quant",
-                    "f32",
+                    quant,
                     "--threads",
                     str(threads),
                     "--all",
@@ -389,28 +452,30 @@ def check_logits(
                     arguments += ["--hidden", str(hidden_dir)]
                 try:
                     run_engine(engine, arguments)
+                    golden = np.load(dest / f"{prompt['name']}.npy")
                     got = np.load(out)
                     report = logits_report(golden, got)
                 except EngineError as error:
-                    lines.append(
-                        f"PARITY FAIL backend={backend} dtype=f32 error=engine ({error})"
-                    )
+                    lines.append(f"{error_prefix.format(backend)} error=engine ({error})")
                     backend_ok = False
                     continue
                 except (OSError, ValueError) as error:
-                    lines.append(
-                        f"PARITY FAIL backend={backend} dtype=f32 error=output ({error})"
-                    )
+                    lines.append(f"{error_prefix.format(backend)} error=output ({error})")
                     backend_ok = False
                     continue
-                worst["max_abs_diff"] = max(worst["max_abs_diff"], report["max_abs_diff"])
-                worst["mean_abs_diff"] = max(worst["mean_abs_diff"], report["mean_abs_diff"])
-                worst["top1_pct"] = min(worst["top1_pct"], report["top1_pct"])
-                worst["kl"] = max(worst["kl"], report["kl"])
+                # max() and min() can drop a NaN; numpy keeps it, so it fails.
+                for key, worse in (
+                    ("max_abs_diff", np.maximum),
+                    ("mean_abs_diff", np.maximum),
+                    ("top1_pct", np.minimum),
+                    ("kl", np.maximum),
+                ):
+                    worst[key] = float(worse(worst[key], report[key]))
                 if want_hidden:
                     lines += hidden_for_prompt(prompt["name"], dest, hidden_dir)
         if backend_ok:
-            evaluated_ok, backend_lines = evaluate_logits(backend, worst)
+            evaluate = evaluate_bf16 if bf16 else evaluate_logits
+            evaluated_ok, backend_lines = evaluate(backend, worst)
             lines += backend_lines
             backend_ok = evaluated_ok
         ok = ok and backend_ok
@@ -467,28 +532,29 @@ def check_greedy(
     return evaluate_greedy(len(prompts), GREEDY_TOKENS, reports)
 
 
+def ppl_arguments(model: Path, backend: str, quant: str) -> list[str]:
+    return [
+        "ppl",
+        "--model",
+        str(model),
+        "--file",
+        str(EXCERPT_PATH),
+        "--ctx",
+        "512",
+        "--stride",
+        "512",
+        "--backend",
+        backend,
+        "--quant",
+        quant,
+        "--json",
+    ]
+
+
 def check_ppl(engine: Path, model: Path, backend: str) -> tuple[bool, list[str], dict]:
     hf_record = load_json(PPL_PATH)
     try:
-        stdout = run_engine(
-            engine,
-            [
-                "ppl",
-                "--model",
-                str(model),
-                "--file",
-                str(EXCERPT_PATH),
-                "--ctx",
-                "512",
-                "--stride",
-                "512",
-                "--backend",
-                backend,
-                "--quant",
-                "f32",
-                "--json",
-            ],
-        )
+        stdout = run_engine(engine, ppl_arguments(model, backend, "f32"))
         parsed = parse_ppl_output(stdout)
     except EngineError as error:
         return (
@@ -516,29 +582,72 @@ def check_int8(
             return False, [f"INT8 FAIL f32 ppl unavailable", f"INT8 DETAIL {detail}"]
         ppl_f32 = parsed["ppl"]
     try:
-        stdout = run_engine(
-            engine,
-            [
-                "ppl",
-                "--model",
-                str(model),
-                "--file",
-                str(EXCERPT_PATH),
-                "--ctx",
-                "512",
-                "--stride",
-                "512",
-                "--backend",
-                backend,
-                "--quant",
-                "int8",
-                "--json",
-            ],
-        )
+        stdout = run_engine(engine, ppl_arguments(model, backend, "int8"))
         parsed = parse_ppl_output(stdout)
     except EngineError as error:
         return False, [f"INT8 FAIL ppl_f32={_fmt(ppl_f32)} ppl_int8=<error> ratio=<error> engine ({error})"]
     return evaluate_int8(ppl_f32, parsed["ppl"], parsed["top1_vs_f32"])
+
+
+def check_bf16(
+    engine: Path,
+    model: Path,
+    threads: int,
+    prompts: list[dict],
+    backends: list[str],
+    dest: Path,
+) -> tuple[bool, list[str]]:
+    capable = [name for name in backends if name not in NO_DOT_BF16_INT4]
+    if not capable:
+        return False, [f"BF16 FAIL no bf16-capable backend requested (not {', '.join(NO_DOT_BF16_INT4)})"]
+    return check_logits(engine, model, threads, prompts, capable, dest, False, quant="bf16")
+
+
+def check_int8dot(
+    engine: Path, model: Path, backends: list[str], ppl_f32: float | None
+) -> tuple[bool, list[str]]:
+    backend = next((name for name in backends if name not in NO_DOT_BF16_INT4), None)
+    if backend is None:
+        return False, [
+            f"INT8DOT FAIL no int8-dot-capable backend requested (not {', '.join(NO_DOT_BF16_INT4)})"
+        ]
+    if ppl_f32 is None:
+        _, lines, parsed = check_ppl(engine, model, backend)
+        if not parsed:
+            return False, ["INT8DOT FAIL f32 ppl unavailable", f"INT8DOT DETAIL {lines[-1]}"]
+        ppl_f32 = parsed["ppl"]
+    try:
+        parsed = parse_ppl_output(run_engine(engine, ppl_arguments(model, backend, "int8-dot")))
+    except EngineError as error:
+        return False, [
+            f"INT8DOT FAIL ratio=<error> ppl_f32={_fmt(ppl_f32)} ppl_int8dot=<error> engine ({error})"
+        ]
+    return evaluate_int8dot(ppl_f32, parsed["ppl"])
+
+
+def check_int4(
+    engine: Path, model: Path, int4_model: Path, backends: list[str], ppl_f32: float | None
+) -> tuple[bool, list[str]]:
+    backend = next((name for name in backends if name not in NO_DOT_BF16_INT4), None)
+    if backend is None:
+        return False, [
+            f"INT4 FAIL no int4-capable backend requested (not {', '.join(NO_DOT_BF16_INT4)})"
+        ]
+    if not int4_model.is_file():
+        return False, [f"INT4 FAIL no int4 model at {int4_model}; run uinfer-gptq first"]
+    if ppl_f32 is None:
+        _, lines, parsed = check_ppl(engine, model, backend)
+        if not parsed:
+            return False, ["INT4 FAIL f32 ppl unavailable", f"INT4 DETAIL {lines[-1]}"]
+        ppl_f32 = parsed["ppl"]
+    values = []
+    for source, quant in ((int4_model, "int4"), (model, "int4-rtn")):
+        try:
+            parsed = parse_ppl_output(run_engine(engine, ppl_arguments(source, backend, quant)))
+        except EngineError as error:
+            return False, [f"INT4 FAIL quant={quant} engine ({error})"]
+        values.append(parsed["ppl"])
+    return evaluate_int4(ppl_f32, *values)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -558,6 +667,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"comma-separated backends, or 'auto' (default: {DEFAULT_BACKENDS})",
     )
     parser.add_argument("--threads", type=int, default=4, help="engine thread count (default: %(default)s)")
+    parser.add_argument("--int4-model", type=Path, default=None, help=f"GPTQ .uinfer file (default: {INT4_MODEL_NAME} in --model)")
     parser.add_argument("--goldens-dir", type=Path, default=None, help="override the goldens directory")
     parser.add_argument(
         "--dump-hidden",
@@ -584,13 +694,15 @@ def main(argv: list[str] | None = None) -> int:
     ok = True
     ppl_f32: float | None = None
 
-    if "logits" in args.check:
+    if "logits" in args.check or "bf16" in args.check:
         if not any((dest / f"{prompt['name']}.npy").is_file() for prompt in prompts):
             print(
                 f"uinfer-parity: golden logits not found in {dest}; run golden_logits.py first",
                 file=sys.stderr,
             )
             return 1
+
+    if "logits" in args.check:
         check_ok, lines = check_logits(
             args.engine,
             args.model,
@@ -617,6 +729,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if "int8" in args.check:
         check_ok, lines = check_int8(args.engine, args.model, backends, ppl_f32)
+        ok = ok and check_ok
+        print("\n".join(lines))
+
+    if "int8-dot" in args.check:
+        check_ok, lines = check_int8dot(args.engine, args.model, backends, ppl_f32)
+        ok = ok and check_ok
+        print("\n".join(lines))
+
+    if "int4" in args.check:
+        int4_model = args.int4_model or args.model / INT4_MODEL_NAME
+        check_ok, lines = check_int4(args.engine, args.model, int4_model, backends, ppl_f32)
+        ok = ok and check_ok
+        print("\n".join(lines))
+
+    if "bf16" in args.check:
+        check_ok, lines = check_bf16(
+            args.engine, args.model, args.threads, prompts, backends, dest
+        )
         ok = ok and check_ok
         print("\n".join(lines))
 
