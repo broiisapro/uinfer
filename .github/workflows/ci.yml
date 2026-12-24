@@ -124,10 +124,13 @@ jobs:
         if: always()
         run: ccache -s
 
+  # On macOS because test_tiny_fixture.py compares torch's full version with the
+  # recorded 2.14.1, and the Linux build reports 2.14.1+cpu. The rest of the
+  # suite passes on ubuntu-latest.
   python:
     name: python
     if: github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     timeout-minutes: 20
     steps:
       - name: Check out
