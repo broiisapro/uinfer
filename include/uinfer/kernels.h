@@ -214,7 +214,7 @@ struct KernelTable {
 /// Kernel backend selection. Ref is the scalar oracle and is always
 /// available; Neon, Accelerate and Avx2 are hardware/vendor backends. Sme is an
 /// experimental arm64 backend, built only with the CMake option UINFER_SME.
-/// Metal names the graphics backend, which has no KernelTable (see metal.h). Auto resolves
+/// Metal names the graphics backend, which has no KernelTable. Auto resolves
 /// through resolve_auto() and never selects Sme or Metal.
 enum class Backend { Ref, Neon, Accelerate, Avx2, Sme, Metal, Auto };
 
