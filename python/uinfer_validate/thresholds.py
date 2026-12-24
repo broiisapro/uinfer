@@ -100,6 +100,10 @@ BF16_MAX_ABS = 5e-2
 # FR-2.3 bf16 weights: minimum top-1 agreement with the HF fp32 distribution, percent.
 BF16_TOP1_PCT = 99.0
 
+# FR-2.3 bf16 kernels: max error vs the widen-to-f32 ref, relative to the size of the sum. Wider
+# than KERNEL_REL_TOL because a backend may round the activations to bf16 too.
+BF16_KERNEL_REL_TOL = 1e-2
+
 # FR-2.4 prefill tiling: minimum pp128 f32/neon speedup over the Phase 1 GEMM.
 PP128_F32_SPEEDUP_MIN = 1.5
 

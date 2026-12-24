@@ -18,6 +18,16 @@ TEST(Contract, RefKernelsTableComplete) {
   EXPECT_NE(ref->silu_mul, nullptr);
   EXPECT_NE(ref->dot, nullptr);
   EXPECT_NE(ref->axpy, nullptr);
+  EXPECT_NE(ref->quantize_act_q8, nullptr);
+  EXPECT_NE(ref->gemv_q8_dot, nullptr);
+  EXPECT_NE(ref->gemm_q8_dot, nullptr);
+  EXPECT_NE(ref->gemv_q8g, nullptr);
+  EXPECT_NE(ref->gemm_q8g, nullptr);
+  EXPECT_NE(ref->gemv_bf16, nullptr);
+  EXPECT_NE(ref->gemm_bf16, nullptr);
+  EXPECT_NE(ref->gemv_q4, nullptr);
+  EXPECT_NE(ref->gemm_q4, nullptr);
+  EXPECT_NE(ref->rmsnorm_quant_q8, nullptr);
 
   // Hand-computed 3x2 GEMV: W = [[1, 2], [3, 4], [5, 6]], x = [7, 8],
   // bias = [1, 0, -1]; y = [1*7 + 2*8 + 1, 3*7 + 4*8 + 0, 5*7 + 6*8 - 1]

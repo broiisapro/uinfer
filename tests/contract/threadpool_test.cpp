@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -10,6 +11,21 @@
 #include <uinfer/error.h>
 
 static_assert(std::is_same_v<decltype(std::declval<const uinfer::ThreadPool&>().size()), int>);
+
+static_assert(std::is_constructible_v<uinfer::ThreadPool, const uinfer::ThreadPoolOptions&>);
+static_assert(!std::is_convertible_v<uinfer::ThreadPoolOptions, uinfer::ThreadPool>);
+static_assert(uinfer::ThreadPool::kDynamicChunksPerThread == 4);
+static_assert(
+    std::is_same_v<decltype(std::declval<const uinfer::ThreadPool&>().efficiency_threads()), int>);
+static_assert(std::is_same_v<decltype(std::declval<const uinfer::ThreadPool&>().schedule()),
+                             uinfer::Schedule>);
+
+TEST(Contract, ThreadPoolOptionDefaults) {
+  const uinfer::ThreadPoolOptions options;
+  EXPECT_EQ(options.threads, 1);
+  EXPECT_EQ(options.efficiency_threads, 0);
+  EXPECT_EQ(options.schedule, uinfer::Schedule::Static);
+}
 
 TEST(Contract, ThreadPool) {
   uinfer::ThreadPool pool(3);
