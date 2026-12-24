@@ -1,0 +1,45 @@
+name: macos-sanitizers
+
+# The sanitizer builds on macOS, every night and by hand. Pull requests run them
+# on Linux instead; only this workflow sees the code that exists on macOS alone,
+# such as Accelerate and the thread priorities. Not required on main: a red run
+# blocks no pull request, but it is a real bug until shown otherwise.
+on:
+  schedule:
+    - cron: "43 7 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: macos-sanitizers-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  macos-sanitizers:
+    name: ${{ matrix.job }}-macos (optional)
+    runs-on: macos-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [sanitizers, tsan]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up the build
+        uses: ./.github/actions/native-setup
+        with:
+          cache-name: ${{ matrix.job }}
+      - name: Build and test
+        run: bash "scripts/ci/${{ matrix.job }}.sh"
+      - name: Say what a red run means
+        if: failure()
+        run: |
+          echo "::error::This check is optional: it blocks no pull request. It is the only sanitizer run on macOS, so look at the report before the next release."
+      - name: Show ccache statistics
+        if: always()
+        run: ccache -s
