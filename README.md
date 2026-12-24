@@ -78,7 +78,7 @@ One table of functions per backend holds all the math, and the backend is chosen
 
 - `ref` is plain scalar code, checked against NumPy. Every other backend is tested against it.
 - The NEON and AVX2 kernels are written by hand with intrinsics. A check in CI inspects the built libraries and fails if they call Accelerate, BLAS or ggml.
-- int8 is weight-only and symmetric, with one scale per output row. Activations stay in f32.
+- `--quant int8` is weight-only and symmetric, with one scale per output row; activations stay in f32. There are more formats, such as bf16 and int4: [`docs/epic-04-performance.md`](docs/epic-04-performance.md) lists them.
 - `accelerate` calls Apple's library and is there for comparison.
 
 ## Reproducing the benchmarks
