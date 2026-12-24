@@ -32,6 +32,7 @@ the kernels' own format). It also adds the measurements that show how close deco
 | #144 | `uinfer convert` replaces nothing but `.uinfer` files |
 | #145 | NEON packs the tokens once under the dynamic schedule |
 | #146 | int4 kernels for NEON, and int8 decoding without widening the weights |
+| #150 | Matrices that read the same input are multiplied at once |
 
 ## How it works
 
@@ -53,8 +54,12 @@ The entries start as null, and a caller that needs a missing one gets an error i
 ### Every format through the model (#140)
 
 `src/model/weight_matrix.h` wraps each matrix in one type that knows its format, so the forward pass is written
-once. `PrepareInput` readies the input of a layer once for all matrices that read it: with `int8-dot`, the
-activations are quantized once for the query, key and value projections, and once for the two MLP projections.
+once.
+
+The query, key and value projections read the same input, and so do the MLP's gate and up projections. When the
+model is loaded, each of these groups is stacked into one matrix, for every format (#150). The threads are then
+woken once per group, and with `int8-dot` the input is quantized once, by `rmsnorm_quant_q8` in the same step
+as the RMSNorm before it. The rows are moved, not copied, so this needs no second copy of the weights.
 
 | `--quant` | Weights | From |
 |---|---|---|
@@ -185,7 +190,7 @@ low, which would make the share look better than it is.
   would show up only on an older machine (#142).
 - **Every format runs through the tiny model,** `WeightFormats.*`: against an f32 model with the same rounded
   weights, with one and four threads, and token by token against the whole prompt. The last two must give
-  the same bits (#140).
+  the same bits (#140). `Fused.*` compares the stacked matrices with separate ones (#150).
 - **Thread pool tests force the order** instead of waiting for it: `ThreadPool.FreeThreadTakesTheRemainingChunks`
   and `ThreadPool.SlowWorkerIsWaitedForAndHoldsOnlyOneChunk` (#113).
 - **`Convert.RoundTripBitExact`** covers every kind of tensor in a `.uinfer` file, and damaged files are
@@ -225,7 +230,8 @@ low, which would make the share look better than it is.
 speed limits above has been checked. They will be added from `bench/results/`. The int8-dot and bf16
 limits also still need a run on the real model.
 
-Peak memory of a short `uinfer run` with Qwen2.5-0.5B and 4 threads (#140):
+Peak memory of a short `uinfer run` with Qwen2.5-0.5B and 4 threads, measured for #140, before the matrices
+were stacked:
 
 | Format | Peak |
 |---|---|
@@ -239,7 +245,6 @@ Peak memory of a short `uinfer run` with Qwen2.5-0.5B and 4 threads (#140):
 
 ## Known limits
 
-- The model does not use `rmsnorm_quant_q8` yet: it runs the RMSNorm and the quantization one after the other.
 - Efficiency cores are a preference, not a guarantee: macOS decides where a thread runs.
 - With the OpenMP build, the scheduling class of the extra threads is left alone.
 - The `sme` backend is experimental: no CI job builds or tests it.
