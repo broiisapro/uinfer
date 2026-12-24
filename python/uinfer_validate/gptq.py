@@ -11,9 +11,10 @@ This is the producer side of FR-3.1. The numbers match the engine's int4 matrix:
   ``n`` means ``n - 8``.
 
 The seven linears of every decoder layer are calibrated on random windows of the
-WikiText-2 train split; the test split, on which perplexity is measured, is
-refused. The embedding has no calibration step and is rounded to nearest, and it
-is also the LM head of the tied Qwen2.5 models. Norms and biases stay float32.
+WikiText-2 train split, which ``scripts/fetch_model.sh --with wikitext-train``
+downloads. The test split, on which perplexity is measured, is refused. The
+embedding has no calibration step and is rounded to nearest; it is also the LM
+head of the tied Qwen2.5 models. Norms and biases stay float32.
 
 The result is a ``.uinfer`` file (``include/uinfer/format.h``) that the engine
 loads without conversion. Usage errors and missing files exit with status 2
@@ -46,6 +47,7 @@ from uinfer_validate.golden_logits import (
 )
 from uinfer_validate.make_wikitext_excerpt import DATASET_REPO, joined_text, read_lock
 
+TRAIN_FILE = "wikitext-2-raw-v1/train-00000-of-00001.parquet"
 EXCERPT_PATH = REPO_ROOT / "tests" / "fixtures" / "wikitext2_test_excerpt.txt"
 
 GROUP_SIZES = (32, 64, 128)
@@ -283,6 +285,29 @@ def pinned_test_checksums() -> set[str]:
         for record in read_lock(LOCK_PATH)
         if record.repo == DATASET_REPO and _TEST_NAME_RE.search(Path(record.file).name)
     }
+
+
+def pinned_train_file() -> Path:
+    """The WikiText-2 train split that ``scripts/fetch_model.sh`` downloaded.
+
+    It is looked up under ``$UINFER_MODEL_DIR`` (default ``./models``) and must
+    match its record in ``scripts/models.lock``.
+    """
+    records = [
+        record
+        for record in read_lock(LOCK_PATH)
+        if record.repo == DATASET_REPO and record.file == TRAIN_FILE
+    ]
+    if not records:
+        raise ValueError(f"scripts/models.lock has no record of {DATASET_REPO} {TRAIN_FILE}")
+    root = Path(os.environ.get("UINFER_MODEL_DIR") or "models")
+    path = root / DATASET_REPO.split("/")[-1] / TRAIN_FILE
+    if not path.is_file():
+        raise ValueError(f"{path} is missing; run scripts/fetch_model.sh --with wikitext-train")
+    digest = sha256_file(path)
+    if digest != records[0].sha256:
+        raise ValueError(f"{path} has sha256 {digest}, pinned is {records[0].sha256}")
+    return path
 
 
 def refuse_test_text(text: str) -> None:
@@ -562,8 +587,8 @@ def write_uinfer(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", type=Path, required=True, help="model directory (pinned revision)")
-    parser.add_argument("--calib", choices=("wikitext2-train",), default="wikitext2-train", help="calibration text (default: %(default)s)")
-    parser.add_argument("--calib-file", type=Path, required=True, help="local WikiText-2 raw train split, .parquet or UTF-8 text; nothing is downloaded")
+    parser.add_argument("--calib", choices=("wikitext2-train",), default="wikitext2-train", help="calibration text, pinned in scripts/models.lock (default: %(default)s)")
+    parser.add_argument("--calib-file", type=Path, default=None, help="use this .parquet or UTF-8 text file instead of the pinned train split")
     parser.add_argument("--nsamples", type=int, default=128, help="calibration windows (default: %(default)s)")
     parser.add_argument("--seqlen", type=int, default=512, help="tokens per window (default: %(default)s)")
     parser.add_argument("--group", type=int, choices=GROUP_SIZES, default=128, help="columns per scale (default: %(default)s)")
@@ -579,7 +604,7 @@ def check_arguments(args: argparse.Namespace) -> dict:
     for name in ("config.json", "tokenizer.json", "model.safetensors"):
         if not (args.model / name).is_file():
             raise ValueError(f"{args.model / name} is missing")
-    if not args.calib_file.is_file():
+    if args.calib_file is not None and not args.calib_file.is_file():
         raise ValueError(f"calibration file not found: {args.calib_file}")
     if not args.out.absolute().parent.is_dir():
         raise ValueError(f"output folder not found: {args.out.absolute().parent}")
@@ -615,7 +640,8 @@ def main(argv: list[str] | None = None) -> int:
     start = time.time()
     try:
         config = check_arguments(args)
-        text = read_calibration_text(args.calib_file)
+        calib_file = args.calib_file or pinned_train_file()
+        text = read_calibration_text(calib_file)
         tokenizer = Tokenizer.from_file(str(args.model / "tokenizer.json"))
         ids = sample_sequences(
             text,
@@ -631,7 +657,7 @@ def main(argv: list[str] | None = None) -> int:
     identity = verify_model(args.model)
     print(
         f"gptq: {identity['repo']}@{identity['revision']}, {args.nsamples} windows of "
-        f"{args.seqlen} tokens from {args.calib_file} (sha256 {sha256_file(args.calib_file)})"
+        f"{args.seqlen} tokens from {calib_file} (sha256 {sha256_file(calib_file)})"
     )
 
     torch.use_deterministic_algorithms(True)

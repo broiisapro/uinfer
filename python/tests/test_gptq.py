@@ -418,6 +418,50 @@ def test_test_split_checksum_is_refused(tmp_path, monkeypatch):
         gptq.read_calibration_text(renamed)
 
 
+@pytest.fixture
+def train_split(tmp_path, monkeypatch) -> Path:
+    """A stand-in train split, downloaded and pinned like the real one."""
+    root = tmp_path / "models"
+    path = root / "wikitext" / "wikitext-2-raw-v1" / "train-00000-of-00001.parquet"
+    path.parent.mkdir(parents=True)
+    pq.write_table(pa.table({"text": [train_like_text(), "end"]}), path)
+    lock = tmp_path / "models.lock"
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    size = path.stat().st_size
+    lock.write_text(
+        "Salesforce/wikitext|rev|wikitext-2-raw-v1/test-00000-of-00001.parquet|00|1\n"
+        f"Salesforce/wikitext|rev|wikitext-2-raw-v1/train-00000-of-00001.parquet|{digest}|{size}\n"
+    )
+    monkeypatch.setattr(gptq, "LOCK_PATH", lock)
+    monkeypatch.setenv("UINFER_MODEL_DIR", str(root))
+    return path
+
+
+def test_train_split_is_found_and_checked(train_split):
+    assert gptq.pinned_train_file() == train_split
+    train_split.write_bytes(train_split.read_bytes() + b"x")
+    with pytest.raises(ValueError, match="sha256"):
+        gptq.pinned_train_file()
+    train_split.unlink()
+    with pytest.raises(ValueError, match="fetch_model.sh --with wikitext-train"):
+        gptq.pinned_train_file()
+
+
+def test_train_split_without_a_lock_record_is_an_error(train_split):
+    lines = gptq.LOCK_PATH.read_text().splitlines()
+    gptq.LOCK_PATH.write_text(lines[0] + "\n")
+    with pytest.raises(ValueError, match="models.lock has no record"):
+        gptq.pinned_train_file()
+
+
+def test_train_split_defaults_to_the_models_folder(train_split, monkeypatch):
+    monkeypatch.chdir(train_split.parents[3])
+    monkeypatch.setenv("UINFER_MODEL_DIR", "")  # empty counts as unset, as in fetch_model.sh
+    assert gptq.pinned_train_file().resolve() == train_split.resolve()
+    monkeypatch.delenv("UINFER_MODEL_DIR")
+    assert gptq.pinned_train_file().resolve() == train_split.resolve()
+
+
 def test_the_real_lock_pins_the_test_split():
     assert "5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91" in (
         gptq.pinned_test_checksums()
@@ -754,11 +798,10 @@ def model_dir(tmp_path, monkeypatch):
     torch.use_deterministic_algorithms(False)
 
 
-def arguments(model_dir: Path, calib_file: Path, out: Path, overrides: dict) -> list[str]:
+def arguments(model_dir: Path, out: Path, overrides: dict) -> list[str]:
     options = {
         "model": model_dir,
         "calib": "wikitext2-train",
-        "calib-file": calib_file,
         "nsamples": 8,
         "seqlen": 32,
         "group": 64,
@@ -768,14 +811,13 @@ def arguments(model_dir: Path, calib_file: Path, out: Path, overrides: dict) -> 
     return [part for key, value in options.items() for part in (f"--{key}", str(value))]
 
 
-def test_main_writes_the_whole_model(model_dir, tmp_path, capsys):
-    calib = tmp_path / "train.txt"
-    calib.write_text(train_like_text())
+def test_main_writes_the_whole_model(model_dir, train_split, tmp_path, capsys):
     out = tmp_path / "model-int4.uinfer"
     threads = torch.get_num_threads()
-    assert gptq.main(arguments(model_dir, calib, out, {})) == 0
+    assert gptq.main(arguments(model_dir, out, {})) == 0
     torch.set_num_threads(threads)
-    assert str(out) in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert str(out) in printed and str(train_split) in printed
 
     header, tensors = parse_uinfer(out.read_bytes())
     assert header["quant"] == "int4"
@@ -793,13 +835,13 @@ def test_main_writes_the_whole_model(model_dir, tmp_path, capsys):
             assert np.linalg.norm(tensors[name] - original) < 0.5 * np.linalg.norm(original)
 
 
-def test_main_exits_2_before_loading_the_model(model_dir, tmp_path, monkeypatch, capsys):
+def test_main_exits_2_before_loading_the_model(
+    model_dir, train_split, tmp_path, monkeypatch, capsys
+):
     def must_not_run(*_args, **_kwargs):
         raise AssertionError("the model was touched before the arguments were checked")
 
     monkeypatch.setattr(gptq, "verify_model", must_not_run)
-    calib = tmp_path / "train.txt"
-    calib.write_text(train_like_text())
     refused = tmp_path / "wiki.test.raw"
     refused.write_text(train_like_text())
     out = tmp_path / "m.uinfer"
@@ -821,7 +863,26 @@ def test_main_exits_2_before_loading_the_model(model_dir, tmp_path, monkeypatch,
     ]
     for overrides, message in cases:
         with pytest.raises(SystemExit) as stopped:
-            gptq.main(arguments(model_dir, calib, out, overrides))
+            gptq.main(arguments(model_dir, out, overrides))
         assert stopped.value.code == 2, overrides
         assert message in capsys.readouterr().err, overrides
+
+    # Without --calib-file, everything about the pinned split is checked too.
+    pinned = gptq.LOCK_PATH.read_text()
+    gptq.LOCK_PATH.write_text(pinned.splitlines()[0] + "\n")
+    with pytest.raises(SystemExit) as stopped:
+        gptq.main(arguments(model_dir, out, {}))
+    assert stopped.value.code == 2
+    assert "models.lock has no record" in capsys.readouterr().err
     assert not out.exists()
+
+
+def test_calib_file_replaces_the_pinned_split(model_dir, train_split, tmp_path, monkeypatch):
+    train_split.unlink()
+    other = tmp_path / "wiki.train.raw"
+    other.write_text(train_like_text())
+    seen = []
+    monkeypatch.setattr(gptq, "read_calibration_text", lambda path: seen.append(path) or "short")
+    with pytest.raises(SystemExit):
+        gptq.main(arguments(model_dir, tmp_path / "m.uinfer", {"calib-file": other}))
+    assert seen == [other]
