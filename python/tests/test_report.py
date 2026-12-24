@@ -247,3 +247,60 @@ def test_mixed_core_rows_are_named_and_left_out_of_the_comparison():
     mixed = {**static, "threads": 4, "threads_e": 2}
     q8 = make_record("llama.cpp", "q8_0", "cpu", 4, 500.0, 60.0)
     assert report.llamacpp_line([mixed, q8]) is None
+
+
+def make_serve_record(concurrency: int, **changes) -> dict:
+    record = make_record("uinfer-serve", f"serve-c{concurrency}", "neon", 4, 1.0, 1.0)
+    for key in ("backend", "threads", "pp", "pp_tps", "engine_version", "machine"):
+        record[key] = None
+    record["concurrency"] = concurrency
+    record["throughput_tps"] = 151.25
+    record["ttft_ms"] = {"p50": 40.0, "p95": 95.5}
+    record["itl_ms"] = {"p50": 12.5, "p95": 20.0}
+    return {**record, **changes}
+
+
+SERVE_ROW = "| 4 | 151.2 | 40.0 | 95.5 | 12.5 | 20.0 |"
+
+
+def write_records(path: Path, records: list[dict]) -> Path:
+    path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+    return path
+
+
+def test_serving_records_get_their_own_table(tmp_path):
+    # The serving record comes first: its machine is null, the next one's is not.
+    results = write_records(
+        tmp_path / "20261018-a.jsonl",
+        [make_serve_record(4), make_record("uinfer", "int8", "neon", 4, 1200.0, 80.0)],
+    )
+    latest, png = tmp_path / "latest.md", tmp_path / "bench.png"
+    assert report.main(["--results", str(results), "--latest", str(latest), "--png", str(png)]) == 0
+    text = latest.read_text(encoding="utf-8")
+    main_table, serving = text.split(report.SERVE_HEADER)
+    assert "| uinfer | int8 | neon | 4 | 1200.0 |" in main_table
+    assert "serve" not in main_table
+    assert SERVE_ROW in serving
+    assert "Apple M5, 4 P + 6 E cores" in text
+    assert png.is_file()
+
+
+def test_only_serving_records(tmp_path):
+    results = write_records(tmp_path / "20261018-a.jsonl", [make_serve_record(4)])
+    latest, png = tmp_path / "latest.md", tmp_path / "bench.png"
+    assert report.main(["--results", str(results), "--latest", str(latest), "--png", str(png)]) == 0
+    text = latest.read_text(encoding="utf-8")
+    assert SERVE_ROW in text
+    assert report.TABLE_HEADER not in text
+    # Nothing to draw, so no empty chart either.
+    assert not png.exists()
+
+
+def test_missing_latencies_show_as_na(tmp_path):
+    # One token per request leaves no gap between tokens to measure.
+    table = report.render_serving_table([make_serve_record(1, itl_ms=None, ttft_ms={"p50": 3.0, "p95": None})])
+    assert "| 1 | 151.2 | 3.0 | n/a | n/a | n/a |" in table
+
+
+def test_no_serving_table_without_serving_records(results_file):
+    assert report.SERVE_HEADER not in report.render_results(report.load_records(results_file))
