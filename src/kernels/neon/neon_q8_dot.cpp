@@ -294,7 +294,8 @@ void NeonRmsNormQuantQ8(const float* x, const float* w, float eps, int n, int8_t
   }
   const float norm =
       static_cast<float>(1.0 / std::sqrt(sum_squares / static_cast<double>(n) + eps));
-  const float step = max_abs * norm / 127.0f;
+  // With eps 0, an all-zero x has an infinite norm; its codes are still 0.
+  const float step = (max_abs == 0.0f) ? 0.0f : max_abs * norm / 127.0f;
   *scale = step;
   if (step == 0.0f) {
     std::memset(q, 0, static_cast<size_t>(n));
