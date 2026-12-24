@@ -26,8 +26,7 @@ const nlohmann::json& RequireKey(const nlohmann::json& document, const std::stri
   return *it;
 }
 
-int RequirePositiveInt(const nlohmann::json& document, const std::string& source,
-                       const char* key) {
+int RequirePositiveInt(const nlohmann::json& document, const std::string& source, const char* key) {
   const nlohmann::json& value = RequireKey(document, source, key);
   int64_t number = 0;
   if (value.is_number_unsigned()) {
@@ -63,8 +62,7 @@ double RequirePositiveNumber(const nlohmann::json& document, const std::string& 
   return number;
 }
 
-bool RequireBool(const nlohmann::json& document, const std::string& source,
-                 const char* key) {
+bool RequireBool(const nlohmann::json& document, const std::string& source, const char* key) {
   const nlohmann::json& value = RequireKey(document, source, key);
   if (!value.is_boolean()) {
     throw Error(ConfigError(source, "key '" + std::string(key) + "' must be a boolean"));
@@ -73,8 +71,7 @@ bool RequireBool(const nlohmann::json& document, const std::string& source,
 }
 
 // Phase 1 supports neither flag; anything but false (or absent) is rejected.
-void RejectEnabledFlag(const nlohmann::json& document, const std::string& source,
-                       const char* key) {
+void RejectEnabledFlag(const nlohmann::json& document, const std::string& source, const char* key) {
   const auto it = document.find(key);
   if (it == document.end()) {
     return;
@@ -84,8 +81,8 @@ void RejectEnabledFlag(const nlohmann::json& document, const std::string& source
   }
   if (it->get<bool>()) {
     throw Error(ConfigError(source, std::string(key) +
-                                      " is not supported (Phase 1 supports neither sliding "
-                                      "window nor mrope attention)"));
+                                        " is not supported (Phase 1 supports neither sliding "
+                                        "window nor mrope attention)"));
   }
 }
 
@@ -110,13 +107,13 @@ ModelConfig ParseModelConfig(const nlohmann::json& document, const std::string& 
 
   if (config.n_heads % config.n_kv_heads != 0) {
     throw Error(ConfigError(source, "num_attention_heads (" + std::to_string(config.n_heads) +
-                                      ") must be a multiple of num_key_value_heads (" +
-                                      std::to_string(config.n_kv_heads) + ")"));
+                                        ") must be a multiple of num_key_value_heads (" +
+                                        std::to_string(config.n_kv_heads) + ")"));
   }
   if (config.hidden % config.n_heads != 0) {
     throw Error(ConfigError(source, "hidden_size (" + std::to_string(config.hidden) +
-                                      ") must be divisible by num_attention_heads (" +
-                                      std::to_string(config.n_heads) + ")"));
+                                        ") must be divisible by num_attention_heads (" +
+                                        std::to_string(config.n_heads) + ")"));
   }
   config.head_dim = config.hidden / config.n_heads;
 

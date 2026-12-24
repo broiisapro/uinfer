@@ -305,11 +305,10 @@ template <typename Matrix>
 void CheckMatrixShape(const std::filesystem::path& out, const Slot<const Weights>& slot,
                       const Matrix& matrix) {
   if (matrix.rows != slot.rows || matrix.cols != slot.cols) {
-    throw Error(FileError(out, "tensor '" + slot.name + "' is stored as [" +
-                                   std::to_string(matrix.rows) + ", " +
-                                   std::to_string(matrix.cols) + "], expected [" +
-                                   std::to_string(slot.rows) + ", " + std::to_string(slot.cols) +
-                                   "]"));
+    throw Error(
+        FileError(out, "tensor '" + slot.name + "' is stored as [" + std::to_string(matrix.rows) +
+                           ", " + std::to_string(matrix.cols) + "], expected [" +
+                           std::to_string(slot.rows) + ", " + std::to_string(slot.cols) + "]"));
   }
 }
 
@@ -460,8 +459,7 @@ class Reader {
     uint64_t done = 0;
     while (done < size) {
       const size_t batch = static_cast<size_t>(std::min<uint64_t>(size - done, kMaxTransferBytes));
-      const ssize_t got =
-          ::pread(fd_.get(), out + done, batch, static_cast<off_t>(offset + done));
+      const ssize_t got = ::pread(fd_.get(), out + done, batch, static_cast<off_t>(offset + done));
       if (got < 0) {
         if (errno == EINTR) {
           continue;
@@ -639,8 +637,7 @@ Weights read_uinfer(const std::filesystem::path& path) {
 
   const std::string in_header = FileError(path, "header: ");
   Weights weights;
-  weights.config =
-      ParseModelConfig(Field(header, "config", in_header), FileError(path, "config"));
+  weights.config = ParseModelConfig(Field(header, "config", in_header), FileError(path, "config"));
   const std::string quant_text = StringField(header, "quant", in_header);
   const std::optional<Quant> quant = parse_quant(quant_text);
   if (!quant) {
@@ -656,8 +653,7 @@ Weights read_uinfer(const std::filesystem::path& path) {
   // made-up layer count can't make this allocate more than the table did.
   if (static_cast<uint64_t>(weights.config.n_layers) > entries.size()) {
     throw Error(in_header + "config has " + std::to_string(weights.config.n_layers) +
-                " layers but 'tensors' lists only " + std::to_string(entries.size()) +
-                " tensors");
+                " layers but 'tensors' lists only " + std::to_string(entries.size()) + " tensors");
   }
   weights.layers.resize(static_cast<size_t>(weights.config.n_layers));
   const std::vector<Slot<Weights>> slots = SlotsOf(weights);
@@ -695,8 +691,7 @@ Weights read_uinfer(const std::filesystem::path& path) {
     if (slot.elements() / 2 > section_bytes) {
       throw Error(where + "the data block ends past the end of the file");
     }
-    const BlockSizes sizes = SizesFor(entry.kind, slot.elements(),
-                                      static_cast<uint64_t>(slot.rows),
+    const BlockSizes sizes = SizesFor(entry.kind, slot.elements(), static_cast<uint64_t>(slot.rows),
                                       static_cast<int>(entry.group));
     ranges.push_back(CheckBlock("data", entry.data_offset, entry.data_bytes, sizes.data,
                                 section_bytes, slot.name, where));
