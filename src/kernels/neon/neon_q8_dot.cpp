@@ -25,8 +25,10 @@ namespace {
 
 constexpr int64_t kRowGrain = 16;
 
-// Below this many tokens, packing costs more than the tiles save.
-constexpr int kTiledMinTokens = 8;
+// Below this many tokens, packing costs more than the tiles save. Measured on an
+// M5; the results are the same either way.
+constexpr int kSmmlaMinTokens = 6;
+constexpr int kSdotMinTokens = 12;
 
 // The most products of 127 * 127 that always fit in an int32 sum.
 constexpr int kMaxExactCols = 133144;
@@ -198,7 +200,8 @@ void NeonGemvQ8DotIsa(NeonInt8Isa isa, const QMatrix8& w, const int8_t* xq, floa
 void NeonGemmQ8DotIsa(NeonInt8Isa isa, const int8_t* xq, const float* x_scales, const QMatrix8& w,
                       const float* bias, float* y, int n, ThreadPool& pool) {
   CheckMatrix(w, "gemm_q8_dot");
-  if (isa != NeonInt8Isa::Base && n >= kTiledMinTokens) {
+  const int tiled_from = (isa == NeonInt8Isa::I8mm) ? kSmmlaMinTokens : kSdotMinTokens;
+  if (isa != NeonInt8Isa::Base && n >= tiled_from) {
     RunBlockGemm(
         isa == NeonInt8Isa::I8mm ? kSmmlaGemm : kSdotGemm, xq, w.q, w.rows, w.cols, n, y,
         [&](int32_t sum, int64_t i, int64_t r) {
