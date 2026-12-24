@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <utility>
@@ -12,6 +13,8 @@
 
 #include <uinfer/error.h>
 #include <uinfer/tensor.h>
+
+#include "test_temp_dir.h"
 
 namespace {
 
@@ -245,4 +248,76 @@ TEST(Safetensors, MoveKeepsViewsValidUntilDestroyed) {
   ASSERT_NE(reassigned, nullptr);
   EXPECT_EQ(reinterpret_cast<const float*>(reassigned->data)[0], first_value);
   EXPECT_EQ(reassigned->numel(), 4);
+}
+
+namespace {
+
+// Opens a file with this header and `data_bytes` zero bytes after it.
+void ExpectHeaderError(const std::string& header, size_t data_bytes,
+                       std::initializer_list<const char*> needles) {
+  SCOPED_TRACE(header);
+  const uinfer_test::TempDir dir;
+  const std::filesystem::path path = dir.path() / "damaged.safetensors";
+  std::string bytes;
+  for (int i = 0; i < 8; ++i) {
+    bytes.push_back(static_cast<char>((header.size() >> (8 * i)) & 0xFFu));
+  }
+  bytes += header + std::string(data_bytes, '\0');
+  std::ofstream(path, std::ios::binary) << bytes;
+  ExpectReadError([&] { uinfer::SafetensorsFile::open(path); }, needles);
+}
+
+std::string Entry(const std::string& shape, const std::string& offsets) {
+  return R"({"t":{"dtype":"F32","shape":)" + shape + R"(,"data_offsets":)" + offsets + "}}";
+}
+
+}  // namespace
+
+TEST(Safetensors, RejectsDataOutsideTheFile) {
+  // One float too many, and offsets that would wrap around.
+  ExpectHeaderError(Entry("[3]", "[0,12]"), 8, {"'t'", "ends at byte 12", "only 8 bytes"});
+  ExpectHeaderError(Entry("[1]", "[8,4]"), 8, {"'t'", "end precedes begin"});
+  ExpectHeaderError(Entry("[1]", "[-4,0]"), 8, {"'t'", "negative data_offsets"});
+  ExpectHeaderError(Entry("[1]", "[18446744073709551612,18446744073709551615]"), 8, {"'t'"});
+}
+
+TEST(Safetensors, RejectsShapesThatOverflow) {
+  // Products that are small again after wrapping at 2^64.
+  ExpectHeaderError(Entry("[4294967296,4294967296]", "[0,0]"), 0, {"shape product overflows"});
+  ExpectHeaderError(Entry("[4611686018427387904]", "[0,0]"), 0, {"tensor size overflows"});
+  ExpectHeaderError(Entry("[18446744073709551615]", "[0,0]"), 0, {"does not fit in int64"});
+  ExpectHeaderError(Entry("[-1]", "[0,4]"), 4, {"negative shape entry"});
+  ExpectHeaderError(Entry("[1.5]", "[0,4]"), 4, {"shape entry must be an integer"});
+}
+
+TEST(Safetensors, RejectsHeadersOfTheWrongForm) {
+  ExpectHeaderError("[]", 0, {"must be a JSON object"});
+  ExpectHeaderError(R"({"__metadata__":1})", 0, {"'__metadata__' must be an object"});
+  ExpectHeaderError(R"({"__metadata__":{"a":1}})", 0, {"must be a string"});
+  ExpectHeaderError(R"({"t":1})", 0, {"'t'", "JSON object"});
+  ExpectHeaderError(R"({"t":{"shape":[1],"data_offsets":[0,4]}})", 4, {"'dtype'"});
+  ExpectHeaderError(R"({"t":{"dtype":"F32","data_offsets":[0,4]}})", 4, {"'shape'"});
+  ExpectHeaderError(R"({"t":{"dtype":"F32","shape":[1]}})", 4, {"'data_offsets'"});
+  ExpectHeaderError(Entry("[1]", "[0]"), 4, {"'data_offsets'"});
+}
+
+TEST(Safetensors, RejectsFilesTooShortForAHeader) {
+  const uinfer_test::TempDir dir;
+  const std::filesystem::path path = dir.path() / "short.safetensors";
+  for (const size_t size : {0u, 7u}) {
+    std::ofstream(path, std::ios::binary) << std::string(size, '\0');
+    ExpectReadError([&] { uinfer::SafetensorsFile::open(path); }, {"shorter than the 8-byte"});
+  }
+  ExpectReadError([&] { uinfer::SafetensorsFile::open(dir.path()); }, {"not a regular file"});
+}
+
+TEST(Safetensors, AFileThatShrinksWhileOpenIsAnError) {
+  const uinfer_test::TempDir dir;
+  const std::filesystem::path path = dir.path() / "shrinks.safetensors";
+  std::filesystem::copy_file(Fixture("good.safetensors"), path);
+  const uinfer::SafetensorsFile file = uinfer::SafetensorsFile::open(path);
+  std::filesystem::resize_file(path, 8);
+  std::vector<float> values(4);
+  ExpectReadError([&] { file.read_tensor_into("matrix.f32", values.data()); },
+                  {"matrix.f32", "file ended before"});
 }
