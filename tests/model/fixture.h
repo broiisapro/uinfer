@@ -33,6 +33,10 @@ struct TinyFixture {
 /// Loads every fixture tensor, the prompt ids and the greedy continuations.
 TinyFixture LoadTinyFixture();
 
+/// A random two-layer f32 model whose matrices all have a multiple of 128
+/// columns, so that every scale group fits; the tiny fixture is 64 wide.
+Weights WideWeights();
+
 /// Float32 path of one fixture file under `tests/fixtures/tiny-qwen2/`.
 std::filesystem::path TinyFixturePath(const std::string& relative);
 
