@@ -1,0 +1,10 @@
+# Keeps the pinned actions current. "/" covers .github/workflows; a composite
+# action is only checked when its directory is listed.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - "/"
+      - "/.github/actions/native-setup"
+    schedule:
+      interval: weekly
