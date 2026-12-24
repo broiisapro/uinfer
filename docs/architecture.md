@@ -27,7 +27,7 @@ Python (`python/`) is used only to produce goldens beforehand and to evaluate du
 | `tests/<module>/` | `uinfer_<module>_tests` (exe) | GoogleTest, discovered by `gtest_discover_tests` |
 | `bench/micro/` | `uinfer_micro_bench` (exe) | Google Benchmark kernel microbenchmarks |
 | `python/uinfer_validate/` | `uinfer-parity`, `uinfer-bench`, `uinfer-report` | goldens, parity, perplexity, benchmarks, report |
-| `scripts/` | — | `fetch_model.sh`, `models.lock`, `gen_thresholds.py`, `check_no_foreign_kernels.sh`, `build_llamacpp.sh`, `profile.sh` |
+| `scripts/` | — | `fetch_model.sh`, `models.lock`, `gen_thresholds.py`, `check_no_foreign_kernels.sh`, `build_llamacpp.sh`, `profile.sh`, `ci/` (one script per CI job) |
 
 All binaries are written to `build/<preset>/bin/`. Each module adds its own sources in its own
 `CMakeLists.txt`; the root `CMakeLists.txt` already includes every directory.
@@ -43,10 +43,10 @@ Qwen2Model::load(dir, opts)        ▼
                                    f32:  block ─► bf16→f32 into the tensor's buffer
                                    int8: row block ─► bf16→f32 scratch ─► quantize_rows_q8 ─► Q8Matrix
 Tokenizer::from_file ─► encode(text) ─► ids
-generate(): forward(prompt ids, pos0=0)        [prefill: gemm_* kernels]
+Generate(): forward(prompt ids, pos0=cache.size()) [prefill: gemm_* kernels]
             loop: forward(1 id, pos0=pos)      [decode:  gemv_* kernels]
                   Sampler::sample(logits) ─► id ─► StreamDecoder::push(id) ─► UTF-8 text
-All math: const KernelTable& (chosen once at load) ; work split: ThreadPool::parallel_for over output rows
+All math: const KernelTable& (chosen once at load) ; work split: ThreadPool::parallel_for over output rows (and query heads in decode attention)
 ```
 
 `SafetensorsFile::open` still maps the whole file, and `find()` returns views into that mapping, but
@@ -71,7 +71,7 @@ x = x + Wdown·( silu(Wgate·hn) ⊙ (Wup·hn) )
 final: RMSNorm(x; final_norm) then logits = E·x   (E = embed_tokens, tied LM head [151936, 896])
 ```
 
-Positions are 0-based everywhere (KV cache, RoPE table, CLI `pos0`). Logits are pre-softmax f32.
+Positions are 0-based everywhere (KV cache, RoPE table, `forward`'s `pos0`). Logits are pre-softmax f32.
 
 ### 5. Memory layouts
 
@@ -96,17 +96,21 @@ error). The `neon` and `avx2` libraries never call Accelerate, BLAS or ggml; a C
 symbol tables.
 
 Every backend's kernels are tested against `ref` on randomized shapes including sizes that are not
-multiples of 16 and K = 1 (`Kernels/*`, parameterized over the compiled backends). `ref` is itself
+multiples of 16 and K = 1 (`CompiledBackends/Kernels.*`, and `CompiledBackends/Int8.*` for the q8
+entries, parameterized over the compiled backends). `ref` is itself
 validated against NumPy-produced goldens.
 
 ### 7. Threading and determinism
 
 `ThreadPool(n)` is persistent (n includes the calling thread; workers spin briefly then park on a
 condition variable). `parallel_for(begin, end, grain, fn)` splits `[begin, end)` into at most n contiguous
-chunks whose sizes are multiples of `grain`; the partition depends only on (range, grain, n), never on
-timing. GEMV/GEMM pass `grain = 16` rows so no two threads write the same 64-byte cache line of the
-output. Reductions are never split across threads in Phase 1, so a given backend + thread count + binary
-produces bit-identical logits run to run. The default thread count is the number of performance cores
+chunks whose sizes (except possibly the last) are multiples of `grain`; the partition depends only on (range, grain, n), never on
+timing. The `ref`, `neon` and `avx2` GEMV/GEMM pass `grain = 16` rows so no two threads write the same
+64-byte cache line of the output; decode attention splits the query heads (`grain = 1`). Reductions are
+never split across threads in Phase 1, so with these backends a given thread count + binary produces
+bit-identical logits run to run (`Determinism.SameOutputTwice` requires bit equality for `ref` and
+`DETERMINISM_NEON_LOGITS_TOL` for `neon` and `avx2`). `accelerate` ignores the pool, leaves GEMV/GEMM
+threading to the vendor library, and is not covered by that test. The default thread count is the number of performance cores
 (`hw.perflevel0.physicalcpu`), else `std::thread::hardware_concurrency()`. `-DUINFER_OPENMP=ON` swaps the
 implementation for `#pragma omp parallel for` behind the same interface.
 
@@ -118,7 +122,7 @@ only committed fixtures: a tiny random Qwen2 (hidden 64, 2 layers, 4 heads, 2 KV
 embeddings, deliberately large q/k/v biases, seed 1234) with logits/greedy goldens, the Qwen
 `tokenizer.json`, tokenizer golden + fuzz corpora, and an 8,192-token WikiText-2-raw test excerpt.
 Real-model checks (`uinfer-parity --check logits,greedy,ppl,int8`) talk to the engine only through the CLI
-(`dump-logits` → `.npy`, `ppl`, `bench --json`). Every numeric gate lives in
+(`dump-logits` → `.npy`, `run --print-ids`, `ppl`, `info --json`). Every numeric gate lives in
 `python/uinfer_validate/thresholds.py` and is mirrored into `tests/thresholds.h` by
 `scripts/gen_thresholds.py`; CI fails if they differ.
 
@@ -127,9 +131,9 @@ Real-model checks (`uinfer-parity --check logits,greedy,ppl,int8`) talk to the e
 CMake ≥ 3.28 + Ninja + `CMakePresets.json`. Presets (configure, build and test share names): `debug`,
 `release`, `asan` (ASan+UBSan), `tsan`, `x86_64-rosetta` (`CMAKE_OSX_ARCHITECTURES=x86_64`, AVX2 backend,
 tests run under Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` so CPUID reports AVX/AVX2), `linux-arm64`, `linux-x64`, `openmp`. Dependencies come from `FetchContent`
-pinned to tag + commit SHA in `cmake/Dependencies.cmake` (GoogleTest, Google Benchmark, nlohmann/json,
-utf8proc); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedantic -Werror` (documented
-exceptions in `cmake/Warnings.cmake`); formatting: `clang-format` from the pinned PyPI wheel.
+pinned to tag + commit SHA, with a SHA256 of each downloaded archive, in `cmake/Dependencies.cmake` (GoogleTest, Google Benchmark, nlohmann/json,
+utf8proc); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedantic`, plus `-Werror` in every
+preset (`cmake/Warnings.cmake` lists exceptions; there are none); formatting: `clang-format` from the pinned PyPI wheel.
 
 CI checks (required on `main`): `build-test`, `sanitizers`, `tsan`, `avx2-x86_64`, `linux-arm64`,
 `python`, `lint`, all on GitHub's hosted runners, and `required`, which is green only when the other
@@ -148,7 +152,7 @@ Summary:
 - `config.h` — `ModelConfig::from_json` (+ derived `head_dim`, `n_kv_groups()`).
 - `npy.h` — `write_npy_f32`, `read_npy_f32`.
 - `threadpool.h` — `FunctionRef`, `ThreadPool`.
-- `kernels.h` — `KernelTable`, `Backend`, `kernels_for`, `backend_name`, `parse_backend`.
+- `kernels.h` — `KernelTable`, `Backend`, `kernels_for`, `backend_name`, `parse_backend`, `resolve_auto`.
 - `quant.h` — `Q8Matrix` (owning), `quantize_rows_q8`, `dequantize_row_q8`.
 - `kv_cache.h` — `KVCache`.
 - `model.h` — `LayerWeights`, `Weights`, `LoadOptions`, `Qwen2Model`.
