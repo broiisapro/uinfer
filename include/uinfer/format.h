@@ -85,17 +85,18 @@ inline constexpr size_t kUinferAlignment = 64;
 void write_uinfer(const std::filesystem::path& out, const Weights& weights,
                   LoadOptions::Quant quant);
 
-/// Reads a `.uinfer` file through a read-only memory map and copies its blocks
-/// into the returned Weights, bit for bit, with `config`, `quant` and `is_q8`
-/// set. The file is not needed afterwards.
+/// Reads a `.uinfer` file and copies its blocks into the returned Weights, bit
+/// for bit, with `config`, `quant` and `is_q8` set. The file is not needed
+/// afterwards.
 ///
 /// Throws Error, naming the file and the tensor or header field, when the file
-/// cannot be opened or mapped, the magic is wrong, the version is not
+/// cannot be opened or read, the magic is wrong, the version is not
 /// kUinferVersion, the header is cut off or malformed, a tensor is missing,
 /// unexpected or listed twice, a kind, group, shape or size does not fit the
 /// rules above, an offset is not a multiple of 64, or a block overlaps another
 /// one or ends past the end of the file. Offsets and sizes are checked before
-/// any block is read, so a damaged file never causes an access outside the map.
+/// any block is read, so a damaged file never causes an access outside the file
+/// or a buffer.
 Weights read_uinfer(const std::filesystem::path& file);
 
 }  // namespace uinfer

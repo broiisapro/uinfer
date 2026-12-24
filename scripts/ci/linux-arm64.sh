@@ -1,15 +1,26 @@
 #!/usr/bin/env bash
-# linux-arm64 job: build and test in an arm64 Ubuntu 24.04 container.
+# linux-arm64 job: build and test on arm64 Linux.
+#
+# On an arm64 Linux machine, such as the hosted runner, the build runs directly.
+# Anywhere else, such as a Mac, it runs in an arm64 Ubuntu 24.04 container.
 #
 # The image is built from scripts/ci/Dockerfile.linux-arm64 and tagged by the
 # Dockerfile's sha256, so it is reused across runs. The checkout is mounted
 # read-only and copied inside the container, so the job leaves no root-owned
-# files in the workspace; the container is removed with --rm. The per-runner
-# FetchContent cache is mounted so dependency builds are reused.
+# files in the workspace; the container is removed with --rm. The
+# FetchContent cache is mounted so dependency downloads are reused.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
+
+if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ]; then
+  cmake --preset linux-arm64
+  cmake --build --preset linux-arm64
+  build/linux-arm64/bin/uinfer info
+  ctest --preset linux-arm64
+  exit 0
+fi
 
 command -v docker >/dev/null 2>&1 || {
   echo "ERROR: docker is required" >&2
@@ -60,6 +71,7 @@ docker run --rm --platform linux/arm64 \
     cd /work/src
     cmake --preset linux-arm64
     cmake --build --preset linux-arm64
+    build/linux-arm64/bin/uinfer info
     ctest --preset linux-arm64
     ccache -s
   '
