@@ -113,6 +113,7 @@ TEST(MetalSession, RunsLikeAProcessorBackend) {
     metal_cache.clear();
     ref_cache.clear();
     step(all.first(6), 0, true);
+    step(all.first(2), 0, true);  // Starting again works without clear() too.
 
     uinfer::PagedKVPool pool(metal->config(), 2);
     uinfer::BlockTable table;

@@ -166,6 +166,28 @@ TEST_F(HiddenStates, WrongPrefixesAndTensorsAreNamed) {
   EXPECT_NO_THROW(Qwen2Model::load(folder_, Options(Quant::F32, uinfer::test::kSecondPrefix)));
 }
 
+// Going back without truncate() is allowed; the positions after it are dropped.
+TEST_F(HiddenStates, SizeIsWhereTheLastCallEnded) {
+  const auto model = Qwen2Model::load(uinfer::test::TinyFixturePath(""), Options());
+  const size_t width = static_cast<size_t>(model->config().hidden);
+  KVCache cache(model->config(), 8);
+  const std::span<const int32_t> tokens(kTokens);
+  std::vector<float> hidden(6 * width);
+  std::vector<float> again(2 * width);
+  std::vector<float> logits(static_cast<size_t>(model->config().vocab));
+  model->forward_hidden(tokens.first(5), 0, cache, hidden);
+  EXPECT_EQ(cache.size(), 5);
+  model->forward_hidden(tokens.first(5), 0, cache, hidden);
+  EXPECT_EQ(cache.size(), 5);
+  model->forward_hidden(tokens.subspan(1, 2), 1, cache, again);
+  EXPECT_EQ(cache.size(), 3);
+  EXPECT_TRUE(std::equal(again.begin(), again.end(), hidden.begin() + width));
+  model->forward(tokens.first(5), 0, cache, logits);
+  EXPECT_EQ(cache.size(), 5);
+  model->forward(tokens.first(5), 0, cache, logits);
+  EXPECT_EQ(cache.size(), 5);
+}
+
 TEST_F(HiddenStates, BadCallsLeaveTheCacheAlone) {
   const auto model = Qwen2Model::load(uinfer::test::TinyFixturePath(""), Options());
   const size_t width = static_cast<size_t>(model->config().hidden);
