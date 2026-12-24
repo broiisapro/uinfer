@@ -32,6 +32,8 @@ constexpr int kDepth = 512;
 constexpr int kTokenBlock = 128;
 
 constexpr int64_t kRowGrain = 16;
+// Token panels of up to 16 KiB per chunk of packing. Fewer are not worth waking a thread.
+constexpr int64_t kPackGrain = 4;
 
 // Packs `tokens` rows of X (stride `k`) into out[depth][tokens].
 void PackTokens(const float* x, int64_t k, int tokens, int depth, float* out) {
@@ -168,64 +170,108 @@ constexpr TileFn kTiles[kTokens + 1] = {nullptr,     TileNx12<1>, TileNx12<2>,
 // Packs weight rows [row, row + rows) and terms [col, col + depth) for a tile.
 using PackPanelFn = FunctionRef<void(int64_t row, int rows, int col, int depth, float* out)>;
 
-void TiledGemm(const float* x, const float* bias, float* y, int n, int m, int k,
-               PackPanelFn pack_panel, ThreadPool& pool) {
-  pool.parallel_for(0, m, kRowGrain, [&](int64_t begin, int64_t end) {
-    const int depth_max = std::min(k, kDepth);
-    const int tokens_max = std::min(n, kTokenBlock);
-    const std::unique_ptr<float[]> packed(
-        new float[static_cast<size_t>(depth_max) * static_cast<size_t>(tokens_max + kRows)]);
-    float* const packed_w = packed.get();
-    float* const packed_x = packed_w + static_cast<int64_t>(depth_max) * kRows;
+// The weight rows [begin, end) for all n tokens. `shared_x` holds the tokens packed
+// by PackBlock, for n <= kTokenBlock; if it is null, they are packed here.
+void GemmRows(const float* x, const float* bias, float* y, int n, int m, int k, int64_t begin,
+              int64_t end, const float* shared_x, PackPanelFn pack_panel) {
+  const int depth_max = std::min(k, kDepth);
+  const int tokens_max = shared_x == nullptr ? std::min(n, kTokenBlock) : 0;
+  const std::unique_ptr<float[]> packed(
+      new float[static_cast<size_t>(depth_max) * static_cast<size_t>(tokens_max + kRows)]);
+  float* const packed_w = packed.get();
+  float* const own_x = packed_w + static_cast<int64_t>(depth_max) * kRows;
 
-    for (int i = 0; i < n; ++i) {
-      float* out = y + static_cast<int64_t>(i) * m;
-      std::fill(out + begin, out + end, 0.0f);
-    }
-    for (int block = 0; block < n; block += kTokenBlock) {
-      const int block_tokens = std::min(n - block, kTokenBlock);
-      const float* block_x = x + static_cast<int64_t>(block) * k;
-      float* block_y = y + static_cast<int64_t>(block) * m;
-      for (int j = 0; j < k; j += kDepth) {
-        const int depth = std::min(k - j, kDepth);
+  for (int i = 0; i < n; ++i) {
+    float* out = y + static_cast<int64_t>(i) * m;
+    std::fill(out + begin, out + end, 0.0f);
+  }
+  for (int block = 0; block < n; block += kTokenBlock) {
+    const int block_tokens = std::min(n - block, kTokenBlock);
+    const float* block_x = x + static_cast<int64_t>(block) * k;
+    float* block_y = y + static_cast<int64_t>(block) * m;
+    for (int j = 0; j < k; j += kDepth) {
+      const int depth = std::min(k - j, kDepth);
+      const float* packed_x = own_x;
+      if (shared_x != nullptr) {
+        packed_x = shared_x + static_cast<int64_t>(j) * block_tokens;
+      } else {
         for (int i = 0; i < block_tokens; i += kTokens) {
           PackTokens(block_x + static_cast<int64_t>(i) * k + j, k,
                      std::min(block_tokens - i, kTokens), depth,
-                     packed_x + static_cast<int64_t>(i) * depth);
+                     own_x + static_cast<int64_t>(i) * depth);
         }
-        for (int64_t r = begin; r < end; r += kRows) {
-          const int rows = static_cast<int>(std::min<int64_t>(end - r, kRows));
-          pack_panel(r, rows, j, depth, packed_w);
-          for (int i = 0; i < block_tokens; i += kTokens) {
-            const int tokens = std::min(block_tokens - i, kTokens);
-            const TileFn tile = kTiles[tokens];
-            const float* tile_x = packed_x + static_cast<int64_t>(i) * depth;
-            float* tile_y = block_y + static_cast<int64_t>(i) * m + r;
-            if (rows == kRows) {
-              tile(tile_x, packed_w, depth, tile_y, m);
-              continue;
-            }
-            float edge[kTokens * kRows] = {};
-            for (int t = 0; t < tokens; ++t) {
-              std::copy_n(tile_y + static_cast<int64_t>(t) * m, rows, edge + t * kRows);
-            }
-            tile(tile_x, packed_w, depth, edge, kRows);
-            for (int t = 0; t < tokens; ++t) {
-              std::copy_n(edge + t * kRows, rows, tile_y + static_cast<int64_t>(t) * m);
-            }
+      }
+      for (int64_t r = begin; r < end; r += kRows) {
+        const int rows = static_cast<int>(std::min<int64_t>(end - r, kRows));
+        pack_panel(r, rows, j, depth, packed_w);
+        for (int i = 0; i < block_tokens; i += kTokens) {
+          const int tokens = std::min(block_tokens - i, kTokens);
+          const TileFn tile = kTiles[tokens];
+          const float* tile_x = packed_x + static_cast<int64_t>(i) * depth;
+          float* tile_y = block_y + static_cast<int64_t>(i) * m + r;
+          if (rows == kRows) {
+            tile(tile_x, packed_w, depth, tile_y, m);
+            continue;
+          }
+          float edge[kTokens * kRows] = {};
+          for (int t = 0; t < tokens; ++t) {
+            std::copy_n(tile_y + static_cast<int64_t>(t) * m, rows, edge + t * kRows);
+          }
+          tile(tile_x, packed_w, depth, edge, kRows);
+          for (int t = 0; t < tokens; ++t) {
+            std::copy_n(edge + t * kRows, rows, tile_y + static_cast<int64_t>(t) * m);
           }
         }
       }
     }
-    if (bias != nullptr) {
-      for (int i = 0; i < n; ++i) {
-        float* out = y + static_cast<int64_t>(i) * m;
-        for (int64_t r = begin; r < end; ++r) {
-          out[r] += bias[r];
-        }
+  }
+  if (bias != nullptr) {
+    for (int i = 0; i < n; ++i) {
+      float* out = y + static_cast<int64_t>(i) * m;
+      for (int64_t r = begin; r < end; ++r) {
+        out[r] += bias[r];
       }
     }
+  }
+}
+
+// Packs one block of tokens: depth block after depth block, each as its panels of
+// up to 8 tokens.
+void PackBlock(const float* x, int tokens, int k, float* out, ThreadPool& pool) {
+  const int64_t panels = (tokens + kTokens - 1) / kTokens;
+  const int64_t depth_blocks = (static_cast<int64_t>(k) + kDepth - 1) / kDepth;
+  pool.parallel_for(0, depth_blocks * panels, kPackGrain, [&](int64_t begin, int64_t end) {
+    for (int64_t p = begin; p < end; ++p) {
+      const int j = static_cast<int>(p / panels) * kDepth;
+      const int i = static_cast<int>(p % panels) * kTokens;
+      const int depth = std::min(k - j, kDepth);
+      PackTokens(x + static_cast<int64_t>(i) * k + j, k, std::min(tokens - i, kTokens), depth,
+                 out + static_cast<int64_t>(j) * tokens + static_cast<int64_t>(i) * depth);
+    }
   });
+}
+
+void TiledGemm(const float* x, const float* bias, float* y, int n, int m, int k,
+               PackPanelFn pack_panel, ThreadPool& pool) {
+  if (pool.schedule() == Schedule::Static) {
+    // One chunk per thread: packing in each costs less than another parallel step.
+    pool.parallel_for(0, m, kRowGrain, [&](int64_t begin, int64_t end) {
+      GemmRows(x, bias, y, n, m, k, begin, end, nullptr, pack_panel);
+    });
+    return;
+  }
+  // Several small chunks per thread: pack each block of tokens once for all of them.
+  const std::unique_ptr<float[]> packed(
+      new float[static_cast<size_t>(k) * static_cast<size_t>(std::min(n, kTokenBlock))]);
+  for (int block = 0; block < n; block += kTokenBlock) {
+    const int tokens = std::min(n - block, kTokenBlock);
+    const float* block_x = x + static_cast<int64_t>(block) * k;
+    float* block_y = y + static_cast<int64_t>(block) * m;
+    PackBlock(block_x, tokens, k, packed.get(), pool);
+    pool.parallel_for(0, m, kRowGrain, [&](int64_t begin, int64_t end) {
+      GemmRows(block_x, bias, block_y, tokens, m, k, begin, end, packed.get(), pack_panel);
+    });
+  }
 }
 
 }  // namespace

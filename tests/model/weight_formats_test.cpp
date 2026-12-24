@@ -317,7 +317,7 @@ TEST(WeightFormats, ValuesThatAreNotFiniteAreRefused) {
       if (quant == Quant::Bf16) {
         continue;  // Stores them.
       }
-      uinfer::Weights weights = WideWeights();
+      uinfer::Weights weights = uinfer::test::WideWeights();
       weights.layers[1].w_up[777] = value;
       const std::string message = ErrorOf([&] { LogitsOf(std::move(weights), quant); });
       EXPECT_NE(message.find("model.layers.1.mlp.up_proj.weight"), std::string::npos) << message;
@@ -325,7 +325,7 @@ TEST(WeightFormats, ValuesThatAreNotFiniteAreRefused) {
     }
   }
   // The largest and smallest numbers are fine.
-  uinfer::Weights weights = WideWeights();
+  uinfer::Weights weights = uinfer::test::WideWeights();
   weights.layers[1].w_up[777] = std::numeric_limits<float>::max();
   weights.layers[1].w_up[778] = std::numeric_limits<float>::denorm_min();
   EXPECT_NO_THROW(uinfer::detail::ConvertWeights(weights, Quant::Int8));
