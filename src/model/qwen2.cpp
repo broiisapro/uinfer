@@ -102,9 +102,14 @@ void ValidateWeights(Weights& weights) {
 
 }  // namespace
 
-// The matrices of one layer, ready to multiply.
+// The matrices of one layer, ready to multiply. q, k and v read the same input,
+// and so do gate and up, so each set is one matrix with the rows of its parts
+// below each other: one pass over the weights and one hand-over to the threads.
 struct LayerLinears {
-  Linear wq, wk, wv, wo, gate, up, down;
+  MatrixStorage qkv_storage;
+  MatrixStorage gate_up_storage;
+  std::vector<float> qkv_bias;
+  Linear qkv, wo, gate_up, down;
 };
 
 struct ForwardState {
@@ -118,13 +123,10 @@ struct ForwardState {
 
   std::vector<float> x;
   std::vector<float> xn;
-  std::vector<float> q;
-  std::vector<float> k;
-  std::vector<float> v;
+  std::vector<float> qkv;  // One row per token: q, then k, then v.
   std::vector<float> attn;
   std::vector<float> proj;
-  std::vector<float> gate;
-  std::vector<float> up;
+  std::vector<float> gate_up;  // One row per token: gate, then up.
   std::vector<float> act;
   std::vector<float> mlp;
   std::vector<float> scores;
@@ -138,14 +140,28 @@ struct ForwardState {
         config(weights.config) {
     scores.resize(static_cast<size_t>(config.n_heads) * config.max_pos);
     embed = MakeLinear(EmbeddingSlot(weights), weights.quant);
+    linears.resize(static_cast<size_t>(config.n_layers));
     for (int layer = 0; layer < config.n_layers; ++layer) {
       const std::vector<MatrixSlot> slots = LayerSlots(weights, layer);
-      const auto linear = [&](size_t index) { return MakeLinear(slots[index], weights.quant); };
-      linears.push_back(
-          {linear(0), linear(1), linear(2), linear(3), linear(4), linear(5), linear(6)});
+      const LoadOptions::Quant quant = weights.quant;
+      const std::string prefix = "model.layers." + std::to_string(layer) + ".";
+      LayerWeights& lw = weights.layers[static_cast<size_t>(layer)];
+      LayerLinears& fused = linears[static_cast<size_t>(layer)];
+      fused.qkv = MakeLinear(StackRows(prefix + "self_attn.qkv", {slots[0], slots[1], slots[2]},
+                                       quant, fused.qkv_storage),
+                             quant);
+      fused.wo = MakeLinear(slots[3], quant);
+      fused.gate_up = MakeLinear(
+          StackRows(prefix + "mlp.gate_up", {slots[4], slots[5]}, quant, fused.gate_up_storage),
+          quant);
+      fused.down = MakeLinear(slots[6], quant);
+      for (std::vector<float>* bias : {&lw.bq, &lw.bk, &lw.bv}) {
+        fused.qkv_bias.insert(fused.qkv_bias.end(), bias->begin(), bias->end());
+        std::vector<float>().swap(*bias);
+      }
     }
   }
-  // The matrices point into the weights.
+  // The matrices point into the weights and into `linears`.
   ForwardState(const ForwardState&) = delete;
   ForwardState& operator=(const ForwardState&) = delete;
 };
@@ -225,23 +241,25 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
   const int groups = config.n_kv_groups();
   const int q_dim = n_heads * head_dim;
   const int kv_dim = n_kv_heads * head_dim;
+  const int qkv_dim = q_dim + 2 * kv_dim;
   const int64_t n64 = n;
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
   const auto prepare = [&](const float* x, int rows, int cols) {
     return PrepareInput(kernels, state.weights.quant, x, rows, cols, state.input);
+  };
+  const auto normalize = [&](const std::vector<float>& norm) {
+    return PrepareNormalizedInput(kernels, state.weights.quant, state.x.data(), norm.data(),
+                                  config.rms_eps, n, hidden, state.xn.data(), state.input);
   };
   const auto multiply = [&](const Linear& w, const LinearInput& input, const float* bias,
                             float* y) { Multiply(kernels, w, input, bias, y, n, state.pool); };
 
   state.x.resize(static_cast<size_t>(n64 * hidden));
   state.xn.resize(static_cast<size_t>(n64 * hidden));
-  state.q.resize(static_cast<size_t>(n64 * q_dim));
-  state.k.resize(static_cast<size_t>(n64 * kv_dim));
-  state.v.resize(static_cast<size_t>(n64 * kv_dim));
+  state.qkv.resize(static_cast<size_t>(n64 * qkv_dim));
   state.attn.resize(static_cast<size_t>(n64 * q_dim));
   state.proj.resize(static_cast<size_t>(n64 * hidden));
-  state.gate.resize(static_cast<size_t>(n64 * intermediate));
-  state.up.resize(static_cast<size_t>(n64 * intermediate));
+  state.gate_up.resize(static_cast<size_t>(n64 * intermediate * 2));
   state.act.resize(static_cast<size_t>(n64 * intermediate));
   state.mlp.resize(static_cast<size_t>(n64 * hidden));
 
@@ -262,34 +280,26 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
     const LayerWeights& lw = state.weights.layers[static_cast<size_t>(layer)];
     const LayerLinears& linears = state.linears[static_cast<size_t>(layer)];
 
-    for (int i = 0; i < n; ++i) {
-      kernels.rmsnorm(state.x.data() + static_cast<int64_t>(i) * hidden, lw.attn_norm.data(),
-                      state.xn.data() + static_cast<int64_t>(i) * hidden, hidden, config.rms_eps);
-    }
-    const LinearInput attn_input = prepare(state.xn.data(), n, hidden);
-    multiply(linears.wq, attn_input, lw.bq.data(), state.q.data());
-    multiply(linears.wk, attn_input, lw.bk.data(), state.k.data());
-    multiply(linears.wv, attn_input, lw.bv.data(), state.v.data());
+    multiply(linears.qkv, normalize(lw.attn_norm), linears.qkv_bias.data(), state.qkv.data());
 
     for (int i = 0; i < n; ++i) {
       const int pos = pos0 + i;
-      float* q_row = state.q.data() + static_cast<int64_t>(i) * q_dim;
-      float* k_row = state.k.data() + static_cast<int64_t>(i) * kv_dim;
+      float* q_row = state.qkv.data() + static_cast<int64_t>(i) * qkv_dim;
+      float* k_row = q_row + q_dim;
+      const float* v_row = k_row + kv_dim;
       const float* cos = state.rope.cos(pos);
       const float* sin = state.rope.sin(pos);
       kernels.rope(q_row, n_heads, head_dim, pos, cos, sin);
       kernels.rope(k_row, n_kv_heads, head_dim, pos, cos, sin);
       for (int h = 0; h < n_kv_heads; ++h) {
         std::copy(k_row + h * head_dim, k_row + (h + 1) * head_dim, kv.k(layer, h, pos));
-        std::copy(state.v.data() + static_cast<int64_t>(i) * kv_dim + h * head_dim,
-                  state.v.data() + static_cast<int64_t>(i) * kv_dim + (h + 1) * head_dim,
-                  kv.v(layer, h, pos));
+        std::copy(v_row + h * head_dim, v_row + (h + 1) * head_dim, kv.v(layer, h, pos));
       }
     }
 
     const auto attend_head = [&](int h, int i) {
       const int last = pos0 + i;
-      const float* q_row = state.q.data() + static_cast<int64_t>(i) * q_dim;
+      const float* q_row = state.qkv.data() + static_cast<int64_t>(i) * qkv_dim;
       float* attn_row = state.attn.data() + static_cast<int64_t>(i) * q_dim;
       const int kv_head = h / groups;
       float* scores = state.scores.data() + static_cast<int64_t>(h) * config.max_pos;
@@ -336,16 +346,10 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, c
                    state.x.data() + static_cast<int64_t>(i) * hidden, hidden);
     }
 
+    multiply(linears.gate_up, normalize(lw.mlp_norm), nullptr, state.gate_up.data());
     for (int i = 0; i < n; ++i) {
-      kernels.rmsnorm(state.x.data() + static_cast<int64_t>(i) * hidden, lw.mlp_norm.data(),
-                      state.xn.data() + static_cast<int64_t>(i) * hidden, hidden, config.rms_eps);
-    }
-    const LinearInput mlp_input = prepare(state.xn.data(), n, hidden);
-    multiply(linears.gate, mlp_input, nullptr, state.gate.data());
-    multiply(linears.up, mlp_input, nullptr, state.up.data());
-    for (int i = 0; i < n; ++i) {
-      kernels.silu_mul(state.gate.data() + static_cast<int64_t>(i) * intermediate,
-                       state.up.data() + static_cast<int64_t>(i) * intermediate,
+      const float* gate = state.gate_up.data() + static_cast<int64_t>(i) * 2 * intermediate;
+      kernels.silu_mul(gate, gate + intermediate,
                        state.act.data() + static_cast<int64_t>(i) * intermediate, intermediate);
     }
     multiply(linears.down, prepare(state.act.data(), n, intermediate), nullptr, state.mlp.data());

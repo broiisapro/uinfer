@@ -59,6 +59,23 @@ void ConvertWeights(Weights& weights, LoadOptions::Quant quant);
 Weights WeightsFromSafetensors(const SafetensorsFile& file, const ModelConfig& config,
                                LoadOptions::Quant quant);
 
+/// Storage for one matrix in any format.
+struct MatrixStorage {
+  std::vector<float> f32;
+  Q8Matrix q8;
+  Q4Matrix q4;
+  BF16Matrix bf16;
+
+  MatrixSlot slot(std::string name, int rows, int cols);
+};
+
+/// Moves the rows of `parts` into `out`, one matrix below the other, and
+/// returns its slot. Each part is freed once its rows are copied, so the
+/// weights exist twice for one part at most. The parts must be stored as
+/// `quant`; throws Error when their columns or scale groups differ.
+MatrixSlot StackRows(std::string name, const std::vector<MatrixSlot>& parts,
+                     LoadOptions::Quant quant, MatrixStorage& out);
+
 /// A stored matrix, ready to multiply. Borrows from the Weights.
 struct Linear {
   LoadOptions::Quant quant = LoadOptions::Quant::F32;
@@ -89,6 +106,14 @@ struct InputBuffer {
 /// with. The result is valid until the next call with the same buffer.
 LinearInput PrepareInput(const KernelTable& kernels, LoadOptions::Quant quant, const float* x,
                          int n, int cols, InputBuffer& buffer);
+
+/// RMSNorm with weight `norm` over the rows of `x [n, cols]`, followed by
+/// PrepareInput. For Int8Dot both happen in one kernel call when the backend has
+/// it, and `xn [n, cols]` is left untouched; otherwise `xn` gets the normalized
+/// rows.
+LinearInput PrepareNormalizedInput(const KernelTable& kernels, LoadOptions::Quant quant,
+                                   const float* x, const float* norm, float eps, int n, int cols,
+                                   float* xn, InputBuffer& buffer);
 
 /// y[n, rows] = x[n, cols] * W^T + bias, with the kernel for one row or several.
 void Multiply(const KernelTable& kernels, const Linear& w, const LinearInput& input,

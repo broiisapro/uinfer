@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include <uinfer/error.h>
@@ -195,6 +196,62 @@ void ConvertWeights(Weights& weights, Quant quant) {
   weights.is_q8 = IsInt8Storage(quant);
 }
 
+MatrixSlot MatrixStorage::slot(std::string name, int rows, int cols) {
+  return {std::move(name), rows, cols, &f32, &q8, &q4, &bf16};
+}
+
+MatrixSlot StackRows(std::string name, const std::vector<MatrixSlot>& parts, Quant quant,
+                     MatrixStorage& out) {
+  const bool is_int8 = IsInt8Storage(quant);
+  const bool is_int4 = quant == Quant::Int4 || quant == Quant::Int4Rtn;
+  const auto group = [&](const MatrixSlot& part) {
+    return is_int8 ? part.q8->group : is_int4 ? part.q4->group : 0;
+  };
+  int rows = 0;
+  for (const MatrixSlot& part : parts) {
+    CheckSlot(part, quant);
+    if (part.cols != parts.front().cols || group(part) != group(parts.front())) {
+      throw Error("Qwen2Model: " + part.name + " and " + parts.front().name +
+                  " must have the same number of columns and the same scale groups");
+    }
+    rows += part.rows;
+  }
+  const int cols = parts.front().cols;
+  const size_t elements = Elements(rows, cols);
+  // Appends one buffer to `to`, whose final size is known, and frees it.
+  const auto append = [](auto& to, auto& from, size_t final_size) {
+    to.reserve(final_size);
+    to.insert(to.end(), from.begin(), from.end());
+    std::remove_reference_t<decltype(from)>().swap(from);
+  };
+
+  out = MatrixStorage{};
+  for (const MatrixSlot& part : parts) {
+    if (is_int8) {
+      const size_t scales = part.q8->scale.size() / static_cast<size_t>(part.rows);
+      out.q8.rows = rows;
+      out.q8.cols = cols;
+      out.q8.group = part.q8->group;
+      append(out.q8.q, part.q8->q, elements);
+      append(out.q8.scale, part.q8->scale, scales * static_cast<size_t>(rows));
+    } else if (is_int4) {
+      const size_t scales = part.q4->scale_f16.size() / static_cast<size_t>(part.rows);
+      out.q4.rows = rows;
+      out.q4.cols = cols;
+      out.q4.group = part.q4->group;
+      append(out.q4.q, part.q4->q, elements / 2);
+      append(out.q4.scale_f16, part.q4->scale_f16, scales * static_cast<size_t>(rows));
+    } else if (quant == Quant::Bf16) {
+      out.bf16.rows = rows;
+      out.bf16.cols = cols;
+      append(out.bf16.w, part.bf16->w, elements);
+    } else {
+      append(out.f32, *part.f32, elements);
+    }
+  }
+  return out.slot(std::move(name), rows, cols);
+}
+
 Linear MakeLinear(const MatrixSlot& slot, Quant quant) {
   Linear linear;
   linear.quant = quant;
@@ -224,6 +281,25 @@ LinearInput PrepareInput(const KernelTable& kernels, Quant quant, const float* x
   input.xq = buffer.xq.data();
   input.scales = buffer.scales.data();
   return input;
+}
+
+LinearInput PrepareNormalizedInput(const KernelTable& kernels, Quant quant, const float* x,
+                                   const float* norm, float eps, int n, int cols, float* xn,
+                                   InputBuffer& buffer) {
+  if (quant != Quant::Int8Dot || kernels.rmsnorm_quant_q8 == nullptr) {
+    for (int i = 0; i < n; ++i) {
+      kernels.rmsnorm(x + Elements(i, cols), norm, xn + Elements(i, cols), cols, eps);
+    }
+    return PrepareInput(kernels, quant, xn, n, cols, buffer);
+  }
+  buffer.xq.resize(Elements(n, cols));
+  buffer.scales.resize(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) {
+    kernels.rmsnorm_quant_q8(x + Elements(i, cols), norm, eps, cols,
+                             buffer.xq.data() + Elements(i, cols),
+                             &buffer.scales[static_cast<size_t>(i)]);
+  }
+  return {.x = nullptr, .xq = buffer.xq.data(), .scales = buffer.scales.data()};
 }
 
 void Multiply(const KernelTable& kernels, const Linear& w, const LinearInput& input,
