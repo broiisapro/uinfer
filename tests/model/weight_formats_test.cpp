@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <random>
 #include <span>
@@ -347,6 +348,46 @@ TEST(WeightFormats, Int4RunsWithEitherEmbedding) {
   damaged = int8_embedding;
   uinfer::detail::PrepareSlot(uinfer::detail::EmbeddingSlot(damaged), Quant::Int8G32);
   EXPECT_NE(ErrorOf([&] { LogitsOf(damaged, Quant::Int4Rtn); }).find("embed_tokens"),
+            std::string::npos);
+}
+
+TEST(WeightFormats, ValuesThatAreNotFiniteAreRefused) {
+  for (const float value :
+       {std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity()}) {
+    for (const Quant quant : kComputed) {
+      if (quant == Quant::Bf16) {
+        continue;  // Stores them.
+      }
+      uinfer::Weights weights = WideWeights();
+      weights.layers[1].w_up[777] = value;
+      const std::string message = ErrorOf([&] { LogitsOf(std::move(weights), quant); });
+      EXPECT_NE(message.find("model.layers.1.mlp.up_proj.weight"), std::string::npos) << message;
+      EXPECT_NE(message.find("not a finite number"), std::string::npos) << message;
+    }
+  }
+  // The largest and smallest numbers are fine.
+  uinfer::Weights weights = WideWeights();
+  weights.layers[1].w_up[777] = std::numeric_limits<float>::max();
+  weights.layers[1].w_up[778] = std::numeric_limits<float>::denorm_min();
+  EXPECT_NO_THROW(uinfer::detail::ConvertWeights(weights, Quant::Int8));
+}
+
+TEST(WeightFormats, LimitsAreCheckedBeforeTheFirstPass) {
+  uinfer::KernelTable only_int4 = *uinfer::kernels_for(uinfer::Backend::Ref);
+  only_int4.gemv_q8 = nullptr;
+  EXPECT_TRUE(uinfer::detail::SupportsQuant(only_int4, Quant::Int4));
+  EXPECT_FALSE(uinfer::detail::SupportsQuant(only_int4, Quant::Int4Rtn));  // Int8 embedding.
+
+  std::vector<float> f32;
+  uinfer::Q8Matrix q8;
+  uinfer::Q4Matrix q4;
+  uinfer::BF16Matrix bf16;
+  const auto linear = [&](int cols, Quant quant) {
+    return uinfer::detail::MakeLinear({"wide", 1, cols, &f32, &q8, &q4, &bf16}, quant);
+  };
+  EXPECT_NO_THROW(linear(133'144, Quant::Int8Dot));
+  EXPECT_NO_THROW(linear(133'145, Quant::Int8));
+  EXPECT_NE(ErrorOf([&] { linear(133'145, Quant::Int8Dot); }).find("at most 133144"),
             std::string::npos);
 }
 
