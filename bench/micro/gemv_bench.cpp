@@ -11,31 +11,11 @@
 #include <uinfer/threadpool.h>
 
 #include "bench_backends.h"
+#include "bench_data.h"
 #include "bench_register.h"
 
 namespace uinfer::bench {
 namespace {
-
-// Qwen2.5-0.5B shapes: attention projections 896x896, one KV projection
-// 128x896, MLP gate/up 4864x896, MLP down 896x4864, and the tied LM head /
-// embedding 151936x896.
-struct GemvShape {
-  int m;
-  int k;
-};
-
-constexpr GemvShape kGemvShapes[] = {
-    {896, 896}, {128, 896}, {4864, 896}, {896, 4864}, {151936, 896},
-};
-
-// Deterministic filler; the values only need to be non-degenerate.
-float PseudoRandom(uint64_t index) {
-  uint64_t value = index * 0x9E3779B97F4A7C15ull + 0x1234567ull;
-  value ^= value >> 33;
-  value *= 0xFF51AFD7ED558CCDull;
-  value ^= value >> 33;
-  return static_cast<float>(static_cast<double>(value >> 40) / 8388608.0 - 1.0);
-}
 
 struct GemvData {
   GemvData(int m, int k, bool quantized)
@@ -85,20 +65,10 @@ struct GemvData {
   std::vector<float> scale_;
 };
 
-std::string GemvName(const char* precision, const BenchBackend& backend, const GemvShape& shape,
+std::string GemvName(const char* precision, const BenchBackend& backend, const MatrixShape& shape,
                      int threads) {
   return std::string("gemv_") + precision + "/" + backend.name + "/" + std::to_string(shape.m) +
          "x" + std::to_string(shape.k) + "/t" + std::to_string(threads);
-}
-
-// Reports bytes_per_second = weight bytes / wall-clock call time. The rate is
-// measured directly instead of through Counter::kIsRate because that flag
-// divides by the benchmark thread's CPU time, which excludes this pool's
-// worker threads when threads > 1; UseRealTime() would put a "/real_time"
-// suffix on every benchmark name.
-void ReportBandwidth(benchmark::State& state, double weight_bytes, double seconds) {
-  const double per_call_seconds = seconds / static_cast<double>(state.iterations());
-  state.counters["bytes_per_second"] = benchmark::Counter(weight_bytes / per_call_seconds);
 }
 
 void RunGemvF32(benchmark::State& state, const KernelTable* table, int m, int k, int threads) {
@@ -134,7 +104,7 @@ void RunGemvQ8(benchmark::State& state, const KernelTable* table, int m, int k, 
 
 void RegisterGemvBenchmarks() {
   for (const BenchBackend& backend : CompiledBackends()) {
-    for (const GemvShape& shape : kGemvShapes) {
+    for (const MatrixShape& shape : kModelShapes) {
       for (int threads : {1, 4}) {
         if (backend.table->gemv_f32 != nullptr) {
           benchmark::RegisterBenchmark(
