@@ -34,6 +34,14 @@ std::vector<MatrixSlot> LayerSlots(Weights& weights, int layer);
 /// Columns per scale of a format: 0 for one scale per row or none.
 int ScaleGroup(LoadOptions::Quant quant);
 
+/// The format an embedding gets when it is quantized for `quant`: int8 for
+/// Int4Rtn, otherwise the format of the linears.
+LoadOptions::Quant EmbeddingTarget(LoadOptions::Quant quant);
+
+/// The format `weights` hold their embedding in. Int4 weights may have it in int8;
+/// which one it is depends only on what is filled.
+LoadOptions::Quant EmbeddingQuant(const Weights& weights);
+
 /// Whether `quant` is stored in the q_* members.
 bool IsInt8Storage(LoadOptions::Quant quant);
 

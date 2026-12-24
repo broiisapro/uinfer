@@ -45,7 +45,9 @@ set(UINFER_HTTPLIB_SHA256 "3e3045d98cdd4885c5fb36172ab73041a78ab80dd8d712df29b21
 # metal-cpp for macOS 27.0.1 (Apache 2.0, LICENSE.txt in the archive)
 set(UINFER_METALCPP_TAG "release/metal-cpp_macOS27.0.1_iOS27.0.1")
 set(UINFER_METALCPP_COMMIT "8cdde68ae36a636c84cbb48ebcbc8f3b60251ea0")
-set(UINFER_METALCPP_URL "https://github.com/apple/metal-cpp/archive/${UINFER_METALCPP_COMMIT}.tar.gz")
+set(UINFER_METALCPP_URL
+  "https://github.com/apple/metal-cpp/archive/${UINFER_METALCPP_COMMIT}.tar.gz"
+  "https://codeload.github.com/apple/metal-cpp/tar.gz/${UINFER_METALCPP_COMMIT}")
 set(UINFER_METALCPP_SHA256 "c2f3d57088cef7264feb68c9fc552ce46e269979360db9877b16e251af368a08")
 
 # Optional shared download/extract cache: $UINFER_FETCHCONTENT_DIR/<preset name>.
@@ -88,7 +90,8 @@ FetchContent_Declare(httplib
   URL_HASH "SHA256=${UINFER_HTTPLIB_SHA256}")
 
 FetchContent_Declare(metalcpp
-  URL "${UINFER_METALCPP_URL}"
+  URL ${UINFER_METALCPP_URL}
+  DOWNLOAD_NAME metalcpp.tar.gz
   URL_HASH "SHA256=${UINFER_METALCPP_SHA256}")
 
 # Third-party tests and install rules stay disabled.

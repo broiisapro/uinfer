@@ -55,7 +55,7 @@ uinfer::Weights Dequantized(uinfer::Weights weights, Quant quant) {
       float* out = to[i].f32->data() + static_cast<size_t>(row) * cols;
       if (quant == Quant::Bf16) {
         uinfer::bf16_to_f32(from[i].bf16->w.data() + static_cast<size_t>(row) * cols, out, cols);
-      } else if (quant == Quant::Int4Rtn) {
+      } else if (!from[i].q4->q.empty()) {  // The embedding of Int4Rtn is int8.
         uinfer::dequantize_row_q4(from[i].q4->view(), row, out);
       } else {
         uinfer::dequantize_row_q8(from[i].q8->view(), row, out);
@@ -253,6 +253,60 @@ TEST(WeightFormats, StoredWeightsAreOnlyUsedAsWhatTheyAre) {
   damaged = int8;
   damaged.is_q8 = false;
   EXPECT_THROW(LogitsOf(damaged, Quant::Int8), uinfer::Error);
+}
+
+// Int4 linears come with an int8 or an int4 embedding, whichever is filled.
+TEST(WeightFormats, Int4RunsWithEitherEmbedding) {
+  const uinfer::Weights wide = WideWeights();
+  uinfer::Weights int8_embedding = wide;
+  uinfer::detail::ConvertWeights(int8_embedding, Quant::Int4Rtn);
+  EXPECT_FALSE(int8_embedding.q_embed.q.empty());
+  EXPECT_EQ(int8_embedding.q_embed.group, 0);
+  EXPECT_TRUE(int8_embedding.q4_embed.q.empty());
+  EXPECT_FALSE(int8_embedding.is_q8);
+
+  uinfer::Weights int4_embedding = int8_embedding;
+  int4_embedding.q_embed = {};
+  uinfer::Weights source = wide;
+  const MatrixSlot from = uinfer::detail::EmbeddingSlot(source);
+  uinfer::detail::PrepareSlot(uinfer::detail::EmbeddingSlot(int4_embedding), Quant::Int4Rtn);
+  uinfer::detail::StoreRows(uinfer::detail::EmbeddingSlot(int4_embedding), Quant::Int4Rtn,
+                            from.f32->data(), 0, from.rows);
+
+  // The f32 model with the same linears and this embedding.
+  const auto expected = [&](const uinfer::Weights& stored) {
+    uinfer::Weights f32 = Dequantized(wide, Quant::Int4Rtn);
+    for (int row = 0; row < f32.config.vocab; ++row) {
+      float* out = f32.embed.data() + static_cast<size_t>(row) * f32.config.hidden;
+      if (stored.q4_embed.q.empty()) {
+        uinfer::dequantize_row_q8(stored.q_embed.view(), row, out);
+      } else {
+        uinfer::dequantize_row_q4(stored.q4_embed.view(), row, out);
+      }
+    }
+    return LogitsOf(std::move(f32), Quant::F32);
+  };
+  for (const uinfer::Weights& stored : {int8_embedding, int4_embedding}) {
+    const Logits logits = LogitsOf(stored, Quant::Int4Rtn);
+    const Logits f32 = expected(stored);
+    EXPECT_LE(RelativeError(logits.prompt, f32.prompt), 1e-5);
+    EXPECT_LE(RelativeError(logits.step, f32.step), 1e-5);
+  }
+  EXPECT_GT(RelativeError(expected(int4_embedding).prompt, expected(int8_embedding).prompt), 1e-3);
+
+  // Both, neither, or int8 in groups.
+  uinfer::Weights damaged = int8_embedding;
+  damaged.q4_embed = int4_embedding.q4_embed;
+  EXPECT_NE(ErrorOf([&] { LogitsOf(damaged, Quant::Int4Rtn); }).find("embed_tokens"),
+            std::string::npos);
+  damaged = int8_embedding;
+  damaged.q_embed = {};
+  EXPECT_NE(ErrorOf([&] { LogitsOf(damaged, Quant::Int4Rtn); }).find("embed_tokens"),
+            std::string::npos);
+  damaged = int8_embedding;
+  uinfer::detail::PrepareSlot(uinfer::detail::EmbeddingSlot(damaged), Quant::Int8G32);
+  EXPECT_NE(ErrorOf([&] { LogitsOf(damaged, Quant::Int4Rtn); }).find("embed_tokens"),
+            std::string::npos);
 }
 
 TEST(WeightFormats, EveryBackendRunsWhatItClaims) {
