@@ -14,7 +14,7 @@ Python (`python/`) is used only to produce goldens beforehand and to evaluate du
 | Directory | Library target | Responsibility |
 |---|---|---|
 | `include/uinfer/` | `uinfer::uinfer` (INTERFACE) | Public headers; the frozen interface contracts below |
-| `src/io/` | `uinfer_io` | safetensors mmap reader, `config.json`, BF16→F32, `.npy` read/write |
+| `src/io/` | `uinfer_io` | safetensors reader (mmap for the header and views, `pread` for tensor data), `config.json`, BF16→F32, `.npy` read/write |
 | `src/tokenizer/` | `uinfer_tokenizer` | NFC, special-token split, Qwen2 pre-tokenizer (hand-written matcher), byte-level map, BPE merges, streaming UTF-8 decode |
 | `src/kernels/registry.cpp` + `src/kernels/ref/` | `uinfer_kernels_ref` | `kernels_for()` dispatch; scalar reference kernels (the oracle) |
 | `src/kernels/neon/` | `uinfer_kernels_neon` | NEON kernels (arm64 only) |
@@ -38,15 +38,23 @@ All binaries are written to `build/<preset>/bin/`. Each module adds its own sour
 scripts/fetch_model.sh ──► models/<repo>/{config.json, model.safetensors, tokenizer.json}
                                    │
 Qwen2Model::load(dir, opts)        ▼
-  ModelConfig::from_json ─► SafetensorsFile::open (mmap) ─► Weights::from_safetensors
-                                                              f32: bf16→f32 copy per tensor
-                                                              int8: bf16→f32 temp→quantize_rows_q8, temp freed
+  ModelConfig::from_json ─► SafetensorsFile::open (mmap, parse header) ─► Weights::from_safetensors
+                                   tensor bytes: read_tensor_range (pread, 4 MiB blocks)
+                                   f32:  block ─► bf16→f32 into the tensor's buffer
+                                   int8: row block ─► bf16→f32 scratch ─► quantize_rows_q8 ─► Q8Matrix
 Tokenizer::from_file ─► encode(text) ─► ids
 generate(): forward(prompt ids, pos0=0)        [prefill: gemm_* kernels]
             loop: forward(1 id, pos0=pos)      [decode:  gemv_* kernels]
                   Sampler::sample(logits) ─► id ─► StreamDecoder::push(id) ─► UTF-8 text
 All math: const KernelTable& (chosen once at load) ; work split: ThreadPool::parallel_for over output rows
 ```
+
+`SafetensorsFile::open` still maps the whole file, and `find()` returns views into that mapping, but
+the loader takes only names, dtypes and shapes from them. It reads the header through the mapping and
+copies tensor data out with `read_tensor_range` (`read_tensor_into` is the whole-tensor form), so the
+checkpoint's data pages are not pulled in through the mapping. The int8 path quantizes one block of rows
+at a time and never builds an f32 copy of a whole matrix; norms and biases stay f32. `load` closes the
+file before returning.
 
 ### 4. Forward pass (per layer, FR-1.8)
 
@@ -136,7 +144,7 @@ Summary:
 - `error.h` — `uinfer::Error : std::runtime_error`.
 - `tensor.h` — `DType {F32, F16, BF16, I8}`, `dtype_size()`, `TensorView` (zero-copy view into an mmap),
   `QMatrix8` (non-owning int8 matrix view + scales).
-- `safetensors.h` — `SafetensorsFile::open/find/names/metadata`; `bf16_to_f32`.
+- `safetensors.h` — `SafetensorsFile::open/find/names/metadata/read_tensor_range/read_tensor_into`; `bf16_to_f32`.
 - `config.h` — `ModelConfig::from_json` (+ derived `head_dim`, `n_kv_groups()`).
 - `npy.h` — `write_npy_f32`, `read_npy_f32`.
 - `threadpool.h` — `FunctionRef`, `ThreadPool`.
@@ -158,7 +166,8 @@ Interface changes go through a dedicated interface PR before any dependent work.
 | Threading | Own persistent `std::thread` pool, static contiguous row chunks | OpenMP (Homebrew libomp); GCD `dispatch_apply` | Apple clang ships no OpenMP and arm64 libomp cannot link into the x86_64 build; GCD is Apple-only and hides partitioning. Static chunks give determinism and cache-line-safe output writes. OpenMP stays an optional comparison build. |
 | Kernel dispatch | Function-pointer table per backend, chosen once at load | Virtual interface; templates/compile-time backend | One indirect call per kernel is negligible against 0.5–2 GB of weight traffic per token; lets one binary hold several backends for runtime selection and parameterized tests. |
 | Weight precision at rest | f32 copy, or int8 + f32 per-row scales | Keep bf16 mmap and widen on the fly | Phase 1 measures a clean f32 baseline and the int8 speedup; bf16 compute is Phase 2 (FR-2.3). |
-| int8 load path | Quantize tensor-by-tensor from the mmap | Load all f32 then quantize | Keeps int8 peak RSS ≤ 1.0 GB. |
+| Tensor data access | `pread` into a reused 4 MiB block | Convert straight from the whole-file mapping | Mapped pages of the checkpoint would stay resident next to the converted weights. |
+| int8 load path | Quantize row blocks as they are read | Load all f32 then quantize; quantize tensor-by-tensor from the mmap | Keeps int8 peak RSS ≤ 1.0 GB. Scales are per row, so the result is the same as quantizing the whole matrix. |
 | Weight orientation | HF `[out, in]` | Transpose to `[in, out]` | GEMV reads contiguous rows; output-row partitioning and per-row scales fall out naturally. |
 | KV layout | `[layer][kv_head][pos][head_dim]` | `[layer][pos][kv_head][head_dim]` | Attention for one KV head streams contiguous positions; seven query heads share it. |
 | Prefill | Separate GEMM entry | Loop GEMV per token | Reuses each weight row across all prompt tokens; tiling deferred to Phase 2. |
