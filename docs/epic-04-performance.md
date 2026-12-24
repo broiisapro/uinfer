@@ -17,7 +17,9 @@ the kernels' own format). It also adds the measurements that show how close deco
 | #107 | Declarations for nine weight formats, ten kernel entries, the `.uinfer` file and the thread pool options |
 | #110 | Results table with the int8 decode speed as a percent of llama.cpp, and a stricter `uinfer-report --check` |
 | #111 | Placeholders for the new functions, so that everything could be built against them |
+| #112 | Tiled f32 GEMM for NEON |
 | #113 | Efficiency-core workers, `Schedule::Dynamic`, `--threads-e` and `--schedule` |
+| #114 | Every format name on the command line, `.uinfer` files as `--model`, `uinfer convert`, `load_ms` in `uinfer bench` |
 | #116 | int8 weights with one scale per 32, 64 or 128 columns |
 | #117, #132 | Scalar reference for the ten kernel entries, and the shared tests for every backend |
 | #122 | Memory bandwidth test and one microbenchmark row per kernel entry |
@@ -63,12 +65,17 @@ One scale per row lets a single large weight cost the whole row its precision. W
 each run of that many columns has its own scale, stored row by row next to each other. `group` 0 keeps one
 scale per row and gives the same bytes as before.
 
-### The tiled f32 GEMM on AVX2 (#128)
+### The tiled f32 GEMM (#112, #128)
 
 While a prompt is processed, every weight is used once per token. The simple loop reads the tokens' inputs
-again for each weight row, so it slows down when they no longer fit in the first cache.
+again for each weight row, so it slows down when they no longer fit in the first cache. Both SIMD backends
+now copy ("pack") their inputs into small panels and work through them tile by tile.
 
-`avx2_gemm_f32.cpp` copies the tokens once into panels of 16 and works through them with a kernel of 6 rows
+On NEON a tile is 8 tokens by 12 weight rows. Its 24 running sums, three weight vectors and two token vectors
+use 29 of the 32 registers, and 24 independent sums keep four multiply-add units busy. Tokens and weights are
+both packed, in blocks of 512 columns and 128 tokens. It is used from 8 tokens on.
+
+On AVX2 `avx2_gemm_f32.cpp` copies the tokens once into panels of 16 and works through them with a kernel of 6 rows
 by 16 tokens: 12 running sums, two registers of tokens and one broadcast weight, 15 of the 16 registers.
 The weights are read in place, because each one is used only once per token and packing them would cost more
 than it saves. Blocks of 256 columns and 48 rows keep the working set in the caches.
@@ -99,6 +106,10 @@ describes it byte by byte.
 The reader checks the version, every shape, offset and size, and that no blocks overlap, before it reads any
 of them. A damaged file gives an error that names the problem. The writer uses a temporary name and renames
 at the end, so a failed write leaves the old file as it was.
+
+`uinfer convert --model DIR --quant Q --out FILE` makes such a file, and every command takes it as `--model`
+(#114). The file says which format it holds, and asking for another one is an error. It has no tokenizer;
+`run`, `chat` and `ppl` look for `tokenizer.json` next to it or in `--tokenizer DIR`.
 
 ### Measuring against the memory limit (#122, #127)
 
@@ -139,8 +150,8 @@ low, which would make the share look better than it is.
 - **The number of threads never changes a result.** Integer sums are exact, and every f32 output is one fixed
   chain of additions, so tiles, blocks and chunks can be cut anywhere. This is stricter than speed needs, but
   a wrong result can then always be reproduced.
-- **The weights stay in place, the tokens are packed.** It keeps one copy of the weights in memory and works
-  with the format the loader already produces.
+- **Weights are packed only block by block, inside the kernel, or not at all.** The model keeps one copy of
+  them, in the format the loader produces.
 - **Kernels are chosen by shape only,** never by a measurement at run time, for the same reason.
 - **Conversion from f16 is portable integer code** on AVX2, because Rosetta 2 does not translate F16C.
 - **The dynamic queue is off by default.** Equal cores gain nothing from it, and the fixed split is simpler
@@ -154,14 +165,14 @@ low, which would make the share look better than it is.
 
 ## Known limits
 
+- Only f32 and int8 run through the model so far. The other formats have kernels, and `--quant` answers with an
+  error that names what is supported.
 - Efficiency cores are a preference, not a guarantee: macOS decides where a thread runs.
 - With the OpenMP build, the scheduling class of the extra threads is left alone.
 - The AVX2 kernels don't use F16C, AVX-512 or VNNI, even where the processor has them.
 
 <!--
 To add, once each is on main (nothing below is described above as if it existed):
-- #112 tiled f32 GEMM on NEON: 8 tokens x 12 rows, from 8 tokens on; packing; old loop kept by name.
-- #114 every format in the loader and the command line, `uinfer convert`, `load_ms`. Until then only f32 and int8 run through the model.
 - #118 NEON int8 dot (SMMLA, SDOT, plain), grouped int8, bf16 (BFDOT, BFMMLA, widening), fused norm.
   Decision: on Apple CPUs bf16 prompts are widened to f32, because that was faster than BFMMLA there.
 - Every format through the model, fused projections (joined q/k/v and gate/up).
