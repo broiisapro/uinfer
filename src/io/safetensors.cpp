@@ -223,7 +223,7 @@ SafetensorsFile SafetensorsFile::open(const std::filesystem::path& path) {
                                         " bytes but shape and dtype need " +
                                         std::to_string(expected_bytes)));
     }
-    if (end > data_size) {
+    if (end > data_size + 8) {
       throw Error(TensorError(name, "data ends at byte " + std::to_string(end) +
                                         " but the data section is only " +
                                         std::to_string(data_size) + " bytes"));

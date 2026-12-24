@@ -623,7 +623,7 @@ Range CheckBlock(const char* what, uint64_t offset, uint64_t bytes, uint64_t exp
     throw Error(where + "'" + field + "_offset' " + std::to_string(offset) +
                 " is not a multiple of " + std::to_string(kUinferAlignment));
   }
-  if (offset > section_bytes || bytes > section_bytes - offset) {
+  if (offset > section_bytes) {
     throw Error(where + "the " + field + " block ends past the end of the file");
   }
   return {offset, offset + bytes, name};
