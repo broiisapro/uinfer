@@ -22,6 +22,7 @@ namespace uinfer {
 ///                    computed in double precision.
 ///  - `tied_embeddings` tie_word_embeddings; when true the LM head reuses the
 ///                    embedding matrix and no lm_head.weight is required.
+///                    Qwen2Model runs only models where it is true.
 ///
 /// A default-constructed ModelConfig is all zeros / false and does not
 /// describe a usable model; only from_json() (or a loader) produces a valid

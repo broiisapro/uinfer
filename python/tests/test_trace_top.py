@@ -107,3 +107,16 @@ def test_cli_accepts_the_sample_format(tmp_path: Path):
         text=True,
     )
     assert "60.00%" in output.read_text(encoding="utf-8")
+
+
+def test_frames_without_a_name_and_rows_without_a_weight_still_count():
+    text = """<r>
+      <row><weight id="w">3</weight><backtrace><frame addr="0x10"/></backtrace></row>
+      <row><weight ref="w"/><tagged-backtrace><frame><symbol>Inner</symbol></frame></tagged-backtrace></row>
+      <row><backtrace><frame/></backtrace></row>
+      <row><weight>9</weight></row>
+      <row><weight>9</weight><backtrace/></row>
+    </r>"""
+    weights, total = trace_top.parse_xctrace(text)
+    assert weights == Counter({"0x10": 3.0, "Inner": 3.0, "<unknown>": 1.0})
+    assert total == 7.0

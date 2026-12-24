@@ -32,10 +32,15 @@ class UsageError : public std::runtime_error {
 
 /// Parsed options shared by every model command.
 struct ModelOptions {
+  /// A model folder or a .uinfer file.
   std::filesystem::path model;
+  /// Folder with tokenizer.json; empty means next to the weights.
+  std::filesystem::path tokenizer;
   Backend backend = Backend::Auto;
   LoadOptions::Quant quant = LoadOptions::Quant::F32;
   int threads = 0;
+  int efficiency_threads = 0;
+  Schedule schedule = Schedule::Static;
   int max_seq = 2048;
 };
 
@@ -58,8 +63,16 @@ class CommandLine {
   std::set<std::string> flags_;
 };
 
-/// Parses --model/--backend/--quant/--threads/--max-seq. Throws UsageError for
-/// bad values or (when require_model) a missing --model.
+/// "f32, int8, ... or int4-rtn", for messages and help texts.
+std::string QuantChoices();
+
+/// Parses a --quant value; throws UsageError listing the choices.
+LoadOptions::Quant ParseQuantOption(std::string_view text);
+
+/// Parses --model/--tokenizer/--backend/--quant/--threads/--threads-e/--schedule/
+/// --max-seq. Without --quant, a .uinfer model selects the format it holds.
+/// Without --schedule, any --threads-e above 0 selects the dynamic schedule.
+/// Throws UsageError for bad values or (when require_model) a missing --model.
 ModelOptions ParseModelOptions(const CommandLine& command_line, bool require_model);
 
 /// Comma-separated token ids, e.g. "1,2,3"; whitespace around ids is ignored.
@@ -71,14 +84,21 @@ double ParseTopP(std::string_view text);
 int ParseCount(std::string_view text, std::string_view name, int minimum);
 uint64_t ParseSeedOption(std::string_view text);
 
+/// The options that load() and from_weights() take.
+LoadOptions ToLoadOptions(const ModelOptions& options);
+
 /// Loads the model directory with the parsed options.
 std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options);
 
-/// Loads `<model>/tokenizer.json`.
+/// Where tokenizer.json is expected: in the --tokenizer folder, else in the
+/// model folder or next to the .uinfer file.
+std::filesystem::path TokenizerFile(const ModelOptions& options);
+
+/// Loads TokenizerFile().
 Tokenizer LoadTokenizer(const ModelOptions& options);
 
-/// "f32" or "int8", matching the CLI values and the benchmark record.
-const char* QuantName(LoadOptions::Quant quant);
+/// "static" or "dynamic", matching the CLI values and the benchmark record.
+const char* ScheduleName(Schedule schedule);
 
 /// Resolved backend name of a loaded model ("ref", "neon", ...).
 std::string ResolvedBackend(const Qwen2Model& model);
@@ -89,5 +109,6 @@ int RunPpl(std::span<const std::string> arguments);
 int RunRun(std::span<const std::string> arguments);
 int RunChat(std::span<const std::string> arguments);
 int RunBench(std::span<const std::string> arguments);
+int RunConvert(std::span<const std::string> arguments);
 
 }  // namespace uinfer::cli

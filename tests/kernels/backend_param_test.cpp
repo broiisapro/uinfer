@@ -168,7 +168,7 @@ TEST_P(Kernels, GemmF32) {
   // rows share it.
   const std::vector<std::pair<int, int>> small_shapes = {{1, 1},   {11, 5},    {17, 17},  {13, 513},
                                                          {64, 64}, {133, 300}, {150, 193}};
-  for (const int n : {1, 3, 8, 9, 13, 15, 37, 130}) {
+  for (const int n : {1, 3, 5, 7, 8, 9, 13, 15, 37, 130}) {
     for (const auto& [m, k] : n <= 8 ? GemmShapes() : small_shapes) {
       SCOPED_TRACE("N=" + std::to_string(n) + " M=" + std::to_string(m) +
                    " K=" + std::to_string(k));
@@ -558,8 +558,10 @@ TEST_P(Int8, GemmMatchesDequantRef) {
   uinfer::ThreadPool pool_one(1);
   uinfer::ThreadPool pool_four(4);
 
-  for (const int n : {1, 3}) {
-    for (const auto& [rows, cols] : Q8GemmShapes()) {
+  // Many tokens on wide rows reach the tiles and blocks of a tiled kernel.
+  const std::vector<std::pair<int, int>> tiled_shapes = {{17, 17}, {13, 2049}, {5, 4871}};
+  for (const int n : {1, 3, 5, 7, 9, 40, 130}) {
+    for (const auto& [rows, cols] : n <= 7 ? Q8GemmShapes() : tiled_shapes) {
       SCOPED_TRACE("N=" + std::to_string(n) + " rows=" + std::to_string(rows) +
                    " cols=" + std::to_string(cols));
       const Q8Data data = MakeRandomQ8(rows, cols, 24000u + 131u * rows + cols + n);

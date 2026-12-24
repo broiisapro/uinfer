@@ -69,6 +69,7 @@ the compiler launcher when it is installed.
 | `debug` | macOS, no optimization |
 | `asan` | macOS, `-fsanitize=address,undefined -fno-sanitize-recover=all`; test preset sets `ASAN_OPTIONS=detect_leaks=0` (no LeakSanitizer on macOS) and `UBSAN_OPTIONS=halt_on_error=1` |
 | `tsan` | macOS, `-fsanitize=thread -fno-sanitize-recover=all`; test preset sets `TSAN_OPTIONS=halt_on_error=1` |
+| `linux-asan`, `linux-tsan` | Linux only: the flags of `asan` and `tsan`; `linux-asan` also looks for leaks (`detect_leaks=1`), and `linux-tsan` links the shared sanitizer runtime (`-shared-libsan`) |
 | `x86_64-rosetta` | macOS, `CMAKE_OSX_ARCHITECTURES=x86_64`; test preset sets `ROSETTA_ADVERTISE_AVX=1` so Rosetta reports AVX/AVX2 in CPUID |
 | `openmp` | macOS release with `UINFER_OPENMP=ON`; requires Homebrew libomp (or `-DUINFER_LIBOMP_ROOT`) and fails with a clear message when it is absent |
 | `linux-arm64` | Linux container/runner, arm64 |
@@ -156,13 +157,14 @@ calls a script under `scripts/ci/` that can also be run by hand:
 | Check | Machine | Runs |
 |---|---|---|
 | `build-test` | `macos-latest` | `scripts/ci/build-test.sh`: `cmake --preset release`, build, `ctest --preset release`, `check_no_foreign_kernels.sh build/release` |
-| `sanitizers` | `macos-latest` | `scripts/ci/sanitizers.sh`: the `asan` preset end to end |
-| `tsan` | `macos-latest` | `scripts/ci/tsan.sh`: the `tsan` preset end to end |
+| `sanitizers` | `ubuntu-24.04-arm` | `scripts/ci/sanitizers.sh`: the `linux-asan` preset end to end; `macos-sanitizers.yml` runs the `asan` preset on `macos-latest` every night (optional) |
+| `tsan` | `ubuntu-24.04-arm` | `scripts/ci/tsan.sh`: the `linux-tsan` preset end to end; `macos-sanitizers.yml` runs the `tsan` preset on `macos-latest` every night (optional) |
 | `avx2-x86_64` | `ubuntu-latest` | `scripts/ci/avx2-x86_64-linux.sh`: the `linux-x64` preset, natively. On a Mac, `scripts/ci/avx2-x86_64.sh` tests the same backend with the `x86_64-rosetta` preset; the test binaries run under Rosetta 2 (ctest itself is a native arm64 binary, so it is not prefixed with `arch -x86_64`) |
 | `linux-arm64` | `ubuntu-24.04-arm` | `scripts/ci/linux-arm64.sh`: the `linux-arm64` preset, natively. On a Mac the same script builds and tests in an arm64 Ubuntu 24.04 container built from `scripts/ci/Dockerfile.linux-arm64`, with a mounted dependency cache and no root-owned files left behind |
-| `python` | `macos-latest` | `scripts/ci/python.sh`: `uv sync --project python --frozen` then `pytest python/tests -q` (no model downloads) |
-| `lint` | `ubuntu-latest` | `scripts/ci/lint.sh`: clang-format 23.1.3 from the locked dev group on every tracked C/C++ file, `gen_thresholds.py --check`, `check_no_foreign_kernels.sh --source-only` |
+| `python` | `ubuntu-latest` | `scripts/ci/python.sh`: `uv sync --project python --frozen` then `pytest python/tests -q` (no model downloads) |
+| `lint` | `ubuntu-latest` | `scripts/ci/lint.sh`: clang-format 23.1.3 from the locked dev group on every tracked C/C++ file, `gen_thresholds.py --check`, `check_no_foreign_kernels.sh --source-only`, and `uinfer-report --check` once there is a README |
 | `required` | `ubuntu-latest` | fails unless all seven jobs above succeeded, so a skipped or cancelled job cannot pass for a green one |
+| `metal` (nightly, optional) | `macos-latest` | `scripts/ci/metal.sh`, run by `macos-sanitizers.yml`: the `release-metal` preset and its device tests; fails if every one was skipped |
 
 `model-parity.yml` is deliberately not required. It runs every night and by hand on `macos-latest`:
 it builds the release preset, fetches and verifies the pinned models (cached by the hash of
@@ -171,8 +173,9 @@ it builds the release preset, fetches and verifies the pinned models (cached by 
 
 ### Local verification
 
-Commands and summarized results on the merged main state (everything also passes in the CI jobs
-listed above):
+Commands and summarized results on the main state of that time (a later run lists more tests). The
+`openmp` preset needs `brew install libomp`. `macos-sanitizers.yml` repeats `debug`, `openmp` and
+`x86_64-rosetta` on `macos-latest` every night, since no pull request uses them:
 
 ```
 cmake --preset release        && cmake --build --preset release        && ctest --preset release        # 19/19 passed
@@ -237,7 +240,7 @@ own subdirectory. The Phase 1 runs consume the following:
 | Tokenizer | `Tokenizer`, `Tokenizer::StreamDecoder` in `src/tokenizer/` | `src/tokenizer/*`, `tests/tokenizer/*`, `python/uinfer_validate/tokenizer_golden.py`, `tests/fixtures/tokenizer/*`, `tests/fixtures/qwen2.5-tokenizer/*` |
 | Reference kernels + model | `src/kernels/ref/*`, `Weights`, `KVCache`, RoPE tables, `Qwen2Model::forward` | `src/kernels/ref/*`, `src/model/*`, `tests/model/*`, `tests/kernels/ref_test.cpp` |
 | NEON + Accelerate kernels | `neon_kernels()`, `accelerate_kernels()` in `src/kernels/neon/`, `src/kernels/accelerate/` | those directories, `tests/kernels/backend_param_test.cpp` |
-| AVX2 kernels + Rosetta | `avx2_kernels()` in `src/kernels/avx2/`, x86 part of `CpuInfo` | `src/kernels/avx2/*`, `cmake/x86_64.cmake`, `tests/kernels/*` (x86 cases) |
+| AVX2 kernels + Rosetta | `avx2_kernels()` in `src/kernels/avx2/`, x86 part of `CpuInfo` | `src/kernels/avx2/*`, the preset `x86_64-rosetta`, `tests/kernels/*` (x86 cases) |
 | Runtime | `ThreadPool` (full pool), `Sampler`, `Rng` wiring in `src/runtime/` | `src/runtime/{threadpool,sampler,rng}.cpp`, `tests/runtime/*` |
 | Validation + benchmark harness (Python) | `uinfer-parity`, `uinfer-bench`, `uinfer-report` in `python/uinfer_validate/` | `python/uinfer_validate/{golden_logits,parity,ppl_ref,bench_*,report,trace_top}.py`, `python/tests/*`, `scripts/build_llamacpp.sh`, `bench/llamacpp.lock` |
 | Int8 quantization | `quantize_rows_q8`, the int8 load path (`Weights::quantize_q8`), `gemv_q8`/`gemm_q8` entries | `src/quant/*`, `tests/quant/*`, new `q8_*.cpp` files under `src/kernels/{ref,neon,avx2}/` |
