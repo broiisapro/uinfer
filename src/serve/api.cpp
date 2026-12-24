@@ -18,11 +18,6 @@ using nlohmann::json;
 constexpr size_t kMaxStops = 4;
 constexpr size_t kMaxStopBytes = 1024;
 
-// Encoding takes time quadratic in the length of a run the tokenizer cannot
-// split, such as 100,000 letters without a space, and it cannot be interrupted.
-// This many byte pairs take one to two seconds.
-constexpr uint64_t kMaxEncodeCost = uint64_t{16 * 1024} * (16 * 1024);
-
 // Fields that do not change the text of an answer, so they can be ignored.
 constexpr std::array<std::string_view, 11> kIgnored = {
     "model",
@@ -208,47 +203,6 @@ bool IsOff(std::string_view name, const json& value) {
   return false;
 }
 
-// 'x' for a letter, 's' for white space, 'p' for punctuation, 0 for a byte that
-// ends every run (a digit is always a word of its own), and '?' for a byte of a
-// longer character, which can be any of them.
-char ByteClass(char byte) {
-  const auto value = static_cast<unsigned char>(byte);
-  if (value >= 0x80) {
-    return '?';
-  }
-  if (value >= '0' && value <= '9') {
-    return 0;
-  }
-  if ((value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z')) {
-    return 'x';
-  }
-  return value == ' ' || (value >= '\t' && value <= '\r') ? 's' : 'p';
-}
-
-// The sum of the squared lengths of the runs the tokenizer may have to handle in
-// one piece.
-uint64_t EncodeCost(std::string_view text) {
-  uint64_t cost = 0;
-  uint64_t run = 0;
-  char current = '?';
-  for (const char byte : text) {
-    const char kind = ByteClass(byte);
-    if (kind == 0 || (kind != current && kind != '?' && current != '?')) {
-      cost += run * run;
-      run = 0;
-    }
-    if (kind == 0) {
-      current = '?';
-      continue;
-    }
-    if (kind != '?') {
-      current = kind;
-    }
-    ++run;
-  }
-  return cost + run * run;
-}
-
 // Text that is not valid UTF-8 can only come from the model's folder name.
 std::string Dump(const json& document) {
   return document.dump(-1, ' ', false, json::error_handler_t::replace);
@@ -360,9 +314,6 @@ ChatRequest ParseChatRequest(std::string_view body) {
 GenRequest MakeGenRequest(const ChatRequest& request, const Tokenizer& tokenizer,
                           const std::vector<int32_t>& stop_ids, int max_positions) {
   const std::string prompt = BuildChatPrompt(request.messages);
-  if (EncodeCost(prompt) > kMaxEncodeCost) {
-    Bad("the messages hold too many letters or signs in a row without a break", "messages");
-  }
   GenRequest result;
   result.prompt = tokenizer.encode(prompt);
   // The last token of an answer is never fed back, so it needs no position.

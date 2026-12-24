@@ -31,7 +31,7 @@ void PrintServeHelp() {
       "  --max-seq L      longest prompt and answer together, in positions\n"
       "                   (default: 2048)\n"
       "  --tokenizer DIR  folder with tokenizer.json (default: next to the weights)\n"
-      "  --backend B      ref, neon, accelerate, avx2, sme, metal or auto\n"
+      "  --backend B      ref, neon, accelerate, avx2, sme or auto\n"
       "                   (default: auto)\n"
       "  --quant Q        weight format: f32, int8, int8-dot, int8-g32, int8-g64,\n"
       "                   int8-g128, bf16, int4 or int4-rtn (default: f32, or what\n"
@@ -65,6 +65,9 @@ int RunServe(std::span<const std::string> arguments) {
   }
 
   const ModelOptions options = ParseModelOptions(command_line, true);
+  if (options.backend == Backend::Metal) {
+    throw UsageError("serve does not support the metal backend, which runs one sequence at a time");
+  }
   ServeOptions serve_options;
   serve_options.max_seq = options.max_seq;
   if (const std::optional<std::string> host = command_line.Find("host")) {

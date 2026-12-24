@@ -731,8 +731,8 @@ TEST(Cli, ServeHelpAndBadOptions) {
   const std::string model = "serve --model " + TinyFixtureDir().string();
   for (const std::string& arguments :
        {std::string("serve"), model + " --port 65536", model + " --port -1", model + " --port x",
-        model + " --max-batch 0", model + " --max-seq 0",
-        model + " --host=", model + " --temp 1"}) {
+        model + " --max-batch 0", model + " --max-seq 0", model + " --host=", model + " --temp 1",
+        model + " --backend metal"}) {
     EXPECT_EQ(RunWithOutput(arguments, dir.path() / "out", dir.path() / "err"), 2) << arguments;
     EXPECT_NE(ReadAll(dir.path() / "err"), "") << arguments;
     EXPECT_EQ(ReadAll(dir.path() / "out"), "") << arguments;

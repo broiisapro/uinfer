@@ -1,5 +1,6 @@
 #include "../../src/serve/api.h"
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -219,24 +220,21 @@ TEST(ServeApi, TheLongestSequenceIsALimitAndTheDefault) {
   }
 }
 
-TEST(ServeApi, TextThatTakesMinutesToEncodeIsRefused) {
+TEST(ServeApi, LongTextWithoutABreakCountsOnlyByItsLength) {
+  // Encoding cannot be interrupted, so the longest message has to be quick too.
   const uinfer::Tokenizer tokenizer = uinfer::test::TinyTokenizer();
-  std::string letters(200'000, 'x');
-  std::string message;
+  const std::string letters(1'000'000, 'x');
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_GT(uinfer::serving::MakeGenRequest(UserSays(letters), tokenizer, {kMessageEnd}, 2'000'000)
+                .prompt.size(),
+            100'000u);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(60));
   try {
     uinfer::serving::MakeGenRequest(UserSays(letters), tokenizer, {kMessageEnd}, 512);
+    ADD_FAILURE() << "a prompt without room was accepted";
   } catch (const ApiError& error) {
-    message = error.what();
+    EXPECT_EQ(error.code, "context_length_exceeded");
   }
-  EXPECT_NE(message.find("without a break"), std::string::npos) << message;
-
-  // With breaks, only the length counts.
-  for (size_t i = 0; i < letters.size(); i += 8) {
-    letters[i] = ' ';
-  }
-  EXPECT_EQ(uinfer::serving::MakeGenRequest(UserSays(letters), tokenizer, {kMessageEnd}, 1'000'000)
-                .stop_ids.size(),
-            1u);
 }
 
 TEST(ServeApi, Responses) {
