@@ -96,7 +96,7 @@ class SpeculativeDecoder {
 /// speculative_generate with caller-provided empty caches and random source;
 /// `sampler.seed` is not used. A run needs prompt.size() + n_new - 1 positions,
 /// because the last token is never processed, and throws Error when they exceed
-/// the capacity of either cache or the max_pos of either model.
+/// the capacity of either cache or the max_positions() of either model.
 std::vector<int32_t> SpeculativeGenerate(Qwen2Model& target, Qwen2Model& draft,
                                          KVCache& target_cache, KVCache& draft_cache,
                                          std::span<const int32_t> prompt, int n_new,

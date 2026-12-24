@@ -174,9 +174,9 @@ std::vector<int32_t> SpeculativeGenerate(Qwen2Model& target, Qwen2Model& draft,
                                          const SamplerConfig& sampler, UniformSource uniform,
                                          const SpecOptions& options, SpecStats* stats) {
   ValidateRequest(target, draft, prompt, n_new, options);
-  RequirePositions(prompt, n_new, std::min(target.config().max_pos, target_cache.max_seq()),
+  RequirePositions(prompt, n_new, std::min(target.max_positions(), target_cache.max_seq()),
                    "target's");
-  RequirePositions(prompt, n_new, std::min(draft.config().max_pos, draft_cache.max_seq()),
+  RequirePositions(prompt, n_new, std::min(draft.max_positions(), draft_cache.max_seq()),
                    "draft's");
 
   SpeculativeDecoder decoder(target, draft, target_cache, draft_cache, prompt, sampler,
@@ -221,8 +221,8 @@ std::vector<int32_t> speculative_generate(Qwen2Model& target, Qwen2Model& draft,
                                           SpecStats* stats) {
   // Checked before allocating: the caches are sized for exactly this run.
   detail::ValidateRequest(target, draft, prompt, n_new, options);
-  detail::RequirePositions(prompt, n_new, target.config().max_pos, "target's");
-  detail::RequirePositions(prompt, n_new, draft.config().max_pos, "draft's");
+  detail::RequirePositions(prompt, n_new, target.max_positions(), "target's");
+  detail::RequirePositions(prompt, n_new, draft.max_positions(), "draft's");
   const int capacity = static_cast<int>(detail::PositionsNeeded(prompt, n_new));
   KVCache target_cache(target.config(), capacity);
   KVCache draft_cache(draft.config(), capacity);

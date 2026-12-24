@@ -16,6 +16,7 @@
 
 #include <uinfer/error.h>
 #include <uinfer/kv_cache.h>
+#include <uinfer/metal.h>
 #include <uinfer/model.h>
 #include <uinfer/rng.h>
 
@@ -267,6 +268,41 @@ TEST(Spec, FillsTheContextExactly) {
   EXPECT_EQ(uinfer::speculative_generate(*target, *short_draft, prompt, 101, kGreedy).size(), 101u);
   ExpectError([&] { uinfer::speculative_generate(*target, *short_draft, prompt, 102, kGreedy); },
               "need 301 positions, but the draft's context limit is 300");
+}
+
+// On the Metal backend the memory for keys and values is set when the model is
+// loaded. A run that does not fit must fail before its first token.
+TEST(Spec, MetalModelsLimitTheRunToWhatTheyWereLoadedFor) {
+  if (!uinfer::metal_available()) {
+    GTEST_SKIP() << "no Metal device or not in this build";
+  }
+  constexpr int kNew = 20;
+  const std::vector<int32_t>& prompt = Prompt(0);
+  const int needed = static_cast<int>(prompt.size()) + kNew - 1;
+  const auto load = [](uinfer::Weights weights, int max_seq) {
+    uinfer::LoadOptions options;
+    options.backend = uinfer::Backend::Metal;
+    options.max_seq = max_seq;
+    return Qwen2Model::from_weights(std::move(weights), options);
+  };
+  const auto target = load(Fixture().weights, needed);
+  const auto draft = load(uinfer::test::Perturbed(Fixture().weights, 0.3, 5), needed);
+  EXPECT_EQ(uinfer::speculative_generate(*target, *draft, prompt, kNew, kGreedy, Proposals(3)),
+            TargetGreedy(*Target(), prompt, kNew));
+
+  SpecOptions options = Proposals(3);
+  int reported = 0;
+  options.on_token = [&](int32_t) { ++reported; };
+  const auto short_target = load(Fixture().weights, needed - 1);
+  const auto short_draft = load(Fixture().weights, needed - 1);
+  const std::string limit = "context limit is " + std::to_string(needed - 1);
+  ExpectError(
+      [&] { uinfer::speculative_generate(*short_target, *draft, prompt, kNew, kGreedy, options); },
+      "the target's " + limit);
+  ExpectError(
+      [&] { uinfer::speculative_generate(*target, *short_draft, prompt, kNew, kGreedy, options); },
+      "the draft's " + limit);
+  EXPECT_EQ(reported, 0);
 }
 
 TEST(Spec, CacheCapacityLimitsTheRun) {
