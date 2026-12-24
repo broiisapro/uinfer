@@ -1,8 +1,10 @@
 #include "weight_matrix.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -17,6 +19,9 @@ namespace uinfer::detail {
 namespace {
 
 using Quant = LoadOptions::Quant;
+
+// From kernels.h: more columns could overflow the sums of the int8 dot products.
+constexpr int kMaxInt8DotCols = 133144;
 
 size_t Elements(int rows, int cols) { return static_cast<size_t>(rows) * cols; }
 
@@ -43,6 +48,16 @@ void FreeNow(std::vector<T>& buffer) {
   }
 #endif
   std::vector<T>().swap(buffer);
+}
+
+// Without branches, so that it costs little for a whole model.
+bool AllFinite(std::span<const float> values) {
+  uint32_t found = 0;
+  for (const float value : values) {
+    constexpr uint32_t kExponent = 0x7f800000;
+    found |= static_cast<uint32_t>((std::bit_cast<uint32_t>(value) & kExponent) == kExponent);
+  }
+  return found == 0;
 }
 
 [[noreturn]] void ThrowNotStoredAs(const MatrixSlot& slot, Quant quant) {
@@ -160,6 +175,13 @@ void StoreRows(const MatrixSlot& slot, Quant quant, const float* values, int fir
   const size_t cols = static_cast<size_t>(slot.cols);
   const int group = ScaleGroup(quant);
   const size_t scales_per_row = group == 0 ? 1 : cols / static_cast<size_t>(group);
+  // f32 and bf16 pass such a value on, and it shows in the result. Rounded to an
+  // integer it would look like any other.
+  if (quant != Quant::F32 && quant != Quant::Bf16 &&
+      !AllFinite({values, Elements(count, slot.cols)})) {
+    throw Error("Qwen2Model: " + slot.name + " has a value that is not a finite number, which " +
+                quant_name(quant) + " cannot store");
+  }
   if (quant == Quant::F32) {
     std::copy(values, values + Elements(count, slot.cols),
               slot.f32->begin() + static_cast<std::ptrdiff_t>(first * cols));
@@ -292,6 +314,10 @@ MatrixSlot StackRows(std::string name, const std::vector<MatrixSlot>& parts, Qua
 }
 
 Linear MakeLinear(const MatrixSlot& slot, Quant quant) {
+  if (quant == Quant::Int8Dot && slot.cols > kMaxInt8DotCols) {
+    throw Error("Qwen2Model: " + slot.name + " has " + std::to_string(slot.cols) +
+                " columns, and int8-dot takes at most " + std::to_string(kMaxInt8DotCols));
+  }
   Linear linear;
   linear.quant = quant;
   linear.rows = slot.rows;

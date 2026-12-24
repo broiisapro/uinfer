@@ -591,18 +591,19 @@ void CheckShape(const KernelTable& table, const Shape& shape, int n, bool gemm, 
 // of the 0.5B model. Row counts are odd where a kernel could pair rows up.
 const std::vector<Shape>& UngroupedShapes() {
   static const std::vector<Shape> shapes = {
-      {1, 1},   {1, 33},   {7, 1},     {2, 3},      {3, 15},     {5, 16},      {17, 17},
-      {33, 31}, {13, 100}, {896, 896}, {4864, 896}, {896, 4864}, {151936, 32},
+      {1, 1},      {1, 33},     {7, 1},       {2, 3},     {3, 15},
+      {5, 16},     {17, 17},    {33, 31},     {13, 100},  {896, 896},
+      {4864, 896}, {896, 4864}, {151936, 32}, {13, 2049}, {5, 4871},
   };
   return shapes;
 }
 
 const std::vector<Shape>& GroupedShapes() {
   static const std::vector<Shape> shapes = {
-      {1, 32, 32},     {2, 64, 32},      {17, 96, 32},    {35, 160, 32},
-      {1, 64, 64},     {3, 64, 64},      {33, 192, 64},   {1, 128, 128},
-      {5, 128, 128},   {19, 384, 128},   {896, 896, 32},  {896, 896, 64},
-      {896, 896, 128}, {4864, 896, 128}, {896, 4864, 64}, {151936, 32, 32},
+      {1, 32, 32},      {2, 64, 32},    {17, 96, 32},    {35, 160, 32},    {1, 64, 64},
+      {3, 64, 64},      {33, 192, 64},  {1, 128, 128},   {5, 128, 128},    {19, 384, 128},
+      {896, 896, 32},   {896, 896, 64}, {896, 896, 128}, {4864, 896, 128}, {896, 4864, 64},
+      {151936, 32, 32}, {13, 2080, 32}, {5, 4928, 64},   {13, 2176, 128},
   };
   return shapes;
 }
@@ -619,6 +620,14 @@ void CheckGemmShapes(const KernelTable& table, const std::vector<Shape>& shapes,
   for (const Shape& shape : shapes) {
     if (shape.rows > 100000) {
       continue;  // The output layer is only ever a matrix-vector product here.
+    }
+    if (shape.rows <= 16 && shape.cols > 1000) {
+      // Tiled kernels split wide rows into blocks of columns and many tokens
+      // into tiles and blocks of tokens; only both together reach all of that.
+      for (const int n : {3, 9, 40, 130}) {
+        CheckShape<Format>(table, shape, n, /*gemm=*/true, pools);
+      }
+      continue;
     }
     if (Count(shape.rows, shape.cols) > 10000) {
       // Two tokens for the largest shapes keep the sanitizer builds short.
@@ -956,7 +965,7 @@ void CheckExactSums(const KernelTable& table, bool gemm, Pools pools) {
   for (const int cols : {1,  2,  3,  4,  5,  7,  8,  9,  15, 16,  17,  31,  32,
                          33, 47, 48, 63, 64, 65, 79, 96, 97, 127, 896, 1040}) {
     for (const int rows : {1, 2, 3, 4, 5, 17}) {
-      for (const int n : {1, 2, 3, 4, 7}) {
+      for (const int n : {1, 2, 3, 4, 7, 9, 18}) {
         SCOPED_TRACE(Describe({rows, cols}, n));
         CheckIntegerSums(table, gemm, UnitScaleMatrix(random.Codes(Count(rows, cols)), rows, cols),
                          UnitScaleInput(random.Codes(Count(n, cols)), n, cols), pools);
@@ -967,7 +976,7 @@ void CheckExactSums(const KernelTable& table, bool gemm, Pools pools) {
 
 void CheckExtremeCodes(const KernelTable& table, bool gemm, Pools pools) {
   constexpr int kRows = 3;
-  constexpr int kN = 3;
+  constexpr int kN = 9;
   // 133144 is the documented maximum: 133144 * 127 * 127 is just below 2^31.
   for (const int cols : {1, 2, 3, 8, 15, 16, 17, 33, 64, 133, 896, 1024, 4864, 133144}) {
     for (const int weight : {127, -127}) {
@@ -993,7 +1002,7 @@ void CheckExtremeCodes(const KernelTable& table, bool gemm, Pools pools) {
 void CheckLargeSums(const KernelTable& table, bool gemm, Pools pools) {
   Random random(202);
   constexpr int kRows = 37;
-  constexpr int kN = 5;
+  constexpr int kN = 19;
   constexpr int kCols = 4871;
   std::vector<int8_t> weights(Count(kRows, kCols));
   std::vector<int8_t> inputs(Count(kN, kCols));
