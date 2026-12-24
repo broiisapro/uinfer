@@ -7,5 +7,8 @@ endif()
 if(UINFER_HAVE_AVX2)
   add_subdirectory(avx2)
 endif()
+if(UINFER_HAVE_SME)
+  add_subdirectory(sme)
+endif()
 
 add_subdirectory(ref)
