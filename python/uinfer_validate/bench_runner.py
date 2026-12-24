@@ -1,4 +1,4 @@
-"""End-to-end benchmark harness ``uinfer-bench`` (FR-1.27, FR-1.28, FR-2.x).
+"""End-to-end benchmark harness ``uinfer-bench`` (FR-1.27, FR-1.28, FR-2.x, FR-3.4).
 
 Runs prompt processing (pp=128) and decode (tg=128) for the requested engines,
 5 repetitions per point with the median reported (min/max kept), at threads
@@ -11,7 +11,7 @@ Engine contracts (fixed here; the engines implement them):
 - μInfer::
 
       uinfer bench --model DIR --backend B
-                   --quant f32|int8|int8-dot|int8-g32|bf16
+                   --quant f32|int8|int8-dot|int8-g32|bf16|int4
                    --threads K [--threads-e N [--schedule static]]
                    --pp 128 --tg 128 --reps R --json
 
@@ -57,7 +57,14 @@ prints::
 pp128 at 4 threads by the one in ``--pp128-baseline``, a Phase 1 results file.
 The fraction needs ``--bandwidth``, the JSON of the bandwidth microbenchmark,
 and the model's ``config.json`` (see ``bench/roofline.py``). Records from mixed
-cores (``threads_e`` above 0) never count towards a gate. A failed gate exits
+cores (``threads_e`` above 0) never count towards a gate.
+
+``--phase 3`` instead adds int4/neon from ``--int4-model`` (default
+``model-int4.uinfer`` in the model directory, written by ``uinfer-gptq``) and::
+
+    GATE PASS int4_tg_over_int8_tg=<x> (>1.0)
+
+which compares tg128 at 4 threads in the same run. A failed gate exits
 1. Without ``--check-gates`` the run only records.
 
 Hygiene: the harness refuses to run (exit 2) when other runner or agent
@@ -81,6 +88,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from uinfer_validate import bench_llamacpp
+from uinfer_validate.parity import INT4_MODEL_NAME
 from uinfer_validate.thresholds import (
     GATE2_INT8_VS_LLAMACPP_Q8_PCT,
     GATE_INT8_OVER_F32,
@@ -105,6 +113,7 @@ SUITES = {
 
 UINFER_VARIANTS = (("f32", "neon"), ("int8", "neon"), ("f32", "accelerate"))
 PHASE2_VARIANTS = (("int8-dot", "neon"), ("int8-g32", "neon"), ("bf16", "neon"))
+INT4_VARIANT = ("int4", "neon")
 THREAD_MIX_VARIANT = ("int8", "neon")
 LLAMACPP_VARIANTS = (("f32-gguf", "Qwen2.5-0.5B-f32.gguf"), ("q8_0", "Qwen2.5-0.5B-q8_0.gguf"))
 PYTORCH_VARIANTS = ("cpu-f32", "mps-bf16")
@@ -344,13 +353,21 @@ def thread_mix_records(
 
 
 def uinfer_records(
-    engine: Path, model: Path, threads: list[int], repetitions: int, phase: int = 1
+    engine: Path,
+    model: Path,
+    threads: list[int],
+    repetitions: int,
+    phase: int = 1,
+    int4_model: Path | None = None,
 ) -> list[dict]:
     records = []
     variants = UINFER_VARIANTS + (PHASE2_VARIANTS if phase == 2 else ())
+    if phase == 3:
+        variants += (INT4_VARIANT,)
     for quant, backend in variants:
+        source = int4_model if (quant, backend) == INT4_VARIANT else model
         for thread_count in threads:
-            record, _ = run_uinfer(engine, model, quant, backend, thread_count, repetitions)
+            record, _ = run_uinfer(engine, source, quant, backend, thread_count, repetitions)
             records.append(record)
             print_uinfer_record(record)
     if phase == 2:
@@ -580,6 +597,20 @@ def evaluate_phase2_gates(
     return ok, lines
 
 
+def evaluate_phase3_gates(records: list[dict]) -> tuple[bool, list[str]]:
+    speeds = []
+    for quant, backend in (INT4_VARIANT, ("int8", "neon")):
+        record = find_record(records, quant, backend, GATE_THREADS)
+        if record is None or record["tg"] != TG:
+            return False, ["GATE FAIL int4_tg_over_int8_tg=missing (>1.0)"]
+        speeds.append(record["tg_tps"]["median"])
+    int4, int8 = speeds
+    valid = all(math.isfinite(speed) and speed > 0 for speed in speeds)
+    ok = valid and int4 > int8
+    ratio = int4 / int8 if valid else math.nan
+    return ok, [f"GATE {'PASS' if ok else 'FAIL'} int4_tg_over_int8_tg={ratio:.3f} (>1.0)"]
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--suite", choices=sorted(SUITES), default="quick")
@@ -593,8 +624,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="comma-separated uinfer,llama.cpp,pytorch (default: full=all, quick=uinfer)",
     )
     parser.add_argument("--check-gates", action="store_true", help="evaluate the gates and exit 1 on failure")
-    parser.add_argument("--phase", type=int, choices=(1, 2), default=1, help="rows to run and gates to check (default: %(default)s)")
+    parser.add_argument("--phase", type=int, choices=(1, 2, 3), default=1, help="rows to run and gates to check (default: %(default)s)")
     parser.add_argument("--pp128-baseline", type=Path, default=None, help="Phase 1 results JSONL for the pp128 speedup gate")
+    parser.add_argument("--int4-model", type=Path, default=None, help="GPTQ .uinfer file for --phase 3 (default: model-int4.uinfer in --model)")
     parser.add_argument("--bandwidth", type=Path, default=None, help="bandwidth microbenchmark JSON for the roofline gate")
     parser.add_argument("--allow-noisy", action="store_true", help="run even when other processes are busy")
     parser.add_argument("--gap-seconds", type=float, default=None, help="idle gap between engines (default: suite)")
@@ -621,6 +653,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if not args.model.is_dir():
         print(f"uinfer-bench: model directory not found: {args.model}", file=sys.stderr)
+        return 2
+
+    int4_model = args.int4_model or args.model / INT4_MODEL_NAME
+    if args.phase == 3 and "uinfer" in engines and not int4_model.is_file():
+        print(f"uinfer-bench: no int4 model at {int4_model}; run uinfer-gptq first", file=sys.stderr)
         return 2
 
     # Read before the run: a bad path should not cost a benchmark.
@@ -650,7 +687,8 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(gap)
             if engine == "uinfer":
                 records += uinfer_records(
-                    args.engine, args.model, suite["threads"], suite["repetitions"], args.phase
+                    args.engine, args.model, suite["threads"], suite["repetitions"], args.phase,
+                    int4_model,
                 )
             elif engine == "llama.cpp":
                 if args.llama_bench is None:
@@ -676,6 +714,10 @@ def main(argv: list[str] | None = None) -> int:
             phase2_ok, phase2_lines = evaluate_phase2_gates(records, baseline, bandwidth, args.model)
             ok = ok and phase2_ok
             lines += phase2_lines
+        elif args.phase == 3:
+            phase3_ok, phase3_lines = evaluate_phase3_gates(records)
+            ok = ok and phase3_ok
+            lines += phase3_lines
         print("\n".join(lines))
         return 0 if ok else 1
     return 0
