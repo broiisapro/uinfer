@@ -81,6 +81,14 @@ void RequireQuant(const KernelTable& table, Quant quant) {
               " in this build; it supports " + supported);
 }
 
+void RequireTiedEmbeddings(const ModelConfig& config) {
+  if (!config.tied_embeddings) {
+    throw Error(
+        "Qwen2Model: models with a separate output matrix (tie_word_embeddings false in "
+        "config.json) are not supported");
+  }
+}
+
 bool IsUinferFile(const std::filesystem::path& path) {
   std::error_code ignored;
   if (!std::filesystem::is_regular_file(path, ignored)) {
@@ -164,6 +172,7 @@ Weights LoadWeights(const std::filesystem::path& model, Quant quant) {
                 " is not supported in this build");
   }
   const ModelConfig config = ModelConfig::from_json(model / "config.json");
+  RequireTiedEmbeddings(config);
   const SafetensorsFile file = SafetensorsFile::open(model / "model.safetensors");
   Weights weights = Weights::from_safetensors(file, config, quant != Quant::F32);
   weights.quant = quant;
