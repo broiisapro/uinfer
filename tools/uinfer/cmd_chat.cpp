@@ -33,9 +33,16 @@ void PrintChatHelp() {
       "  --temp T         sampling temperature, 0 = greedy (default: 0.7)\n"
       "  --top-p P        nucleus threshold (default: 0.8)\n"
       "  --seed S         sampling seed (default: 0)\n"
-      "  --backend B      ref, neon, accelerate, avx2 or auto (default: auto)\n"
-      "  --quant Q        f32 or int8 (default: f32)\n"
+      "  --tokenizer DIR  folder with tokenizer.json (default: next to the weights)\n"
+      "  --backend B      ref, neon, accelerate, avx2, sme, metal or auto\n"
+      "                   (default: auto)\n"
+      "  --quant Q        weight format: f32, int8, int8-dot, int8-g32, int8-g64,\n"
+      "                   int8-g128, bf16, int4 or int4-rtn (default: f32, or what\n"
+      "                   a .uinfer file holds); see 'uinfer info'\n"
       "  --threads K      worker threads, 0 = performance cores (default: 0)\n"
+      "  --threads-e N    extra threads for efficiency cores (default: 0)\n"
+      "  --schedule S     static or dynamic (default: dynamic with --threads-e,\n"
+      "                   else static); never changes any result\n"
       "  --max-seq L      KV cache capacity in positions (default: 2048)\n");
 }
 
@@ -61,8 +68,9 @@ void StreamTurn(const Tokenizer& tokenizer, Qwen2Model& model, KVCache& cache,
   }
   std::printf("\n");
   std::fflush(stdout);
-  const std::string summary = FormatSummaryLine(
-      turn.generation, ResolvedBackend(model), QuantName(model_options.quant), model.pool().size());
+  const std::string summary =
+      FormatSummaryLine(turn.generation, ResolvedBackend(model), quant_name(model_options.quant),
+                        model.pool().size());
   std::fprintf(stderr, "%s\n", summary.c_str());
 }
 
@@ -71,7 +79,8 @@ void StreamTurn(const Tokenizer& tokenizer, Qwen2Model& model, KVCache& cache,
 int RunChat(std::span<const std::string> arguments) {
   const CommandLine command_line(
       arguments,
-      {"model", "prompt", "n", "temp", "top-p", "seed", "backend", "quant", "threads", "max-seq"},
+      {"model", "tokenizer", "prompt", "n", "temp", "top-p", "seed", "backend", "quant", "threads",
+       "threads-e", "schedule", "max-seq"},
       {"help"});
   if (command_line.Has("help")) {
     PrintChatHelp();
