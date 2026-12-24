@@ -9,6 +9,7 @@
 #include <immintrin.h>
 
 #include "../backends.h"
+#include "avx2_gemm_f32.h"
 
 namespace uinfer {
 namespace {
@@ -110,6 +111,10 @@ void GemvF32(const float* w, const float* x, const float* bias, float* y, int m,
 
 void GemmF32(const float* x, const float* w, const float* bias, float* y, int n, int m, int k,
              ThreadPool& pool) {
+  if (Avx2PackingPays(n, m)) {
+    Avx2PackedGemmF32(x, w, bias, y, n, m, k, pool);
+    return;
+  }
   pool.parallel_for(0, m, kRowGrain, [&](int64_t begin, int64_t end) {
     for (int64_t r = begin; r < end; ++r) {
       const float* row = w + r * k;
