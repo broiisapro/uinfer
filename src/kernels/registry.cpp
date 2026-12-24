@@ -2,8 +2,16 @@
 #include <uinfer/cpu_info.h>
 #endif
 
+#if !UINFER_HAVE_METAL
+#include <uinfer/error.h>
+#include <uinfer/metal.h>
+#endif
+
+#include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
+#include <utility>
 
 #include "backends.h"
 
@@ -142,5 +150,39 @@ Backend resolve_auto() {
   }
   return Backend::Ref;
 }
+
+#if !UINFER_HAVE_METAL
+// This build has no Metal backend: it is never available, and everything that
+// needs it says so.
+namespace {
+
+[[noreturn]] void ThrowNoMetal() {
+  throw Error("metal backend unavailable: this build does not contain it");
+}
+
+}  // namespace
+
+struct MetalForward::Impl {};
+
+bool metal_available() { return false; }
+
+std::unique_ptr<MetalForward> MetalForward::create(const Weights&, int) { ThrowNoMetal(); }
+MetalForward::MetalForward(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+MetalForward::~MetalForward() = default;
+void MetalForward::forward(std::span<const int32_t>, int, std::span<float>, bool) {
+  ThrowNoMetal();
+}
+void MetalForward::truncate(int) { ThrowNoMetal(); }
+int MetalForward::size() const { return 0; }
+
+void metal_gemv_f32(const float*, const float*, const float*, float*, int, int) { ThrowNoMetal(); }
+void metal_gemv_q8(const QMatrix8&, const float*, const float*, float*) { ThrowNoMetal(); }
+void metal_rmsnorm(const float*, const float*, float*, int, float) { ThrowNoMetal(); }
+void metal_rope(float*, int, int, const float*, const float*) { ThrowNoMetal(); }
+void metal_silu_mul(const float*, const float*, float*, int) { ThrowNoMetal(); }
+void metal_attention(const float*, const float*, const float*, int, int, int, int, float*) {
+  ThrowNoMetal();
+}
+#endif
 
 }  // namespace uinfer
