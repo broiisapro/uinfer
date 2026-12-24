@@ -13,14 +13,28 @@ This is the producer side of FR-3.1. The numbers match the engine's int4 matrix:
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
+import numpy as np
 import torch
+
+from uinfer_validate.golden_logits import LOCK_PATH, REPO_ROOT, sha256_file
+from uinfer_validate.make_wikitext_excerpt import DATASET_REPO, joined_text, read_lock
+
+EXCERPT_PATH = REPO_ROOT / "tests" / "fixtures" / "wikitext2_test_excerpt.txt"
 
 GROUP_SIZES = (32, 64, 128)
 CODE_MIN = -8
 CODE_MAX = 7
 PERCDAMP = 0.01
+
+# "test" as a word of a file name: wiki.test.raw, test-00000-of-00001.parquet.
+_TEST_NAME_RE = re.compile(r"(?<![a-z])test(?![a-z])", re.IGNORECASE)
+# Paragraphs of the excerpt at least this long identify it inside another text.
+_FINGERPRINT_CHARS = 200
 
 
 @dataclass(frozen=True)
@@ -211,3 +225,60 @@ def unpack_int4(packed: torch.Tensor) -> torch.Tensor:
     """The inverse of :func:`pack_int4`: int8 codes ``[rows, cols]``."""
     halves = torch.stack((packed & 0x0F, packed >> 4), dim=-1)
     return halves.reshape(packed.shape[0], -1).to(torch.int8) + CODE_MIN
+
+
+def pinned_test_checksums() -> set[str]:
+    """The sha256 of every WikiText test file recorded in ``scripts/models.lock``."""
+    return {
+        record.sha256
+        for record in read_lock(LOCK_PATH)
+        if record.repo == DATASET_REPO and _TEST_NAME_RE.search(Path(record.file).name)
+    }
+
+
+def refuse_test_text(text: str) -> None:
+    """Raise if ``text`` holds a long paragraph of the committed test excerpt.
+
+    This catches copies whose name and checksum say nothing. It only knows the
+    articles in the excerpt, not the rest of the test split.
+    """
+    for line in EXCERPT_PATH.read_text(encoding="utf-8").splitlines():
+        if len(line) >= _FINGERPRINT_CHARS and line.strip() in text:
+            raise ValueError("the calibration text contains the WikiText-2 test split")
+
+
+def read_calibration_text(path: Path) -> str:
+    """Read the train text from UTF-8 text or from the dataset's parquet file.
+
+    Perplexity is measured on the test split, so a file that belongs to it, by
+    name or by checksum, is refused.
+    """
+    for name in (path.name, path.resolve().name):
+        if _TEST_NAME_RE.search(name):
+            raise ValueError(f"{path} is named like the WikiText-2 test split; use the train split")
+    if sha256_file(path) in pinned_test_checksums():
+        raise ValueError(f"{path} has the checksum of the WikiText-2 test split")
+    if path.suffix == ".parquet":
+        return joined_text(path)
+    return path.read_bytes().decode("utf-8")
+
+
+def sample_sequences(
+    text: str, encode: Callable[[str], list[int]], nsamples: int, seqlen: int, seed: int
+) -> torch.Tensor:
+    """Cut ``nsamples`` windows of ``seqlen`` tokens at distinct random places.
+
+    Returns int64 ids ``[nsamples, seqlen]``. The same text, tokenizer and seed
+    give the same windows on every platform. Windows may overlap.
+    """
+    refuse_test_text(text)
+    ids = np.asarray(encode(text), dtype=np.int64)
+    n_starts = len(ids) - seqlen + 1
+    if n_starts < nsamples:
+        raise ValueError(
+            f"the calibration text has {len(ids)} tokens, too few for "
+            f"{nsamples} different windows of {seqlen}"
+        )
+    rng = np.random.Generator(np.random.PCG64(seed))
+    starts = rng.choice(n_starts, size=nsamples, replace=False)
+    return torch.from_numpy(np.stack([ids[start : start + seqlen] for start in starts]))

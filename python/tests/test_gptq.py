@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import torch
 
 from uinfer_validate import gptq
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+EXCERPT = REPO_ROOT / "tests" / "fixtures" / "wikitext2_test_excerpt.txt"
 
 
 def random_weight(rows: int, cols: int, seed: int) -> torch.Tensor:
@@ -328,3 +336,87 @@ def test_accumulator_rejects_unusable_data():
     accumulator.add(torch.full((1, 8), float("nan")))
     with pytest.raises(ValueError, match="non-finite"):
         accumulator.hessian()
+
+
+# Calibration text and sampling.
+
+
+def letters(text: str) -> list[int]:
+    return [ord(c) for c in text]
+
+
+def train_like_text(length: int = 4000) -> str:
+    rng = np.random.Generator(np.random.PCG64(12))
+    return "".join(chr(c) for c in rng.integers(97, 123, length))
+
+
+def test_sampling_is_seeded_and_cuts_contiguous_windows():
+    text = train_like_text()
+    first = gptq.sample_sequences(text, letters, nsamples=16, seqlen=50, seed=0)
+    assert first.dtype == torch.long
+    assert first.shape == (16, 50)
+    for row in first.tolist():
+        assert "".join(chr(c) for c in row) in text
+    assert len({tuple(row) for row in first.tolist()}) == 16
+    assert torch.equal(first, gptq.sample_sequences(text, letters, 16, 50, seed=0))
+    assert not torch.equal(first, gptq.sample_sequences(text, letters, 16, 50, seed=1))
+
+
+def test_sampling_can_reach_the_last_token_and_no_further():
+    windows = gptq.sample_sequences("abcde", letters, nsamples=3, seqlen=3, seed=0)
+    assert sorted("".join(chr(c) for c in row) for row in windows.tolist()) == ["abc", "bcd", "cde"]
+    with pytest.raises(ValueError, match="5 tokens"):
+        gptq.sample_sequences("abcde", letters, nsamples=4, seqlen=3, seed=0)
+
+
+def test_calibration_file_can_be_text_or_parquet(tmp_path):
+    plain = tmp_path / "wiki.train.raw"
+    plain.write_bytes("one\r\n\ntwo é".encode())
+    assert gptq.read_calibration_text(plain) == "one\r\n\ntwo é"
+    table = tmp_path / "train-00000-of-00001.parquet"
+    pq.write_table(pa.table({"text": ["one", "", "two"]}), table)
+    assert gptq.read_calibration_text(table) == "one\n\n\n\ntwo"
+
+
+@pytest.mark.parametrize(
+    "name", ["test-00000-of-00001.parquet", "wiki.test.raw", "wikitext2_test_excerpt.txt"]
+)
+def test_test_split_names_are_refused(tmp_path, name):
+    path = tmp_path / name
+    path.write_text(train_like_text())
+    with pytest.raises(ValueError, match="test split"):
+        gptq.read_calibration_text(path)
+
+
+def test_test_split_is_refused_through_a_link(tmp_path):
+    link = tmp_path / "train.txt"
+    link.symlink_to(EXCERPT)
+    with pytest.raises(ValueError, match="test split"):
+        gptq.read_calibration_text(link)
+
+
+def test_test_split_checksum_is_refused(tmp_path, monkeypatch):
+    # The real parquet is not available offline, so a stand-in is pinned instead.
+    renamed = tmp_path / "train.txt"
+    renamed.write_text(train_like_text())
+    lock = tmp_path / "models.lock"
+    record = "Salesforce/wikitext|rev|wikitext-2-raw-v1/{}-00000-of-00001.parquet|{}|4000\n"
+    digest = hashlib.sha256(renamed.read_bytes()).hexdigest()
+    monkeypatch.setattr(gptq, "LOCK_PATH", lock)
+    lock.write_text(record.format("train", digest))
+    assert gptq.read_calibration_text(renamed) == train_like_text()
+    lock.write_text(record.format("test", digest))
+    with pytest.raises(ValueError, match="test split"):
+        gptq.read_calibration_text(renamed)
+
+
+def test_the_real_lock_pins_the_test_split():
+    assert "5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91" in (
+        gptq.pinned_test_checksums()
+    )
+
+
+def test_copied_test_text_is_refused_by_content():
+    excerpt = EXCERPT.read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="test split"):
+        gptq.sample_sequences(train_like_text() + excerpt[5000:20000], letters, 2, 10, seed=0)
