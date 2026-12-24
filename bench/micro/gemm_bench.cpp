@@ -11,24 +11,32 @@
 #include <uinfer/threadpool.h>
 
 #include "bench_backends.h"
+#include "bench_data.h"
 #include "bench_register.h"
 
 namespace uinfer::bench {
 namespace {
 
+using GemmF32Fn = decltype(KernelTable::gemm_f32);
+
+struct GemmShape {
+  int n;
+  int m;
+  int k;
+};
+
 // Prefill shape used by the parity harness: 128 prompt tokens through the
 // 896x4864 MLP down projection (Y[128,896] = X[128,4864] * W[896,4864]^T).
-constexpr int kGemmN = 128;
-constexpr int kGemmM = 896;
-constexpr int kGemmK = 4864;
+constexpr GemmShape kPrefill{128, 896, 4864};
 
-float PseudoRandom(uint64_t index) {
-  uint64_t value = index * 0x9E3779B97F4A7C15ull + 0x7654321ull;
-  value ^= value >> 33;
-  value *= 0xFF51AFD7ED558CCDull;
-  value ^= value >> 33;
-  return static_cast<float>(static_cast<double>(value >> 40) / 8388608.0 - 1.0);
-}
+// f32 only, and not for ref: the other matrices of the model, prompts shorter
+// than a tiled kernel is made for, and the output layer.
+constexpr GemmShape kMoreF32Shapes[] = {
+    {128, 896, 896}, {128, 128, 896}, {128, 4864, 896}, {2, 896, 896},
+    {4, 896, 896},   {8, 896, 896},   {9, 896, 896},    {16, 896, 896},
+    {17, 896, 896},  {24, 896, 896},  {32, 896, 896},   {48, 896, 896},
+    {200, 896, 896}, {9, 128, 896},   {16, 128, 896},   {16, 151936, 896},
+};
 
 struct GemmData {
   GemmData(int n, int m, int k, bool quantized)
@@ -78,27 +86,20 @@ struct GemmData {
   std::vector<float> scale_;
 };
 
-std::string GemmName(const char* precision, const BenchBackend& backend, int threads) {
-  return std::string("gemm_") + precision + "/" + backend.name + "/" + std::to_string(kGemmN) +
-         "x" + std::to_string(kGemmM) + "x" + std::to_string(kGemmK) + "/t" +
+std::string GemmName(const char* precision, const std::string& implementation,
+                     const GemmShape& shape, int threads) {
+  return std::string("gemm_") + precision + "/" + implementation + "/" + std::to_string(shape.n) +
+         "x" + std::to_string(shape.m) + "x" + std::to_string(shape.k) + "/t" +
          std::to_string(threads);
 }
 
-// See the equivalent helper in gemv_bench.cpp: wall-clock rate, because
-// Counter::kIsRate would divide by the benchmark thread's CPU time only.
-void ReportBandwidth(benchmark::State& state, double weight_bytes, double seconds) {
-  const double per_call_seconds = seconds / static_cast<double>(state.iterations());
-  state.counters["bytes_per_second"] = benchmark::Counter(weight_bytes / per_call_seconds);
-}
-
-void RunGemmF32(benchmark::State& state, const KernelTable* table, int threads) {
-  GemmData data(kGemmN, kGemmM, kGemmK, false);
+void RunGemmF32(benchmark::State& state, GemmF32Fn gemm, const GemmShape& shape, int threads) {
+  GemmData data(shape.n, shape.m, shape.k, false);
   ThreadPool pool(threads);
   double seconds = 0.0;
   for (auto _ : state) {
     const auto start = std::chrono::steady_clock::now();
-    table->gemm_f32(data.x_.data(), data.w_.data(), nullptr, data.y_.data(), kGemmN, kGemmM, kGemmK,
-                    pool);
+    gemm(data.x_.data(), data.w_.data(), nullptr, data.y_.data(), shape.n, shape.m, shape.k, pool);
     const auto stop = std::chrono::steady_clock::now();
     seconds += std::chrono::duration<double>(stop - start).count();
     benchmark::DoNotOptimize(data.y_.data());
@@ -106,14 +107,30 @@ void RunGemmF32(benchmark::State& state, const KernelTable* table, int threads) 
   ReportBandwidth(state, data.weight_bytes(), seconds);
 }
 
+// Registers a backend's gemm_f32 and, right after it, the plain loop it is
+// compared with: gemm_f32/neon/... is the library, gemm_f32/neon_baseline/...
+// the copy in gemm_baseline_neon.cpp.
+void RegisterGemmF32(const BenchBackend& backend, const GemmShape& shape, int threads) {
+  const auto add = [&](const std::string& implementation, GemmF32Fn gemm) {
+    if (gemm != nullptr) {
+      benchmark::RegisterBenchmark(GemmName("f32", implementation, shape, threads),
+                                   [gemm, shape, threads](benchmark::State& state) {
+                                     RunGemmF32(state, gemm, shape, threads);
+                                   });
+    }
+  };
+  add(backend.name, backend.table->gemm_f32);
+  add(std::string(backend.name) + "_baseline", backend.gemm_f32_baseline);
+}
+
 void RunGemmQ8(benchmark::State& state, const KernelTable* table, int threads) {
-  GemmData data(kGemmN, kGemmM, kGemmK, true);
+  GemmData data(kPrefill.n, kPrefill.m, kPrefill.k, true);
   ThreadPool pool(threads);
   const QMatrix8 matrix = data.matrix();
   double seconds = 0.0;
   for (auto _ : state) {
     const auto start = std::chrono::steady_clock::now();
-    table->gemm_q8(data.x_.data(), matrix, nullptr, data.y_.data(), kGemmN, pool);
+    table->gemm_q8(data.x_.data(), matrix, nullptr, data.y_.data(), kPrefill.n, pool);
     const auto stop = std::chrono::steady_clock::now();
     seconds += std::chrono::duration<double>(stop - start).count();
     benchmark::DoNotOptimize(data.y_.data());
@@ -126,17 +143,20 @@ void RunGemmQ8(benchmark::State& state, const KernelTable* table, int threads) {
 void RegisterGemmBenchmarks() {
   for (const BenchBackend& backend : CompiledBackends()) {
     for (int threads : {1, 4}) {
-      if (backend.table->gemm_f32 != nullptr) {
-        benchmark::RegisterBenchmark(GemmName("f32", backend, threads),
-                                     [table = backend.table, threads](benchmark::State& state) {
-                                       RunGemmF32(state, table, threads);
-                                     });
-      }
+      RegisterGemmF32(backend, kPrefill, threads);
       if (backend.table->gemm_q8 != nullptr) {
-        benchmark::RegisterBenchmark(GemmName("int8", backend, threads),
+        benchmark::RegisterBenchmark(GemmName("int8", backend.name, kPrefill, threads),
                                      [table = backend.table, threads](benchmark::State& state) {
                                        RunGemmQ8(state, table, threads);
                                      });
+      }
+    }
+    if (backend.table == &ref_kernels()) {
+      continue;
+    }
+    for (const GemmShape& shape : kMoreF32Shapes) {
+      for (int threads : {1, 4}) {
+        RegisterGemmF32(backend, shape, threads);
       }
     }
   }

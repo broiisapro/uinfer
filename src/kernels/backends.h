@@ -27,4 +27,9 @@ const KernelTable& accelerate_kernels();
 const KernelTable& avx2_kernels();
 #endif
 
+#if UINFER_HAVE_SME
+/// Experimental arm64 SME table, only in builds with UINFER_SME=ON.
+const KernelTable& sme_kernels();
+#endif
+
 }  // namespace uinfer

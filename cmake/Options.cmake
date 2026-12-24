@@ -4,12 +4,9 @@ option(UINFER_OPENMP "Use OpenMP (Homebrew libomp on macOS) behind the thread po
 option(UINFER_BUILD_TESTS "Build the unit tests" ON)
 option(UINFER_BUILD_BENCH "Build the microbenchmarks" ON)
 option(UINFER_WERROR "Treat compiler warnings as errors" OFF)
-option(UINFER_METAL "Reserved: Metal backend (Phase 6); not implemented in Phase 1" OFF)
+option(UINFER_METAL "Build the Metal backend when its sources exist (Apple only)" OFF)
+option(UINFER_SME "Build the experimental arm64 SME backend when its sources exist" OFF)
 option(UINFER_X86_FMA "Compile the AVX2 backend with -mfma" ON)
-
-if(UINFER_METAL)
-  message(FATAL_ERROR "UINFER_METAL is reserved for Phase 6 and cannot be enabled in Phase 1.")
-endif()
 
 set(UINFER_COMPILE_DEFINITIONS "")
 
@@ -45,6 +42,33 @@ else()
   set(UINFER_HAVE_ACCELERATE OFF)
 endif()
 
+# SME is opt-in, and its sources may not be in the tree yet.
+set(UINFER_HAVE_SME OFF)
+if(UINFER_SME)
+  if(NOT UINFER_HAVE_NEON)
+    message(FATAL_ERROR "UINFER_SME=ON needs an arm64 target, got '${UINFER_TARGET_ARCH}'.")
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../src/kernels/sme/CMakeLists.txt")
+    set(UINFER_HAVE_SME ON)
+  else()
+    message(STATUS "uinfer: UINFER_SME=ON, but src/kernels/sme does not exist; not built")
+  endif()
+endif()
+
+# Metal is opt-in too. Without its sources the option still configures, and the
+# binary reports the backend as unavailable.
+set(UINFER_HAVE_METAL OFF)
+if(UINFER_METAL)
+  if(NOT APPLE)
+    message(FATAL_ERROR "UINFER_METAL=ON needs an Apple platform.")
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../src/kernels/metal/CMakeLists.txt")
+    set(UINFER_HAVE_METAL ON)
+  else()
+    message(STATUS "uinfer: UINFER_METAL=ON, but src/kernels/metal does not exist; not built")
+  endif()
+endif()
+
 if(NOT UINFER_HAVE_NEON AND NOT UINFER_HAVE_AVX2)
   message(WARNING
     "uinfer: target architecture '${UINFER_TARGET_ARCH}' has no SIMD backend; only ref is built.")
@@ -58,6 +82,12 @@ if(UINFER_HAVE_ACCELERATE)
 endif()
 if(UINFER_HAVE_AVX2)
   list(APPEND UINFER_COMPILE_DEFINITIONS UINFER_HAVE_AVX2=1)
+endif()
+if(UINFER_HAVE_SME)
+  list(APPEND UINFER_COMPILE_DEFINITIONS UINFER_HAVE_SME=1)
+endif()
+if(UINFER_HAVE_METAL)
+  list(APPEND UINFER_COMPILE_DEFINITIONS UINFER_HAVE_METAL=1)
 endif()
 
 if(UINFER_OPENMP)
@@ -95,4 +125,5 @@ endif()
 
 message(STATUS "uinfer: target architecture ${UINFER_TARGET_ARCH}; "
   "NEON=${UINFER_HAVE_NEON} Accelerate=${UINFER_HAVE_ACCELERATE} AVX2=${UINFER_HAVE_AVX2} "
+  "SME=${UINFER_HAVE_SME} Metal=${UINFER_HAVE_METAL} "
   "OpenMP=${UINFER_OPENMP} WERROR=${UINFER_WERROR}")
