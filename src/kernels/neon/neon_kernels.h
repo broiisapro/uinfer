@@ -12,9 +12,9 @@ namespace uinfer {
 // outside src/kernels/neon includes this header.
 
 // Rows per chunk for an int8 or int4 product, given the multiplications of one
-// row (columns times tokens): a multiple of 16
-// that makes at least 131072 of them. Waking the workers takes longer than the product
-// of a smaller matrix, such as the key and value projections of a 0.5B model.
+// row (columns times tokens): a multiple of 16 that makes at least 131072 of them.
+// Waking the workers takes longer than the product of a smaller matrix, such as the
+// key and value projections of a 0.5B model.
 inline int64_t NeonGemvRowGrain(int64_t cols) {
   constexpr int64_t kMinWeights = 131072;
   const int64_t rows = kMinWeights / std::max<int64_t>(cols, 1);

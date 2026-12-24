@@ -3,6 +3,7 @@
 #include "neon_widen.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include <arm_neon.h>
@@ -35,6 +36,8 @@ inline int8x16x2_t UnpackCodes(const uint8_t* q) {
 }
 
 constexpr int kMaxGroups = kSplitMaxCols / 32;
+// The most tokens for which the digit sums are used instead of the f32 tiles.
+constexpr int kSplitTokensQ4 = 16;
 
 // Prepares the digits of neon_split_gemv.h for packed codes. A byte holds an even
 // and an odd column, so each digit becomes [16 even][16 odd] per 32 columns, and
@@ -106,28 +109,59 @@ UINFER_TARGET_DOTPROD void DigitSums(const QMatrix4& w, int64_t r, const int8_t*
   }
 }
 
-// y = W * x + bias with the digit sums of neon_split_gemv.h. Returns false without
-// writing when they cannot be used.
-bool SplitGemvQ4(const QMatrix4& w, const float* x, const float* bias, float* y, ThreadPool& pool) {
-  if (!CpuInfo::get().dotprod || w.cols > kSplitMaxCols) {
+// Y = X * W^T + bias for n tokens with the digit sums of neon_split_gemv.h. Returns
+// false without writing when they cannot be used. Four rows of weights stay in L1
+// while every token uses them, and a token gets the same bits in any batch.
+bool SplitGemmQ4(const float* x, const QMatrix4& w, const float* bias, float* y, int n,
+                 ThreadPool& pool) {
+  if (!CpuInfo::get().dotprod || w.cols > kSplitMaxCols || n > kSplitMaxTokens) {
     return false;
   }
-  alignas(64) int8_t digits[kSplitMaxCols * 4];
-  float unit = 0.0f;
-  if (!SplitActivations(x, w.cols, digits, &unit)) {
+  // One token needs no heap memory.
+  alignas(64) int8_t one_digits[kSplitMaxCols * 4];
+  int32x4_t one_eights[kMaxGroups];
+  int8_t* digits = one_digits;
+  int32x4_t* eights = one_eights;
+  std::unique_ptr<int8_t[]> more_digits;
+  std::unique_ptr<int32x4_t[]> more_eights;
+  const int groups = w.cols / w.group;
+  const int64_t digit_stride = static_cast<int64_t>(w.cols) * 4;
+  if (n > 1) {
+    more_digits.reset(new int8_t[static_cast<size_t>(digit_stride * n)]);
+    more_eights.reset(new int32x4_t[static_cast<size_t>(groups) * static_cast<size_t>(n)]);
+    digits = more_digits.get();
+    eights = more_eights.get();
+  }
+  float units[kSplitMaxTokens];
+  bool fits[kSplitMaxTokens];
+  for (int t = 0; t < n; ++t) {
+    int8_t* own = digits + t * digit_stride;
+    fits[t] = SplitActivations(x + static_cast<int64_t>(t) * w.cols, w.cols, own, &units[t]);
+    if (fits[t]) {
+      PrepareDigits(own, w.cols, w.group, eights + static_cast<int64_t>(t) * groups);
+    }
+  }
+  if (n == 1 && !fits[0]) {
     return false;
   }
-  int32x4_t eights[kMaxGroups];
-  PrepareDigits(digits, w.cols, w.group, eights);
-  const float place[4] = {unit * 0x1p24f, unit * 0x1p16f, unit * 0x1p8f, unit};
-  pool.parallel_for(0, w.rows, NeonGemvRowGrain(w.cols), [&](int64_t begin, int64_t end) {
-    const float32x4_t place_v = vld1q_f32(place);
+  const int64_t grain = NeonGemvRowGrain(static_cast<int64_t>(w.cols) * n);
+  pool.parallel_for(0, w.rows, grain, [&](int64_t begin, int64_t end) {
     const auto run = [&]<int Rows>(int64_t r) {
-      float32x4_t total[Rows];
-      DigitSums<Rows>(w, r, digits, eights, total);
-      for (int i = 0; i < Rows; ++i) {
-        const float sum = vaddvq_f32(vmulq_f32(total[i], place_v));
-        y[r + i] = (bias != nullptr) ? sum + bias[r + i] : sum;
+      for (int t = 0; t < n; ++t) {
+        if (!fits[t]) {
+          continue;
+        }
+        float32x4_t total[Rows];
+        DigitSums<Rows>(w, r, digits + t * digit_stride, eights + static_cast<int64_t>(t) * groups,
+                        total);
+        const float place[4] = {units[t] * 0x1p24f, units[t] * 0x1p16f, units[t] * 0x1p8f,
+                                units[t]};
+        const float32x4_t place_v = vld1q_f32(place);
+        float* out = y + static_cast<int64_t>(t) * w.rows + r;
+        for (int i = 0; i < Rows; ++i) {
+          const float sum = vaddvq_f32(vmulq_f32(total[i], place_v));
+          out[i] = (bias != nullptr) ? sum + bias[r + i] : sum;
+        }
       }
     };
     int64_t r = begin;
@@ -138,6 +172,13 @@ bool SplitGemvQ4(const QMatrix4& w, const float* x, const float* bias, float* y,
       run.template operator()<1>(r);
     }
   });
+  // NeonGemvQ4 widens the tokens that the digits cannot hold.
+  for (int t = 0; t < n; ++t) {
+    if (!fits[t]) {
+      NeonGemvQ4(w, x + static_cast<int64_t>(t) * w.cols, bias,
+                 y + static_cast<int64_t>(t) * w.rows, pool);
+    }
+  }
   return true;
 }
 
@@ -150,7 +191,7 @@ bool SplitGemvQ4(const QMatrix4& w, const float* x, const float* bias, float* y,
 // fixed; rows are partitioned with grain 16.
 void NeonGemvQ4(const QMatrix4& w, const float* x, const float* bias, float* y, ThreadPool& pool) {
   CheckGroups(w, "gemv_q4");
-  if (SplitGemvQ4(w, x, bias, y, pool)) {
+  if (SplitGemmQ4(x, w, bias, y, 1, pool)) {
     return;
   }
   const int groups = w.cols / w.group;
@@ -188,10 +229,18 @@ void NeonGemvQ4(const QMatrix4& w, const float* x, const float* bias, float* y, 
   });
 }
 
-// The same product for `n` tokens, through the tiled f32 GEMM.
+// The same product for `n` tokens: with the digit sums for a few, where each token
+// gets the bits of NeonGemvQ4, and through the tiled f32 GEMM for more.
 void NeonGemmQ4(const float* x, const QMatrix4& w, const float* bias, float* y, int n,
                 ThreadPool& pool) {
   CheckGroups(w, "gemm_q4");
+  if (n == 1) {
+    NeonGemvQ4(w, x, bias, y, pool);
+    return;
+  }
+  if (n >= 2 && n <= kSplitTokensQ4 && SplitGemmQ4(x, w, bias, y, n, pool)) {
+    return;
+  }
   const int groups = w.cols / w.group;
   NeonGemmWidened(
       x, bias, y, n, w.rows, w.cols,
