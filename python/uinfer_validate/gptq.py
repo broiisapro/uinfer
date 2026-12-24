@@ -755,6 +755,13 @@ def write_uinfer(
         temporary.unlink(missing_ok=True)
 
 
+def is_uinfer_file(path: Path) -> bool:
+    if not path.is_file():  # a device or a broken link
+        return False
+    with path.open("rb") as handle:
+        return handle.read(len(UINFER_MAGIC)) == UINFER_MAGIC
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", type=Path, required=True, help="model directory (pinned revision)")
@@ -766,7 +773,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=0, help="seed of the window positions (default: %(default)s)")
     parser.add_argument("--device", choices=("cpu", "mps"), default="cpu", help="device of the forward passes (default: %(default)s)")
     parser.add_argument("--threads", type=int, default=DEFAULT_THREADS, help="torch intra-op threads (default: %(default)s)")
-    parser.add_argument("--out", type=Path, required=True, help="output .uinfer file")
+    parser.add_argument("--out", type=Path, required=True, help="output .uinfer file; replaces an older one, but no other file")
     return parser
 
 
@@ -781,6 +788,8 @@ def check_arguments(args: argparse.Namespace) -> dict:
         raise ValueError(f"output folder not found: {args.out.absolute().parent}")
     if args.out.is_dir():
         raise ValueError(f"--out is a folder: {args.out}")
+    if os.path.lexists(args.out) and not is_uinfer_file(args.out):
+        raise ValueError(f"--out is not a .uinfer file, so it is not replaced: {args.out}")
     for name in ("nsamples", "seqlen", "threads"):
         if getattr(args, name) <= 0:
             raise ValueError(f"--{name} must be positive")
