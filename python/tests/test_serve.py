@@ -163,7 +163,11 @@ def test_the_seed_decides_a_sampled_answer(tiny: Server):
 
 def test_the_answer_goes_back_as_history(tiny: Server):
     first = ask(tiny).choices[0].message
-    messages = [{"role": "user", "content": "Tell me the time"}, first, {"role": "user", "content": "And now?"}]
+    messages = [
+        {"role": "user", "content": "Tell me the time"},
+        first,
+        {"role": "user", "content": "And now?"},
+    ]
     second = tiny.client().chat.completions.create(model="tiny", messages=messages, max_tokens=4)
     assert second.usage.prompt_tokens > ask(tiny).usage.prompt_tokens
 
