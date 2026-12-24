@@ -156,6 +156,13 @@ void SmeGemvF32(const float* w, const float* x, const float* bias, float* y, int
                 ThreadPool& pool) {
   neon_kernels().gemv_f32(w, x, bias, y, m, k, pool);
 }
+void SmeGemvQ8(const QMatrix8& w, const float* x, const float* bias, float* y, ThreadPool& pool) {
+  neon_kernels().gemv_q8(w, x, bias, y, pool);
+}
+void SmeGemmQ8(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
+               ThreadPool& pool) {
+  neon_kernels().gemm_q8(x, w, bias, y, n, pool);
+}
 void SmeRmsNorm(const float* x, const float* w, float* y, int n, float eps) {
   neon_kernels().rmsnorm(x, w, y, n, eps);
 }
@@ -176,6 +183,8 @@ const KernelTable& sme_kernels() {
       .name = "sme",
       .gemv_f32 = SmeGemvF32,
       .gemm_f32 = SmeGemmF32,
+      .gemv_q8 = SmeGemvQ8,
+      .gemm_q8 = SmeGemmQ8,
       .rmsnorm = SmeRmsNorm,
       .rope = SmeRope,
       .softmax = SmeSoftmax,
