@@ -6,6 +6,7 @@ option(UINFER_BUILD_BENCH "Build the microbenchmarks" ON)
 option(UINFER_WERROR "Treat compiler warnings as errors" OFF)
 option(UINFER_METAL "Build the Metal backend when its sources exist (Apple only)" OFF)
 option(UINFER_SME "Build the experimental arm64 SME backend when its sources exist" OFF)
+option(UINFER_FUZZ "Build the libFuzzer programs in tests/fuzz (clang with libFuzzer only)" OFF)
 option(UINFER_X86_FMA "Compile the AVX2 backend with -mfma" ON)
 
 set(UINFER_COMPILE_DEFINITIONS "")
