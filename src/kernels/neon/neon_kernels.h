@@ -8,8 +8,10 @@
 namespace uinfer {
 
 // Internal NEON entry points. neon_kernels.cpp fills the table; the
-// implementations live in neon_f32.cpp (and neon_q8.cpp once q8 lands). Nothing
-// outside src/kernels/neon includes this header.
+// implementations live in neon_f32.cpp and neon_gemm.cpp (f32), neon_q8.cpp and
+// neon_split_gemm.cpp (int8), neon_q8_dot.cpp (int8 activations), neon_q8g.cpp
+// (grouped int8), neon_q4.cpp (int4) and neon_bf16.cpp. Only this folder and the
+// tests of its code paths include this header.
 
 // Rows per chunk for an int8 or int4 product, given the multiplications of one
 // row (columns times tokens): a multiple of 16 that makes at least 131072 of them.
