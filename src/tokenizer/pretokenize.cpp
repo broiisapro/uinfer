@@ -305,8 +305,12 @@ std::vector<int32_t> Tokenizer::encode(std::string_view utf8, bool parse_special
       }
       if (word_ids.empty()) {
         word_ids = tokenizer_detail::bpe_tokenize(impl_->vocab, impl_->merges, mapped);
-        const std::lock_guard<std::mutex> lock(impl_->word_cache_mutex);
-        impl_->word_cache.emplace(std::move(mapped), word_ids);
+        if (mapped.size() <= tokenizer_detail::kMaxCachedWordBytes) {
+          const std::lock_guard<std::mutex> lock(impl_->word_cache_mutex);
+          if (impl_->word_cache.size() < tokenizer_detail::kMaxCachedWords) {
+            impl_->word_cache.emplace(std::move(mapped), word_ids);
+          }
+        }
       }
       ids.insert(ids.end(), word_ids.begin(), word_ids.end());
     }
