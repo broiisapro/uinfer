@@ -1,5 +1,8 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "uinfer/config.h"
@@ -27,6 +30,10 @@ namespace uinfer {
 /// Error behaviour: any accessor with `pos >= max_seq()` throws Error; a
 /// position >= size() is not an error at the pointer-accessor level (the
 /// memory exists) but attention must only read [0, size).
+///
+/// Identity: `id()` tells a holder of data outside the cache, such as a graphics
+/// device, whether that data still belongs to it. The address is not enough: a
+/// cache can be replaced by an older copy or by a new cache at the same place.
 ///
 /// Ownership/thread safety: the cache owns its buffers and is not safe for
 /// concurrent mutation; a sequence's cache is used by one thread at a time.
@@ -61,7 +68,39 @@ class KVCache {
   /// The model config this cache was constructed with.
   const ModelConfig& config() const;
 
+  /// A number that no other cache of this process has or had. A cache gets a new
+  /// one when it is constructed, when it is a copy, and when another cache is
+  /// copied into it. A move takes the number along, and the source gets a new
+  /// one. Reading, writing and changing `size()` keep it. Never 0.
+  uint64_t id() const { return identity_.value; }
+
  private:
+  struct Identity {
+    Identity() = default;
+    Identity(const Identity&) {}
+    Identity(Identity&& other) noexcept : value(std::exchange(other.value, next())) {}
+    Identity& operator=(const Identity& other) {
+      if (this != &other) {
+        value = next();
+      }
+      return *this;
+    }
+    Identity& operator=(Identity&& other) noexcept {
+      if (this != &other) {
+        value = std::exchange(other.value, next());
+      }
+      return *this;
+    }
+
+    static uint64_t next() noexcept {
+      static std::atomic<uint64_t> last{0};
+      return ++last;
+    }
+
+    uint64_t value = next();
+  };
+
+  Identity identity_;
   ModelConfig config_;
   int max_seq_ = 0;
   int size_ = 0;

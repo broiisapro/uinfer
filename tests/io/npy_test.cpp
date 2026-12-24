@@ -1,6 +1,8 @@
 #include <uinfer/npy.h>
 
 #include <gtest/gtest.h>
+#include <signal.h>
+#include <sys/resource.h>
 
 #include <cstdint>
 #include <cstring>
@@ -130,4 +132,109 @@ TEST(Npy, CppWrittenFixtureMatchesWriter) {
   const std::filesystem::path fresh = dir.path() / "cpp_written_f32.npy";
   uinfer::write_npy_f32(fresh, data, {3, 4});
   EXPECT_EQ(ReadBytes(committed), ReadBytes(fresh));
+}
+
+namespace {
+
+// A version 1.0 file with this header text and `data_bytes` zero bytes.
+std::string NpyBytes(const std::string& header, size_t data_bytes) {
+  std::string bytes("\x93NUMPY\x01\x00", 8);
+  bytes.push_back(static_cast<char>(header.size() & 0xFFu));
+  bytes.push_back(static_cast<char>((header.size() >> 8) & 0xFFu));
+  return bytes + header + std::string(data_bytes, '\0');
+}
+
+std::string Header(const std::string& shape) {
+  return "{'descr': '<f4', 'fortran_order': False, 'shape': " + shape + ", }\n";
+}
+
+void ExpectBytesError(const std::string& bytes, std::initializer_list<const char*> needles) {
+  const uinfer_test::TempDir dir;
+  const std::filesystem::path path = dir.path() / "damaged.npy";
+  std::ofstream(path, std::ios::binary) << bytes;
+  ExpectNpyError(path, needles);
+}
+
+}  // namespace
+
+TEST(Npy, RejectsDataThatDoesNotFitTheShape) {
+  ExpectBytesError(NpyBytes(Header("(2, 3)"), 20), {"truncated", "20 bytes for 24"});
+  ExpectBytesError(NpyBytes(Header("(2, 3)"), 28), {"longer than the shape"});
+  // Sizes that are small again after wrapping at 2^64.
+  ExpectBytesError(NpyBytes(Header("(4294967296, 4294967296)"), 0), {"overflows"});
+  ExpectBytesError(NpyBytes(Header("(4611686018427387904,)"), 0), {"overflows"});
+  ExpectBytesError(NpyBytes(Header("(-1, -6)"), 24), {"non-negative"});
+}
+
+TEST(Npy, RejectsDamagedFiles) {
+  const std::string good = NpyBytes(Header("(1,)"), 4);
+  ExpectBytesError("", {"bad magic"});
+  ExpectBytesError(good.substr(0, 9), {"bad magic"});
+  ExpectBytesError("X" + good.substr(1), {"bad magic"});
+  ExpectBytesError(good.substr(0, 20), {"extends past the end"});
+  std::string version = good;
+  version[6] = 3;
+  ExpectBytesError(version, {"version 3.0"});
+  // Version 2.0 has a 4-byte length; these files end inside it.
+  for (const size_t size : {10u, 11u}) {
+    std::string cut = good.substr(0, size);
+    cut[6] = 2;
+    ExpectBytesError(cut, {"cut off in the header length"});
+  }
+}
+
+TEST(Npy, ReadsAnArrayWithoutElements) {
+  const uinfer_test::TempDir dir;
+  const std::filesystem::path path = dir.path() / "empty.npy";
+  std::ofstream(path, std::ios::binary) << NpyBytes(Header("(0,)"), 0);
+  const uinfer::NpyF32 read = uinfer::read_npy_f32(path);
+  EXPECT_EQ(read.shape, (std::vector<int64_t>{0}));
+  EXPECT_TRUE(read.data.empty());
+}
+
+TEST(Npy, AFullDiskIsAnError) {
+  const uinfer_test::TempDir dir;
+  // A limit on the file size stands in for the full disk. The array fits in the
+  // stream's buffer, so nothing fails before the last write.
+  rlimit before{};
+  ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &before), 0);
+  void (*const handler)(int) = ::signal(SIGXFSZ, SIG_IGN);
+  rlimit small = before;
+  small.rlim_cur = 100;
+  ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &small), 0);
+  std::string message;
+  try {
+    uinfer::write_npy_f32(dir.path() / "cut.npy", CanonicalData(), {12});
+  } catch (const uinfer::Error& error) {
+    message = error.what();
+  }
+  ::setrlimit(RLIMIT_FSIZE, &before);
+  ::signal(SIGXFSZ, handler);
+  EXPECT_NE(message.find("cannot write"), std::string::npos) << message;
+}
+
+TEST(Npy, RejectsHeadersOfTheWrongForm) {
+  const auto expect = [](const std::string& header, std::initializer_list<const char*> needles) {
+    SCOPED_TRACE(header);
+    ExpectBytesError(NpyBytes(header, 4), needles);
+  };
+  expect("{'fortran_order': False, 'shape': (1,)}", {"missing 'descr'"});
+  expect("{'descr': '<f4", {"'descr' is malformed"});
+  expect("{'descr': '<f4', 'shape': (1,)}", {"missing 'fortran_order'"});
+  expect("{'descr': '<f4', 'fortran_order': 0, 'shape': (1,)}", {"not a boolean"});
+  expect("{'descr': '<f4', 'fortran_order': False}", {"missing 'shape'"});
+  expect("{'descr': '<f4', 'fortran_order': False, 'shape': (1,", {"'shape' is malformed"});
+  expect(Header("(1.5,)"), {"malformed entry"});
+  expect(Header("()"), {"1 to 4 dimensions"});
+  expect(Header("(1, 1, 1, 1, 1)"), {"1 to 4 dimensions"});
+}
+
+TEST(Npy, OneDimensionRoundTripsAndABadPathIsAnError) {
+  const uinfer_test::TempDir dir;
+  const std::filesystem::path path = dir.path() / "vector.npy";
+  uinfer::write_npy_f32(path, CanonicalData(), {12});
+  EXPECT_EQ(uinfer::read_npy_f32(path).shape, (std::vector<int64_t>{12}));
+  EXPECT_NE(ReadBytes(path).find("'shape': (12,)"), std::string::npos);
+  EXPECT_THROW(uinfer::write_npy_f32(dir.path() / "no" / "dir.npy", CanonicalData(), {12}),
+               uinfer::Error);
 }

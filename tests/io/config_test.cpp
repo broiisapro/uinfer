@@ -170,3 +170,25 @@ TEST(Config, RejectsNonPositiveValue) {
   WriteConfig(negative, JsonConfig({{"rms_norm_eps", "-1e-6"}}));
   ExpectConfigError(negative, {"rms_norm_eps", "positive"});
 }
+
+TEST(Config, RejectsValuesOfTheWrongTypeOrSize) {
+  const uinfer_test::TempDir dir;
+  const std::filesystem::path path = dir.path() / "config.json";
+  const auto expect = [&](const char* key, const char* value, const char* message) {
+    SCOPED_TRACE(std::string(key) + " = " + value);
+    WriteConfig(path, JsonConfig({{key, value}}));
+    ExpectConfigError(path, {key, message});
+  };
+  // 2^32 + 512 would be 512 again in 32 bits.
+  expect("vocab_size", "4294967808", "too large");
+  expect("vocab_size", "18446744073709551615", "too large");
+  expect("vocab_size", "512.0", "must be an integer");
+  expect("rope_theta", "\"1e6\"", "must be a number");
+  expect("tie_word_embeddings", "1", "must be a boolean");
+  expect("use_sliding_window", "0", "must be a boolean");
+  // Fine as doubles, but infinite and zero in the f32 that is stored.
+  expect("rms_norm_eps", "1e300", "is out of range");
+  expect("rms_norm_eps", "1e-300", "is out of range");
+  WriteConfig(path, "{\"hidden_size\": ");
+  ExpectConfigError(path, {"malformed JSON"});
+}

@@ -45,6 +45,12 @@ struct LoadOptions {
   /// loads only from a `.uinfer` file, because they cannot be computed from the
   /// weights alone; Int4Rtn rounds to the nearest code at load time with
   /// quantize_rows_q4_rtn.
+  ///
+  /// The embedding of Int4 and Int4Rtn may be int8 instead (Q8Matrix, group 0).
+  /// It is then looked up and multiplied as in Int8, with gemv_q8 and gemm_q8 on
+  /// f32 activations, so the backend needs those kernels too. A `.uinfer` file
+  /// says which of the two it holds; Int4Rtn loaded from safetensors always
+  /// quantizes the embedding to int8, with quantize_rows_q8.
   enum class Quant { F32, Int8, Int8Dot, Int8G32, Int8G64, Int8G128, Bf16, Int4, Int4Rtn };
   Quant quant = Quant::F32;
   /// Worker threads; 0 means ThreadPool::default_threads().
@@ -141,17 +147,20 @@ struct LayerWeights {
 
 /// All weights of one Qwen2 model plus its config.
 ///
-/// Embedding / LM head: a row-major `[vocab, hidden]` matrix, stored like the
-/// linears in exactly one of `embed` (f32), `q_embed` (int8), `q4_embed` (int4)
-/// and `bf_embed` (bf16). When `config.tied_embeddings` is true the LM head
-/// reuses it, otherwise the loader maps the separate lm_head tensor into it.
+/// Embedding / LM head: a row-major `[vocab, hidden]` matrix in exactly one of
+/// `embed` (f32), `q_embed` (int8), `q4_embed` (int4) and `bf_embed` (bf16). It
+/// is stored like the linears, except that int4 linears may come with either
+/// `q4_embed` or `q_embed`. The LM head reuses it. A model with a separate
+/// output matrix (`config.tied_embeddings` false) would need two matrices, but
+/// there is room for one, so Qwen2Model throws Error for such a model.
 /// The embedding lookup copies (f32) or converts to f32 (the others) exactly
 /// one row.
 ///
 /// `quant` names the format; LoadOptions::Quant lists which members it fills.
 /// `is_q8` is true when the linears and the embedding are in the `q_*` members
-/// (every int8 format). `final_norm` is the last RMSNorm weight `[hidden]`,
-/// always f32; empty means that the model has no final norm.
+/// (every int8 format); it stays false for int4 linears, also with `q_embed`.
+/// `final_norm` is the last RMSNorm weight `[hidden]`, always f32; empty means
+/// that the model has no final norm.
 ///
 /// `has_output_layer` is false for a decoder loaded with
 /// LoadOptions::tensor_prefix. The embedding members then hold the input
@@ -224,6 +233,11 @@ class Qwen2Model {
   /// The model's architecture parameters.
   const ModelConfig& config() const;
 
+  /// The most positions one sequence can have on this model: `config().max_pos`,
+  /// and on the metal backend at most LoadOptions::max_seq, because the keys and
+  /// values on the device are allocated once for that many.
+  int max_positions() const;
+
   /// The kernel table selected at construction (never nullptr).
   const KernelTable& kernels() const;
 
@@ -231,7 +245,8 @@ class Qwen2Model {
   ThreadPool& pool();
 
   /// Runs the forward pass over `tokens[0..n-1]` (n >= 1) at positions
-  /// `[pos0, pos0 + n)` (0-based; pos0 >= 0, pos0 + n <= cache.max_seq()).
+  /// `[pos0, pos0 + n)` (0-based; pos0 >= 0, pos0 + n <= cache.max_seq(); on
+  /// the metal backend also <= max_positions()).
   ///
   /// For every layer: keys and values are written into `cache` at position
   /// `pos0 + i` before attention reads them, attention is causal over
@@ -244,9 +259,12 @@ class Qwen2Model {
   /// token, in token order). Values are pre-softmax f32 (the LM head output
   /// after the final RMSNorm); a sampler applies temperature/top-p itself.
   ///
-  /// The cache grows by n positions (cache.set_size(cache.size() + n)).
+  /// Afterwards `cache.size()` is `pos0 + n`. A `pos0` below the old size goes
+  /// back to that position: what followed it is dropped.
+  ///
   /// Throws Error on invalid `tokens` size, out-of-range positions, or a
-  /// short `logits` buffer.
+  /// short `logits` buffer. These are checked before anything is computed, and
+  /// the cache stays as it was.
   void forward(std::span<const int32_t> tokens, int pos0, KVCache& cache, std::span<float> logits,
                bool all_logits = false);
 
