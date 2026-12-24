@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "uinfer/config.h"
@@ -27,8 +29,9 @@ struct BlockTable {
 /// head in one block are contiguous: `k(b, l, h, 0)` points at
 /// `block_tokens * head_dim` floats.
 ///
-/// All memory is allocated by the constructor and pointers stay valid for the
-/// pool's lifetime. The contents of a freshly allocated block are unspecified.
+/// All memory is reserved by the constructor, but only touched when a block is
+/// first written, so an unused block costs address space and no memory. Pointers
+/// stay valid for the pool's lifetime. The contents of a freshly allocated block are unspecified.
 /// Not safe for concurrent use, except that different threads may read and
 /// write different positions through pointers they already have.
 class PagedKVPool {
@@ -67,16 +70,19 @@ class PagedKVPool {
   const ModelConfig& config() const;
 
  private:
+  /// Index of the first float of one position in `k_` and `v_`:
+  /// `(((block * n_layers + layer) * n_kv_heads + kv_head) * block_tokens + slot)
+  /// * head_dim`. Throws Error when an argument is out of range.
+  size_t index(int block, int layer, int kv_head, int slot) const;
+
   ModelConfig config_;
+  int n_blocks_ = 0;
   int block_tokens_ = 0;
-  /// Ids of the free blocks, used as a stack, and one flag per block that
-  /// catches a block being freed twice.
+  std::unique_ptr<float[]> k_, v_;
+  /// Free block ids, used as a stack, and one flag per block that catches a block
+  /// being freed twice.
   std::vector<int> free_;
-  std::vector<uint8_t> is_free_;
-  /// Element (b, l, h, s, d) lives at index
-  /// `(((b * n_layers + l) * n_kv_heads + h) * block_tokens + s) * head_dim + d`.
-  std::vector<float> k_;
-  std::vector<float> v_;
+  std::vector<uint8_t> in_use_;
 };
 
 }  // namespace uinfer
