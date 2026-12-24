@@ -294,42 +294,44 @@ Linear MakeLinear(const MatrixSlot& slot, Quant quant) {
   return linear;
 }
 
-LinearInput PrepareInput(const KernelTable& kernels, Quant quant, const float* x, int n, int cols,
-                         InputBuffer& buffer) {
-  LinearInput input;
-  input.x = x;
+LinearInput ReserveInput(Quant quant, const float* x, int n, int cols, InputBuffer& buffer) {
   if (quant != Quant::Int8Dot) {
-    return input;
+    return {.x = x};
   }
   buffer.xq.resize(Elements(n, cols));
   buffer.scales.resize(static_cast<size_t>(n));
-  for (int i = 0; i < n; ++i) {
-    const size_t offset = Elements(i, cols);
-    kernels.quantize_act_q8(x + offset, cols, buffer.xq.data() + offset,
-                            &buffer.scales[static_cast<size_t>(i)]);
-  }
-  input.xq = buffer.xq.data();
-  input.scales = buffer.scales.data();
-  return input;
+  return {.x = x, .xq = buffer.xq.data(), .scales = buffer.scales.data()};
 }
 
-LinearInput PrepareNormalizedInput(const KernelTable& kernels, Quant quant, const float* x,
-                                   const float* norm, float eps, int n, int cols, float* xn,
-                                   InputBuffer& buffer) {
-  if (quant != Quant::Int8Dot || kernels.rmsnorm_quant_q8 == nullptr) {
-    for (int i = 0; i < n; ++i) {
-      kernels.rmsnorm(x + Elements(i, cols), norm, xn + Elements(i, cols), cols, eps);
-    }
-    return PrepareInput(kernels, quant, xn, n, cols, buffer);
+void PrepareRow(const KernelTable& kernels, Quant quant, const float* x, int row, int cols,
+                InputBuffer& buffer) {
+  if (quant == Quant::Int8Dot) {
+    const size_t offset = Elements(row, cols);
+    kernels.quantize_act_q8(x + offset, cols, buffer.xq.data() + offset,
+                            &buffer.scales[static_cast<size_t>(row)]);
   }
-  buffer.xq.resize(Elements(n, cols));
-  buffer.scales.resize(static_cast<size_t>(n));
-  for (int i = 0; i < n; ++i) {
-    kernels.rmsnorm_quant_q8(x + Elements(i, cols), norm, eps, cols,
-                             buffer.xq.data() + Elements(i, cols),
-                             &buffer.scales[static_cast<size_t>(i)]);
+}
+
+void PrepareNormalizedRow(const KernelTable& kernels, Quant quant, const float* x,
+                          const float* norm, float eps, int row, int cols, float* xn,
+                          InputBuffer& buffer) {
+  const size_t offset = Elements(row, cols);
+  if (quant == Quant::Int8Dot && kernels.rmsnorm_quant_q8 != nullptr) {
+    kernels.rmsnorm_quant_q8(x + offset, norm, eps, cols, buffer.xq.data() + offset,
+                             &buffer.scales[static_cast<size_t>(row)]);
+    return;
   }
-  return {.x = nullptr, .xq = buffer.xq.data(), .scales = buffer.scales.data()};
+  kernels.rmsnorm(x + offset, norm, xn + offset, cols, eps);
+  PrepareRow(kernels, quant, xn, row, cols, buffer);
+}
+
+LinearInput PrepareInput(const KernelTable& kernels, Quant quant, const float* x, int n, int cols,
+                         InputBuffer& buffer) {
+  const LinearInput input = ReserveInput(quant, x, n, cols, buffer);
+  for (int row = 0; row < n; ++row) {
+    PrepareRow(kernels, quant, x, row, cols, buffer);
+  }
+  return input;
 }
 
 void Multiply(const KernelTable& kernels, const Linear& w, const LinearInput& input,

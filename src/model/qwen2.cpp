@@ -254,12 +254,33 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens,
   const int qkv_dim = q_dim + 2 * kv_dim;
   const int64_t n64 = n;
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-  const auto prepare = [&](const float* x, int rows, int cols) {
-    return PrepareInput(kernels, state.weights.quant, x, rows, cols, state.input);
+  // Rows do not depend on each other between the matrices, so they are shared
+  // out to the threads. Everything a row needs is done in as few rounds as
+  // possible, because every round wakes the threads.
+  const auto for_rows = [&](auto&& work) {
+    if (n == 1) {
+      work(0);
+      return;
+    }
+    state.pool.parallel_for(0, n, 1, [&](int64_t begin, int64_t end) {
+      for (int64_t i = begin; i < end; ++i) {
+        work(static_cast<int>(i));
+      }
+    });
   };
-  const auto normalize = [&](const std::vector<float>& norm) {
-    return PrepareNormalizedInput(kernels, state.weights.quant, state.x.data(), norm.data(),
-                                  config.rms_eps, n, hidden, state.xn.data(), state.input);
+  const auto reserve = [&](const float* x, int cols) {
+    return ReserveInput(state.weights.quant, x, n, cols, state.input);
+  };
+  const auto prepare_row = [&](const float* x, int row, int cols) {
+    PrepareRow(kernels, state.weights.quant, x, row, cols, state.input);
+  };
+  const auto normalize_row = [&](const std::vector<float>& norm, int row) {
+    PrepareNormalizedRow(kernels, state.weights.quant, state.x.data(), norm.data(), config.rms_eps,
+                         row, hidden, state.xn.data(), state.input);
+  };
+  const auto add_to_x = [&](const std::vector<float>& y, int row) {
+    const int64_t offset = static_cast<int64_t>(row) * hidden;
+    kernels.axpy(1.0f, y.data() + offset, state.x.data() + offset, hidden);
   };
   const auto multiply = [&](const Linear& w, const LinearInput& input, const float* bias,
                             float* y) { Multiply(kernels, w, input, bias, y, n, state.pool); };
@@ -290,9 +311,11 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens,
     const LayerWeights& lw = state.weights.layers[static_cast<size_t>(layer)];
     const LayerLinears& linears = state.linears[static_cast<size_t>(layer)];
 
-    multiply(linears.qkv, normalize(lw.attn_norm), linears.qkv_bias.data(), state.qkv.data());
+    LinearInput input = reserve(state.xn.data(), hidden);
+    for_rows([&](int i) { normalize_row(lw.attn_norm, i); });
+    multiply(linears.qkv, input, linears.qkv_bias.data(), state.qkv.data());
 
-    for (int i = 0; i < n; ++i) {
+    for_rows([&](int i) {
       const auto& [pos, kv] = places[static_cast<size_t>(i)];
       float* q_row = state.qkv.data() + static_cast<int64_t>(i) * qkv_dim;
       float* k_row = q_row + q_dim;
@@ -305,7 +328,7 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens,
         std::copy(k_row + h * head_dim, k_row + (h + 1) * head_dim, kv.k(layer, h, pos));
         std::copy(v_row + h * head_dim, v_row + (h + 1) * head_dim, kv.v(layer, h, pos));
       }
-    }
+    });
 
     const auto attend_head = [&](int h, int i) {
       const auto& [last, kv] = places[static_cast<size_t>(i)];
@@ -345,22 +368,29 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens,
       }
     });
 
-    multiply(linears.wo, prepare(state.attn.data(), n, q_dim), nullptr, state.proj.data());
-    for (int i = 0; i < n; ++i) {
-      kernels.axpy(1.0f, state.proj.data() + static_cast<int64_t>(i) * hidden,
-                   state.x.data() + static_cast<int64_t>(i) * hidden, hidden);
+    input = reserve(state.attn.data(), q_dim);
+    if (input.xq != nullptr) {
+      for_rows([&](int i) { prepare_row(state.attn.data(), i, q_dim); });
     }
+    multiply(linears.wo, input, nullptr, state.proj.data());
 
-    multiply(linears.gate_up, normalize(lw.mlp_norm), nullptr, state.gate_up.data());
-    for (int i = 0; i < n; ++i) {
+    input = reserve(state.xn.data(), hidden);
+    for_rows([&](int i) {
+      add_to_x(state.proj, i);
+      normalize_row(lw.mlp_norm, i);
+    });
+    multiply(linears.gate_up, input, nullptr, state.gate_up.data());
+
+    input = reserve(state.act.data(), intermediate);
+    for_rows([&](int i) {
       const float* gate = state.gate_up.data() + static_cast<int64_t>(i) * 2 * intermediate;
       kernels.silu_mul(gate, gate + intermediate,
                        state.act.data() + static_cast<int64_t>(i) * intermediate, intermediate);
-    }
-    multiply(linears.down, prepare(state.act.data(), n, intermediate), nullptr, state.mlp.data());
+      prepare_row(state.act.data(), i, intermediate);
+    });
+    multiply(linears.down, input, nullptr, state.mlp.data());
     for (int i = 0; i < n; ++i) {
-      kernels.axpy(1.0f, state.mlp.data() + static_cast<int64_t>(i) * hidden,
-                   state.x.data() + static_cast<int64_t>(i) * hidden, hidden);
+      add_to_x(state.mlp, i);
     }
 
     if (hidden_states != nullptr && layer < config.n_layers - 1) {
@@ -378,11 +408,14 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens,
   }
 
   if (all_logits) {
-    multiply(state.embed, prepare(state.xn.data(), n, hidden), nullptr, logits.data());
+    multiply(state.embed,
+             PrepareInput(kernels, state.weights.quant, state.xn.data(), n, hidden, state.input),
+             nullptr, logits.data());
   } else {
     const float* last_hidden = state.xn.data() + static_cast<int64_t>(n - 1) * hidden;
-    Multiply(kernels, state.embed, prepare(last_hidden, 1, hidden), nullptr, logits.data(), 1,
-             state.pool);
+    Multiply(kernels, state.embed,
+             PrepareInput(kernels, state.weights.quant, last_hidden, 1, hidden, state.input),
+             nullptr, logits.data(), 1, state.pool);
   }
 }
 
