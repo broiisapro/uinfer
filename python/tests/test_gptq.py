@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
+import shutil
+import struct
 import weakref
 from pathlib import Path
 
@@ -12,12 +15,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
+from tokenizers import Regex, Tokenizer, models, pre_tokenizers
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from uinfer_validate import gptq
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXCERPT = REPO_ROOT / "tests" / "fixtures" / "wikitext2_test_excerpt.txt"
+TINY_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "tiny-qwen2"
 
 
 def random_weight(rows: int, cols: int, seed: int) -> torch.Tensor:
@@ -586,3 +591,237 @@ def test_an_mps_weight_gives_the_same_codes_as_a_cpu_weight():
     on_mps = gptq.quantize_gptq(weight.to("mps"), hessian, 32)
     assert torch.equal(on_cpu.codes, on_mps.codes)
     assert torch.equal(on_cpu.scales, on_mps.scales)
+
+
+# The .uinfer file, read back by a parser written from the format description.
+
+CONFIG_KEYS = {
+    "hidden_size",
+    "intermediate_size",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "vocab_size",
+    "max_position_embeddings",
+    "rms_norm_eps",
+    "rope_theta",
+    "tie_word_embeddings",
+}
+ENTRY_KEYS = {
+    "name",
+    "kind",
+    "shape",
+    "group",
+    "data_offset",
+    "data_bytes",
+    "scale_offset",
+    "scale_bytes",
+}
+
+
+def parse_uinfer(raw: bytes) -> tuple[dict, dict[str, np.ndarray]]:
+    """Check every layout rule and return the header and the float32 tensors."""
+    assert raw[:4] == b"UINF"
+    version, header_bytes = struct.unpack_from("<II", raw, 4)
+    assert version == 1
+    header = json.loads(raw[12 : 12 + header_bytes].decode("utf-8"))
+    base = 12 + header_bytes
+    while base % 64 != 0:
+        assert raw[base] == 0, "header padding"
+        base += 1
+
+    end = base  # end of the previous block
+    tensors = {}
+
+    def block(offset: int, size: int) -> bytes:
+        nonlocal end
+        assert offset % 64 == 0
+        start = base + offset
+        assert 0 <= start - end < 64, "blocks follow each other"
+        assert raw[end:start] == bytes(start - end), "gap"
+        end = start + size
+        assert end <= len(raw)
+        return raw[start:end]
+
+    for entry in header["tensors"]:
+        assert set(entry) == ENTRY_KEYS
+        assert entry["name"] not in tensors
+        data = block(entry["data_offset"], entry["data_bytes"])
+        shape = entry["shape"]
+        if entry["kind"] == "f32":
+            assert (entry["group"], entry["scale_offset"], entry["scale_bytes"]) == (0, 0, 0)
+            assert len(data) == 4 * int(np.prod(shape))
+            values = np.frombuffer(data, "<f4").reshape(shape)
+        else:
+            assert entry["kind"] == "q4_group"
+            (rows, cols), group = shape, entry["group"]
+            assert group in (32, 64, 128) and cols % group == 0
+            assert len(data) == rows * (cols // 2)
+            assert entry["scale_bytes"] == 2 * rows * (cols // group)
+            scale = np.frombuffer(block(entry["scale_offset"], entry["scale_bytes"]), "<f2")
+            r, j = np.indices((rows, cols))
+            byte = np.frombuffer(data, np.uint8)[r * (cols // 2) + j // 2]
+            half = np.where(j % 2 == 0, byte % 16, byte // 16).astype(np.float32)
+            values = (half - 8) * scale[r * (cols // group) + j // group].astype(np.float32)
+        tensors[entry["name"]] = values
+    assert end == len(raw), "the file ends with the last block"
+    return header, tensors
+
+
+def tiny_config() -> dict:
+    return json.loads((TINY_FIXTURE / "config.json").read_text(encoding="utf-8"))
+
+
+def test_uinfer_file_bytes_by_hand(tmp_path):
+    # Three rows of 64 columns: scales 1, 2 / 4, 8 / 0, 16, in that order.
+    codes = torch.zeros(3, 64, dtype=torch.int8)
+    codes[0, 0], codes[0, 1], codes[2, 63] = -8, 7, 1
+    scales = torch.tensor([[1.0, 2.0], [4.0, 8.0], [0.0, 16.0]], dtype=torch.float16)
+    tensors = {
+        "a": torch.arange(5, dtype=torch.float32),
+        "b": gptq.Q4Matrix(codes, scales, 32),
+        "c": torch.ones(1),
+    }
+    out = tmp_path / "m.uinfer"
+    gptq.write_uinfer(out, tiny_config(), "int4", tensors)
+    raw = out.read_bytes()
+    header, values = parse_uinfer(raw)
+
+    base = len(raw) - 260
+    assert base % 64 == 0
+    a, b, c = header["tensors"]
+    assert (a["data_offset"], a["data_bytes"]) == (0, 20)
+    assert (b["data_offset"], b["data_bytes"]) == (64, 96)
+    assert (b["scale_offset"], b["scale_bytes"]) == (192, 12)
+    assert (c["data_offset"], c["data_bytes"]) == (256, 4)
+    assert raw[base + 64 : base + 66] == b"\xf0\x88"
+    assert raw[base + 159] == 0x98
+    assert struct.unpack_from("<6e", raw, base + 192) == (1.0, 2.0, 4.0, 8.0, 0.0, 16.0)
+    assert np.array_equal(values["b"], tensors["b"].dequantize().numpy())
+    assert header["quant"] == "int4"
+    assert header["config"] == {key: tiny_config()[key] for key in CONFIG_KEYS}
+
+
+def test_uinfer_writer_rejects_what_the_format_cannot_hold(tmp_path):
+    out = tmp_path / "m.uinfer"
+    q32 = gptq.quantize_rtn(random_weight(2, 64, seed=22), 32)
+    q64 = gptq.quantize_rtn(random_weight(2, 64, seed=22), 64)
+    with pytest.raises(ValueError, match="same group"):
+        gptq.write_uinfer(out, tiny_config(), "int4", {"a": q32, "b": q64})
+    with pytest.raises(ValueError, match="quant"):
+        gptq.write_uinfer(out, tiny_config(), "int8", {"a": q32})
+    with pytest.raises(ValueError, match="float32"):
+        gptq.write_uinfer(out, tiny_config(), "int4", {"a": q32, "b": torch.ones(2).double()})
+    config = tiny_config()
+    del config["rope_theta"]
+    with pytest.raises(ValueError, match="rope_theta"):
+        gptq.write_uinfer(out, config, "int4", {"a": q32})
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_failed_write_leaves_the_old_file(tmp_path, monkeypatch):
+    out = tmp_path / "m.uinfer"
+    out.write_bytes(b"old")
+
+    def fail(_codes):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gptq, "pack_int4", fail)
+    matrix = gptq.quantize_rtn(random_weight(2, 64, seed=23), 32)
+    with pytest.raises(OSError, match="disk full"):
+        gptq.write_uinfer(out, tiny_config(), "int4", {"n": torch.ones(3), "a": matrix})
+    assert out.read_bytes() == b"old"
+    assert list(tmp_path.iterdir()) == [out]
+
+
+# The command line.
+
+
+@pytest.fixture
+def model_dir(tmp_path, monkeypatch):
+    """The committed tiny model with a one-letter-per-token tokenizer."""
+    directory = tmp_path / "tiny"
+    directory.mkdir()
+    for name in ("config.json", "model.safetensors"):
+        shutil.copy(TINY_FIXTURE / name, directory / name)
+    vocab = {chr(97 + i): i for i in range(26)}
+    tokenizer = Tokenizer(models.WordLevel({**vocab, "?": 26}, unk_token="?"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Split(Regex("."), "isolated")
+    tokenizer.save(str(directory / "tokenizer.json"))
+    # The tiny model is not pinned in models.lock.
+    monkeypatch.setattr(gptq, "verify_model", lambda _dir: {"repo": "tiny", "revision": "test"})
+    yield directory
+    torch.use_deterministic_algorithms(False)
+
+
+def arguments(model_dir: Path, calib_file: Path, out: Path, overrides: dict) -> list[str]:
+    options = {
+        "model": model_dir,
+        "calib": "wikitext2-train",
+        "calib-file": calib_file,
+        "nsamples": 8,
+        "seqlen": 32,
+        "group": 64,
+        "out": out,
+        **overrides,
+    }
+    return [part for key, value in options.items() for part in (f"--{key}", str(value))]
+
+
+def test_main_writes_the_whole_model(model_dir, tmp_path, capsys):
+    calib = tmp_path / "train.txt"
+    calib.write_text(train_like_text())
+    out = tmp_path / "model-int4.uinfer"
+    threads = torch.get_num_threads()
+    assert gptq.main(arguments(model_dir, calib, out, {})) == 0
+    torch.set_num_threads(threads)
+    assert str(out) in capsys.readouterr().out
+
+    header, tensors = parse_uinfer(out.read_bytes())
+    assert header["quant"] == "int4"
+    assert set(header["config"]) == CONFIG_KEYS
+    originals = {path.stem: np.load(path) for path in (TINY_FIXTURE / "npy").glob("*.npy")}
+    assert set(tensors) == set(originals)
+    for entry in header["tensors"]:
+        name, original = entry["name"], originals[entry["name"]]
+        if original.ndim == 1:
+            assert entry["kind"] == "f32"
+            assert np.array_equal(tensors[name], original)
+        else:
+            assert (entry["kind"], entry["group"]) == ("q4_group", 64)
+            assert tensors[name].shape == original.shape
+            assert np.linalg.norm(tensors[name] - original) < 0.5 * np.linalg.norm(original)
+
+
+def test_main_exits_2_before_loading_the_model(model_dir, tmp_path, monkeypatch, capsys):
+    def must_not_run(*_args, **_kwargs):
+        raise AssertionError("the model was touched before the arguments were checked")
+
+    monkeypatch.setattr(gptq, "verify_model", must_not_run)
+    calib = tmp_path / "train.txt"
+    calib.write_text(train_like_text())
+    refused = tmp_path / "wiki.test.raw"
+    refused.write_text(train_like_text())
+    out = tmp_path / "m.uinfer"
+    no_tokenizer = tmp_path / "no-tokenizer"
+    shutil.copytree(model_dir, no_tokenizer)
+    (no_tokenizer / "tokenizer.json").unlink()
+    cases = [
+        ({"model": tmp_path / "absent"}, "config.json"),
+        ({"model": no_tokenizer}, "tokenizer.json"),
+        ({"calib-file": tmp_path / "absent.txt"}, "absent.txt"),
+        ({"calib-file": refused}, "test split"),
+        ({"calib": "wikitext2-test"}, "invalid choice"),
+        ({"out": tmp_path / "absent" / "m.uinfer"}, "folder"),
+        ({"group": 48}, "invalid choice"),
+        ({"group": 128}, "128"),  # the tiny model has 64 columns
+        ({"nsamples": 0}, "positive"),
+        ({"seqlen": 513}, "512"),
+        ({"nsamples": 100000}, "tokens"),
+    ]
+    for overrides, message in cases:
+        with pytest.raises(SystemExit) as stopped:
+            gptq.main(arguments(model_dir, calib, out, overrides))
+        assert stopped.value.code == 2, overrides
+        assert message in capsys.readouterr().err, overrides
+    assert not out.exists()

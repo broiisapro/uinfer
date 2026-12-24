@@ -9,19 +9,41 @@ This is the producer side of FR-3.1. The numbers match the engine's int4 matrix:
 - Rounding is half away from zero, like ``std::round`` in ``src/quant/int8.cpp``.
 - Two codes share a byte. The low half holds the even column, and a half-byte
   ``n`` means ``n - 8``.
+
+The seven linears of every decoder layer are calibrated on random windows of the
+WikiText-2 train split; the test split, on which perplexity is measured, is
+refused. The embedding has no calibration step and is rounded to nearest, and it
+is also the LM head of the tied Qwen2.5 models. Norms and biases stay float32.
+
+The result is a ``.uinfer`` file (``include/uinfer/format.h``) that the engine
+loads without conversion. Usage errors and missing files exit with status 2
+before the model is loaded. Run only one real-model process at a time.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
+import os
 import re
-from collections.abc import Callable
+import struct
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from uinfer_validate.golden_logits import LOCK_PATH, REPO_ROOT, sha256_file
+from uinfer_validate.golden_logits import (
+    DEFAULT_THREADS,
+    LOCK_PATH,
+    REPO_ROOT,
+    assert_environment,
+    peak_rss_bytes,
+    sha256_file,
+    verify_model,
+)
 from uinfer_validate.make_wikitext_excerpt import DATASET_REPO, joined_text, read_lock
 
 EXCERPT_PATH = REPO_ROOT / "tests" / "fixtures" / "wikitext2_test_excerpt.txt"
@@ -30,6 +52,24 @@ GROUP_SIZES = (32, 64, 128)
 CODE_MIN = -8
 CODE_MAX = 7
 PERCDAMP = 0.01
+
+UINFER_MAGIC = b"UINF"
+UINFER_VERSION = 1
+UINFER_ALIGNMENT = 64
+INT4_QUANT_NAMES = ("int4", "int4-rtn")
+# The keys ModelConfig::from_json requires.
+CONFIG_KEYS = (
+    "hidden_size",
+    "intermediate_size",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "vocab_size",
+    "max_position_embeddings",
+    "rms_norm_eps",
+    "rope_theta",
+    "tie_word_embeddings",
+)
 
 # "test" as a word of a file name: wiki.test.raw, test-00000-of-00001.parquet.
 _TEST_NAME_RE = re.compile(r"(?<![a-z])test(?![a-z])", re.IGNORECASE)
@@ -415,3 +455,211 @@ def quantize_model(
         for i, kwargs in enumerate(keywords):
             hidden_states[i] = layer(hidden_states[i], **kwargs)
     return QuantizedModel(matrices, errors)
+
+
+def file_tensors(model, matrices: Mapping[str, Q4Matrix]) -> dict[str, Q4Matrix | torch.Tensor]:
+    """Every tensor the engine needs: int4 matrices, float32 norms and biases.
+
+    The engine keeps one matrix for the token vectors and the LM head, so either
+    the embedding or a separate head is left out; ``matrices`` has the other one.
+    """
+    embeddings = {"model.embed_tokens.weight", "lm_head.weight"}
+    return {
+        name: matrices.get(name, tensor)
+        for name, tensor in model.state_dict().items()
+        if name in matrices or name not in embeddings
+    }
+
+
+def _align(offset: int) -> int:
+    return -(-offset // UINFER_ALIGNMENT) * UINFER_ALIGNMENT
+
+
+def _tensor_entries(tensors: Mapping[str, Q4Matrix | torch.Tensor]) -> list[dict]:
+    """The header's tensor table, with every block placed after the one before."""
+    entries = []
+    end = 0
+    for name, tensor in tensors.items():
+        if isinstance(tensor, Q4Matrix):
+            rows, cols = tensor.codes.shape
+            kind, shape, group = "q4_group", [rows, cols], tensor.group
+            data_bytes, scale_bytes = rows * (cols // 2), 2 * rows * (cols // group)
+        elif tensor.dtype == torch.float32:
+            kind, shape, group = "f32", list(tensor.shape), 0
+            data_bytes, scale_bytes = 4 * tensor.numel(), 0
+        else:
+            raise ValueError(f"{name} must be float32 or int4, got {tensor.dtype}")
+        data_offset = _align(end)
+        end = data_offset + data_bytes
+        scale_offset = 0
+        if scale_bytes:
+            scale_offset = _align(end)
+            end = scale_offset + scale_bytes
+        entries.append(
+            {
+                "name": name,
+                "kind": kind,
+                "shape": shape,
+                "group": group,
+                "data_offset": data_offset,
+                "data_bytes": data_bytes,
+                "scale_offset": scale_offset,
+                "scale_bytes": scale_bytes,
+            }
+        )
+    return entries
+
+
+def write_uinfer(
+    out: Path, config: Mapping, quant: str, tensors: Mapping[str, Q4Matrix | torch.Tensor]
+) -> None:
+    """Write int4 matrices and float32 tensors as a version 1 ``.uinfer`` file.
+
+    ``config`` is the model's ``config.json``; only the keys the engine requires
+    are kept. Tensors are packed and written one at a time, so at most one is
+    copied in memory. The file gets a temporary name in the same folder and is
+    then renamed: after an error, ``out`` is what it was before.
+    """
+    if quant not in INT4_QUANT_NAMES:
+        raise ValueError(f"quant must be one of {INT4_QUANT_NAMES}, got {quant!r}")
+    missing = [key for key in CONFIG_KEYS if key not in config]
+    if missing:
+        raise ValueError(f"the model config lacks {', '.join(missing)}")
+    if len({tensor.group for tensor in tensors.values() if isinstance(tensor, Q4Matrix)}) > 1:
+        raise ValueError("all int4 matrices in one file must have the same group")
+
+    header = {
+        "config": {key: config[key] for key in CONFIG_KEYS},
+        "quant": quant,
+        "tensors": _tensor_entries(tensors),
+    }
+    encoded = json.dumps(header).encode("utf-8")
+    prefix = UINFER_MAGIC + struct.pack("<II", UINFER_VERSION, len(encoded)) + encoded
+
+    temporary = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    try:
+        with temporary.open("xb") as handle:
+
+            def write_block(block: np.ndarray) -> None:
+                # The data section starts at a multiple of the alignment, so
+                # aligning the file position aligns the offset within it too.
+                position = handle.tell()
+                handle.write(bytes(_align(position) - position))
+                handle.write(np.ascontiguousarray(block))
+
+            handle.write(prefix)
+            for tensor in tensors.values():
+                if isinstance(tensor, Q4Matrix):
+                    write_block(pack_int4(tensor.codes).numpy())
+                    write_block(tensor.scales.numpy().astype("<f2", copy=False))
+                else:
+                    write_block(tensor.detach().cpu().numpy().astype("<f4", copy=False))
+        temporary.replace(out)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--model", type=Path, required=True, help="model directory (pinned revision)")
+    parser.add_argument("--calib", choices=("wikitext2-train",), default="wikitext2-train", help="calibration text (default: %(default)s)")
+    parser.add_argument("--calib-file", type=Path, required=True, help="local WikiText-2 raw train split, .parquet or UTF-8 text; nothing is downloaded")
+    parser.add_argument("--nsamples", type=int, default=128, help="calibration windows (default: %(default)s)")
+    parser.add_argument("--seqlen", type=int, default=512, help="tokens per window (default: %(default)s)")
+    parser.add_argument("--group", type=int, choices=GROUP_SIZES, default=128, help="columns per scale (default: %(default)s)")
+    parser.add_argument("--seed", type=int, default=0, help="seed of the window positions (default: %(default)s)")
+    parser.add_argument("--device", choices=("cpu", "mps"), default="cpu", help="device of the forward passes (default: %(default)s)")
+    parser.add_argument("--threads", type=int, default=DEFAULT_THREADS, help="torch intra-op threads (default: %(default)s)")
+    parser.add_argument("--out", type=Path, required=True, help="output .uinfer file")
+    return parser
+
+
+def check_arguments(args: argparse.Namespace) -> dict:
+    """Raise ValueError for anything that would fail later; return the config."""
+    for name in ("config.json", "tokenizer.json", "model.safetensors"):
+        if not (args.model / name).is_file():
+            raise ValueError(f"{args.model / name} is missing")
+    if not args.calib_file.is_file():
+        raise ValueError(f"calibration file not found: {args.calib_file}")
+    if not args.out.absolute().parent.is_dir():
+        raise ValueError(f"output folder not found: {args.out.absolute().parent}")
+    if args.out.is_dir():
+        raise ValueError(f"--out is a folder: {args.out}")
+    for name in ("nsamples", "seqlen", "threads"):
+        if getattr(args, name) <= 0:
+            raise ValueError(f"--{name} must be positive")
+    if args.seed < 0:
+        raise ValueError("--seed must not be negative")
+    if args.device == "mps" and not torch.backends.mps.is_available():
+        raise ValueError("--device mps: MPS is not available on this machine")
+
+    config = json.loads((args.model / "config.json").read_text(encoding="utf-8"))
+    missing = [key for key in CONFIG_KEYS if key not in config]
+    if missing:
+        raise ValueError(f"config.json lacks {', '.join(missing)}")
+    for key in ("hidden_size", "intermediate_size"):
+        if config[key] % args.group != 0:
+            raise ValueError(f"{key} {config[key]} does not divide into groups of {args.group}")
+    if args.seqlen > config["max_position_embeddings"]:
+        raise ValueError(
+            f"--seqlen {args.seqlen} exceeds the model's {config['max_position_embeddings']} positions"
+        )
+    return config
+
+
+def main(argv: list[str] | None = None) -> int:
+    from tokenizers import Tokenizer
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    start = time.time()
+    try:
+        config = check_arguments(args)
+        text = read_calibration_text(args.calib_file)
+        tokenizer = Tokenizer.from_file(str(args.model / "tokenizer.json"))
+        ids = sample_sequences(
+            text,
+            lambda value: tokenizer.encode(value, add_special_tokens=False).ids,
+            args.nsamples,
+            args.seqlen,
+            args.seed,
+        )
+    except ValueError as error:
+        parser.error(str(error))
+
+    assert_environment()
+    identity = verify_model(args.model)
+    print(
+        f"gptq: {identity['repo']}@{identity['revision']}, {args.nsamples} windows of "
+        f"{args.seqlen} tokens from {args.calib_file} (sha256 {sha256_file(args.calib_file)})"
+    )
+
+    torch.use_deterministic_algorithms(True)
+    torch.set_num_threads(args.threads)
+
+    from transformers.models.qwen2.modeling_qwen2 import Qwen2ForCausalLM
+
+    model = Qwen2ForCausalLM.from_pretrained(
+        args.model, dtype=torch.float32, attn_implementation="eager"
+    )
+    model.eval().to(args.device)
+
+    result = quantize_model(
+        model, ids, args.group, log=lambda line: print(f"gptq: {line}", flush=True)
+    )
+    write_uinfer(args.out, config, "int4", file_tensors(model, result.matrices))
+
+    ratios = [calibrated / rounded for calibrated, rounded in result.errors.values() if rounded > 0]
+    print(
+        f"gptq: wrote {args.out} ({args.out.stat().st_size} bytes); output error against "
+        f"round-to-nearest: median {np.median(ratios):.4f}, worst {max(ratios):.4f}"
+    )
+    print(
+        f"gptq: torch {torch.__version__} device={args.device} threads={torch.get_num_threads()} "
+        f"wall={time.time() - start:.1f}s peak_rss={peak_rss_bytes() / (1 << 20):.0f}MB"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
