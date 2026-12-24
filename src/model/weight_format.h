@@ -18,6 +18,10 @@ bool SupportsQuant(const KernelTable& table, LoadOptions::Quant quant);
 /// unless SupportsQuant().
 void RequireQuant(const KernelTable& table, LoadOptions::Quant quant);
 
+/// Whether two formats store weights the same way. Int8 and Int8Dot do; they
+/// differ only in the kernels.
+bool SameStorage(LoadOptions::Quant a, LoadOptions::Quant b);
+
 /// Whether `path` is a regular file that starts with the `.uinfer` magic.
 bool IsUinferFile(const std::filesystem::path& path);
 

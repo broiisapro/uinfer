@@ -16,13 +16,12 @@
 #include <uinfer/format.h>
 #include <uinfer/safetensors.h>
 
+#include "weight_matrix.h"
+
 namespace uinfer::detail {
 namespace {
 
 using Quant = LoadOptions::Quant;
-
-// Formats the forward pass and the loader handle so far.
-bool ModelRuns(Quant quant) { return quant == Quant::F32 || quant == Quant::Int8; }
 
 bool HasKernels(const KernelTable& table, Quant quant) {
   switch (quant) {
@@ -46,12 +45,6 @@ bool HasKernels(const KernelTable& table, Quant quant) {
   return false;
 }
 
-// Int8 and Int8Dot differ only in the kernels, not in how weights are stored.
-bool SameStorage(Quant a, Quant b) {
-  const auto storage = [](Quant quant) { return quant == Quant::Int8Dot ? Quant::Int8 : quant; };
-  return storage(a) == storage(b);
-}
-
 }  // namespace
 
 const std::vector<Quant>& AllQuants() {
@@ -61,9 +54,7 @@ const std::vector<Quant>& AllQuants() {
   return quants;
 }
 
-bool SupportsQuant(const KernelTable& table, Quant quant) {
-  return ModelRuns(quant) && HasKernels(table, quant);
-}
+bool SupportsQuant(const KernelTable& table, Quant quant) { return HasKernels(table, quant); }
 
 void RequireQuant(const KernelTable& table, Quant quant) {
   if (SupportsQuant(table, quant)) {
@@ -79,6 +70,11 @@ void RequireQuant(const KernelTable& table, Quant quant) {
   throw Error(std::string("Qwen2Model: ") + quant_name(quant) +
               " weights are not supported on backend " + table.name +
               " in this build; it supports " + supported);
+}
+
+bool SameStorage(Quant a, Quant b) {
+  const auto storage = [](Quant quant) { return quant == Quant::Int8Dot ? Quant::Int8 : quant; };
+  return storage(a) == storage(b);
 }
 
 bool IsUinferFile(const std::filesystem::path& path) {
@@ -159,15 +155,9 @@ Weights LoadWeights(const std::filesystem::path& model, Quant quant) {
     weights.quant = quant;
     return weights;
   }
-  if (!ModelRuns(quant) && quant != Quant::Int8Dot) {
-    throw Error(std::string("converting safetensors weights to ") + quant_name(quant) +
-                " is not supported in this build");
-  }
   const ModelConfig config = ModelConfig::from_json(model / "config.json");
   const SafetensorsFile file = SafetensorsFile::open(model / "model.safetensors");
-  Weights weights = Weights::from_safetensors(file, config, quant != Quant::F32);
-  weights.quant = quant;
-  return weights;
+  return WeightsFromSafetensors(file, config, quant);
 }
 
 }  // namespace uinfer::detail
