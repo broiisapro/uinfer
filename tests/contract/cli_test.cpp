@@ -208,7 +208,8 @@ TEST(Cli, UnknownCommand) {
 
 TEST(Cli, HelpIsPerCommand) {
   const TempDir dir;
-  for (const std::string command : {"run", "chat", "bench", "dump-logits", "ppl", "info"}) {
+  for (const std::string command :
+       {"run", "chat", "bench", "dump-logits", "ppl", "info", "convert"}) {
     EXPECT_EQ(RunWithOutput(command + " --help", dir.path() / "out", dir.path() / "err"), 0)
         << command;
     EXPECT_NE(ReadAll(dir.path() / "out").find("Usage: uinfer " + command), std::string::npos)
@@ -227,6 +228,9 @@ TEST(Cli, UnknownFlagsAndBadValuesExitTwo) {
       "run --model " + tiny + " --ids 1 --backend gpu",
       "run --model " + tiny + " --ids 1 --quant q4",
       "run --model " + tiny + " --ids 1 --threads -1",
+      "run --model " + tiny + " --ids 1 --threads-e -1",
+      "run --model " + tiny + " --ids 1 --threads-e many",
+      "run --model " + tiny + " --ids 1 --threads-e 2 --schedule guided",
       "dump-logits --model " + tiny + " --ids 1,x --out " + (dir.path() / "x.npy").string(),
       "dump-logits --model " + tiny + " --ids 1 --out " + (dir.path() / "x.npy").string() +
           " --max-seq 0",
@@ -234,6 +238,11 @@ TEST(Cli, UnknownFlagsAndBadValuesExitTwo) {
       "ppl --model " + tiny,
       "ppl --model " + tiny + " --file " + (dir.path() / "x.txt").string() + " --ids 1",
       "info --json --backend ref",
+      "convert --model " + tiny + " --quant int8",
+      "convert --quant int8 --out " + (dir.path() / "x.uinfer").string(),
+      "convert --model " + tiny + " --out " + (dir.path() / "x.uinfer").string(),
+      "convert --model " + tiny + " --quant q4 --out " + (dir.path() / "x.uinfer").string(),
+      "run --model " + tiny + " --ids 1 --backend accelerate --quant bf16",
   };
   for (const std::string& arguments : bad) {
     const int code = RunWithOutput(arguments, dir.path() / "out", dir.path() / "err");
@@ -476,6 +485,92 @@ TEST(Cli, RunPromptStreamsText) {
       << ReadAll(dir.path() / "stderr");
 }
 
+TEST(Cli, RunTakesTheTokenizerFromItsOwnFolder) {
+  const TempDir with;
+  const TempDir without;
+  const std::filesystem::path tokenizer = MakeTinyModelDir(with, true);
+  const std::filesystem::path model = MakeTinyModelDir(without, false);
+  const std::string tail = " --prompt 'a b c d' -n 4 --temp 0 --backend ref --threads 1";
+  ASSERT_EQ(RunWithOutput("run --model " + tokenizer.string() + tail, with.path() / "expected",
+                          with.path() / "stderr"),
+            0);
+  ASSERT_EQ(
+      RunWithOutput("run --model " + model.string() + " --tokenizer " + tokenizer.string() + tail,
+                    without.path() / "stdout", without.path() / "stderr"),
+      0)
+      << ReadAll(without.path() / "stderr");
+  EXPECT_EQ(ReadAll(without.path() / "stdout"), ReadAll(with.path() / "expected"));
+
+  EXPECT_EQ(RunWithOutput("run --model " + model.string() + tail, without.path() / "stdout",
+                          without.path() / "stderr"),
+            1);
+  EXPECT_NE(ReadAll(without.path() / "stderr").find("--tokenizer"), std::string::npos)
+      << ReadAll(without.path() / "stderr");
+}
+
+TEST(Cli, ConvertedFileStopsWhereItsModelFolderStops) {
+  const TempDir dir;
+  const std::filesystem::path model = MakeTinyModelDir(dir, false);
+  const std::filesystem::path file = dir.path() / "converted" / "tiny.uinfer";
+  std::filesystem::create_directories(file.parent_path());
+  ASSERT_EQ(
+      RunWithOutput("convert --model " + model.string() + " --quant f32 --out " + file.string(),
+                    dir.path() / "out", dir.path() / "err"),
+      0)
+      << ReadAll(dir.path() / "err");
+  const auto ids_of = [&](const std::string& options) {
+    EXPECT_EQ(
+        RunWithOutput("run " + options + " --ids 1,2,3 -n 8 --print-ids --backend ref --threads 1",
+                      dir.path() / "out", dir.path() / "err"),
+        0)
+        << options << "\n"
+        << ReadAll(dir.path() / "err");
+    return ReadAll(dir.path() / "out");
+  };
+
+  // Without a tokenizer nothing stops the run.
+  const std::string all = ids_of("--model " + model.string());
+  ASSERT_EQ(ids_of("--model " + file.string()), all);
+  std::vector<int32_t> ids;
+  std::istringstream stream(all);
+  for (std::string id; std::getline(stream, id, ',');) {
+    ids.push_back(std::stoi(id));
+  }
+  ASSERT_EQ(ids.size(), 8u) << all;
+
+  // A tokenizer whose end-of-text token is one the model generates: it trades
+  // ids with the vocabulary entry that had this one.
+  const auto end = std::find_if(ids.begin(), ids.end(), [&](int32_t id) { return id != ids[0]; });
+  ASSERT_LT(end - ids.begin(), 6) << "the stop must come before the last token: " << all;
+  nlohmann::json tokenizer = nlohmann::json::parse(
+      ReadAll(std::filesystem::path(UINFER_FIXTURES_DIR) / "qwen2.5-tokenizer" / "tokenizer.json"));
+  int32_t old_end = -1;
+  for (nlohmann::json& token : tokenizer.at("added_tokens")) {
+    if (token.at("content") == "<|endoftext|>") {
+      old_end = token.at("id").get<int32_t>();
+      token["id"] = *end;
+    }
+  }
+  ASSERT_GE(old_end, 0);
+  for (auto& [text, id] : tokenizer.at("model").at("vocab").items()) {
+    if (id == *end) {
+      id = old_end;
+    }
+  }
+  const std::filesystem::path folder = dir.path() / "tokenizer";
+  std::filesystem::create_directories(folder);
+  std::ofstream(folder / "tokenizer.json") << tokenizer.dump();
+
+  const std::string option = " --tokenizer " + folder.string();
+  const std::string stopped = ids_of("--model " + model.string() + option);
+  EXPECT_LT(stopped.size(), all.size()) << stopped;
+  EXPECT_EQ(ids_of("--model " + file.string() + option), stopped);
+
+  // Next to the .uinfer file it is found without --tokenizer.
+  std::filesystem::copy_file(folder / "tokenizer.json", file.parent_path() / "tokenizer.json");
+  EXPECT_EQ(ids_of("--model " + file.string()), stopped);
+}
+
 TEST(Cli, RunPrintIdsAndSummaryLine) {
   const TempDir dir;
   const Prompt prompt = FirstPrompt();
@@ -492,6 +587,204 @@ TEST(Cli, RunPrintIdsAndSummaryLine) {
   const std::regex pattern(
       R"(^\[uinfer\] prompt=16 tok \(\d+\.\d tok/s\) gen=4 tok \(\d+\.\d tok/s\) backend=ref quant=f32 threads=1\n$)");
   EXPECT_TRUE(std::regex_match(error, pattern)) << error;
+}
+
+TEST(Cli, BenchRunsEveryThreadMix) {
+  const TempDir dir;
+  struct Case {
+    std::string options;
+    int threads;
+    int efficiency;
+    std::string schedule;
+  };
+  const std::vector<Case> cases = {
+      {"--threads 2", 2, 0, "static"},
+      {"--threads 2 --threads-e 2 --schedule static", 4, 2, "static"},
+      {"--threads 2 --threads-e 2", 4, 2, "dynamic"},
+      {"--threads 2 --schedule dynamic", 2, 0, "dynamic"},
+  };
+  for (const Case& mix : cases) {
+    const std::string arguments = "bench --model " + TinyFixtureDir().string() +
+                                  " --backend ref --pp 8 --tg 4 --reps 1 --max-seq 64 --json " +
+                                  mix.options;
+    ASSERT_EQ(RunWithOutput(arguments, dir.path() / "out", dir.path() / "err"), 0)
+        << ReadAll(dir.path() / "err");
+    const nlohmann::json record = nlohmann::json::parse(ReadAll(dir.path() / "out"));
+    EXPECT_EQ(record.at("threads").get<int>(), mix.threads) << mix.options;
+    EXPECT_EQ(record.at("threads_e").get<int>(), mix.efficiency) << mix.options;
+    EXPECT_EQ(record.at("schedule").get<std::string>(), mix.schedule) << mix.options;
+  }
+}
+
+TEST(Cli, ThreadMixDoesNotChangeTheOutput) {
+  const TempDir dir;
+  const std::string base = "run --model " + TinyFixtureDir().string() +
+                           " --ids 1,2,3,4 -n 8 --temp 0 --print-ids --backend ref";
+  std::string expected;
+  for (const std::string mix :
+       {" --threads 1", " --threads 2 --threads-e 3", " --threads 4 --schedule dynamic"}) {
+    ASSERT_EQ(RunWithOutput(base + mix, dir.path() / "out", dir.path() / "err"), 0)
+        << ReadAll(dir.path() / "err");
+    const std::string output = ReadAll(dir.path() / "out");
+    ASSERT_FALSE(output.empty());
+    if (expected.empty()) {
+      expected = output;
+    }
+    EXPECT_EQ(output, expected) << mix;
+  }
+}
+
+namespace {
+
+const std::vector<std::string> kFormats = {"f32",       "int8", "int8-dot", "int8-g32", "int8-g64",
+                                           "int8-g128", "bf16", "int4",     "int4-rtn"};
+
+// A file with a `.uinfer` start and the given header, but no tensors.
+std::filesystem::path WriteUinferStub(const std::filesystem::path& path, uint32_t version,
+                                      const std::string& header, uint32_t header_length) {
+  std::ofstream output(path, std::ios::binary);
+  output << "UINF";
+  for (const uint32_t value : {version, header_length}) {
+    for (int shift = 0; shift < 32; shift += 8) {
+      output.put(static_cast<char>((value >> shift) & 0xff));
+    }
+  }
+  output << header;
+  return path;
+}
+
+std::filesystem::path WriteUinferStub(const std::filesystem::path& path,
+                                      const std::string& header) {
+  return WriteUinferStub(path, 1, header, static_cast<uint32_t>(header.size()));
+}
+
+}  // namespace
+
+TEST(Cli, EveryFormatRunsOrSaysWhyNot) {
+  const TempDir dir;
+  ASSERT_EQ(RunWithOutput("info --json", dir.path() / "out", dir.path() / "err"), 0);
+  const nlohmann::json info = nlohmann::json::parse(ReadAll(dir.path() / "out"));
+  for (const auto& backend : info.at("backends")) {
+    const auto& formats = info.at("formats").at(backend.get<std::string>());
+    EXPECT_EQ(formats.at(0).get<std::string>(), "f32") << backend;
+  }
+  const auto supported = info.at("formats").at("ref").get<std::vector<std::string>>();
+  EXPECT_NE(std::find(supported.begin(), supported.end(), "int8"), supported.end());
+
+  for (const std::string& format : kFormats) {
+    const std::string arguments = "run --model " + TinyFixtureDir().string() +
+                                  " --ids 1,2 -n 1 --temp 0 --print-ids --backend ref --quant " +
+                                  format;
+    const int code = RunWithOutput(arguments, dir.path() / "out", dir.path() / "err");
+    const std::string error = ReadAll(dir.path() / "err");
+    if (format == "f32" || format == "int8") {
+      EXPECT_EQ(code, 0) << format << ": " << error;
+      continue;
+    }
+    // A known name is never a usage error, and a refusal names the format.
+    EXPECT_NE(code, 2) << format << ": " << error;
+    if (format == "int4") {
+      EXPECT_EQ(code, 1);
+      EXPECT_NE(error.find(".uinfer"), std::string::npos) << error;
+      EXPECT_NE(error.find("GPTQ"), std::string::npos) << error;
+    } else if (std::find(supported.begin(), supported.end(), format) == supported.end()) {
+      EXPECT_EQ(code, 1);
+      EXPECT_NE(error.find(format), std::string::npos) << error;
+      EXPECT_NE(error.find("supports f32, int8"), std::string::npos) << error;
+    }
+  }
+}
+
+TEST(Cli, InfoListsFormatsPerBackend) {
+  const TempDir dir;
+  ASSERT_EQ(RunWithOutput("info", dir.path() / "out", dir.path() / "err"), 0);
+  const std::string output = ReadAll(dir.path() / "out");
+  EXPECT_NE(output.find("formats on ref: f32 int8"), std::string::npos) << output;
+}
+
+TEST(Cli, BenchReportsLoadTime) {
+  const TempDir dir;
+  ASSERT_EQ(RunWithOutput("bench --model " + TinyFixtureDir().string() +
+                              " --backend ref --pp 4 --tg 2 --reps 1 --max-seq 16 --json",
+                          dir.path() / "out", dir.path() / "err"),
+            0)
+      << ReadAll(dir.path() / "err");
+  const nlohmann::json record = nlohmann::json::parse(ReadAll(dir.path() / "out"));
+  EXPECT_GT(record.at("load_ms").get<double>(), 0.0);
+}
+
+TEST(Cli, ConvertWritesAFileOrSaysWhyNot) {
+  const TempDir dir;
+  const std::string tiny = TinyFixtureDir().string();
+  const std::filesystem::path out = dir.path() / "tiny.uinfer";
+  for (const std::string format : {"f32", "int8", "int8-dot"}) {
+    ASSERT_EQ(
+        RunWithOutput("convert --model " + tiny + " --quant " + format + " --out " + out.string(),
+                      dir.path() / "out", dir.path() / "err"),
+        0)
+        << ReadAll(dir.path() / "err");
+    EXPECT_EQ(ReadAll(out).substr(0, 4), "UINF");
+    EXPECT_NE(ReadAll(dir.path() / "out").find("quant=" + format), std::string::npos);
+    std::filesystem::remove(out);
+  }
+
+  EXPECT_EQ(RunWithOutput("convert --model " + tiny + " --quant int4 --out " + out.string(),
+                          dir.path() / "out", dir.path() / "err"),
+            1);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("uinfer-gptq"), std::string::npos);
+  EXPECT_FALSE(std::filesystem::exists(out));
+
+  const std::filesystem::path source =
+      WriteUinferStub(dir.path() / "source.uinfer", R"({"quant": "int8"})");
+  EXPECT_EQ(
+      RunWithOutput("convert --model " + source.string() + " --quant int8 --out " + out.string(),
+                    dir.path() / "out", dir.path() / "err"),
+      1);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("already a .uinfer file"), std::string::npos);
+}
+
+TEST(Cli, UinferFileProblemsAreNamed) {
+  const TempDir dir;
+  const std::filesystem::path file = dir.path() / "model.uinfer";
+  const auto error_of = [&](const std::string& options) {
+    EXPECT_EQ(RunWithOutput("run --model " + file.string() + " --ids 1 --backend ref " + options,
+                            dir.path() / "out", dir.path() / "err"),
+              1)
+        << options;
+    return ReadAll(dir.path() / "err");
+  };
+
+  // Without --quant the file decides, so this gets as far as the backend check
+  // or the reader, never to a format mismatch.
+  WriteUinferStub(file, R"({"quant": "int8-g32"})");
+  EXPECT_EQ(error_of("").find("cannot be loaded as"), std::string::npos);
+  EXPECT_NE(error_of("--quant f32").find("holds int8-g32 weights and cannot be loaded as f32"),
+            std::string::npos);
+
+  // int8 and int8-dot share their storage.
+  WriteUinferStub(file, R"({"quant": "int8"})");
+  EXPECT_EQ(error_of("--quant int8-dot").find("cannot be loaded as"), std::string::npos);
+  EXPECT_NE(error_of("--quant int4").find("holds int8 weights"), std::string::npos);
+
+  // The message names the file when --quant was not given.
+  EXPECT_EQ(RunWithOutput("run --model " + file.string() + " --ids 1 --backend accelerate",
+                          dir.path() / "out", dir.path() / "err"),
+            2);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("holds int8 weights"), std::string::npos);
+  EXPECT_EQ(ReadAll(dir.path() / "err").find("--quant int8"), std::string::npos);
+
+  WriteUinferStub(file, R"({"quant": "int3"})");
+  EXPECT_NE(error_of("").find("int3"), std::string::npos);
+  WriteUinferStub(file, "[]");
+  EXPECT_NE(error_of("").find("not a JSON object"), std::string::npos);
+  WriteUinferStub(file, 2, "{}", 2);
+  EXPECT_NE(error_of("").find("version 2"), std::string::npos);
+  WriteUinferStub(file, 1, "{}", 0xffffffffu);
+  EXPECT_NE(error_of("").find("cut off"), std::string::npos);
+  std::ofstream(file, std::ios::binary | std::ios::trunc) << "UINF";
+  EXPECT_NE(error_of("").find("cut off"), std::string::npos);
+  std::ofstream(file, std::ios::binary | std::ios::trunc) << "something else";
+  EXPECT_NE(error_of("").find("neither a model folder nor a .uinfer file"), std::string::npos);
 }
 
 #else
