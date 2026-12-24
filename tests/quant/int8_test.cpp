@@ -212,8 +212,9 @@ TEST(Int8, ZeroRow) {
 }
 
 TEST(Int8, RejectsGroup) {
-  ExpectQuantizeError(1, 8, 8, "Phase 2");
-  ExpectQuantizeError(1, 8, -1, "Phase 2");
+  ExpectQuantizeError(1, 8, 8, "group 8");
+  ExpectQuantizeError(1, 8, -1, "group -1");
+  ExpectQuantizeError(1, 48, 32, "not a multiple");
 }
 
 TEST(Int8, RejectsNegativeShape) {

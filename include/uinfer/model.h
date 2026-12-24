@@ -5,12 +5,14 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include "uinfer/config.h"
 #include "uinfer/kernels.h"
 #include "uinfer/kv_cache.h"
+#include "uinfer/paged_kv.h"
 #include "uinfer/quant.h"
 #include "uinfer/safetensors.h"
 #include "uinfer/threadpool.h"
@@ -53,6 +55,24 @@ struct LoadOptions {
   Schedule schedule = Schedule::Static;
   /// KV cache capacity in positions (context window), >= 1.
   int max_seq = 2048;
+  /// Loads the Qwen2 decoder that a larger checkpoint keeps under other names.
+  /// Empty (the default) means the standard names, and nothing else changes.
+  ///
+  /// Otherwise the prefix takes the place of the leading "model.": the standard
+  /// tensor `model.X` is read from `<tensor_prefix>X`. For example, with
+  /// "model.language_model." the tensor `model.layers.0.input_layernorm.weight`
+  /// is read from `model.language_model.layers.0.input_layernorm.weight`. Then:
+  ///  - tensors that do not start with the prefix are ignored, not refused; an
+  ///    unexpected tensor under the prefix is still an Error;
+  ///  - the number of layers is the number of consecutive `layers.{i}.` under
+  ///    the prefix, counted from 0, and replaces the one in config.json;
+  ///  - when config.json has a "decoder_config" object, the architecture is read
+  ///    from that object instead of the top level;
+  ///  - a missing `norm.weight` means that there is no final RMSNorm;
+  ///  - there is no output layer: `embed_tokens.weight` is loaded as the
+  ///    embedding whatever tie_word_embeddings says, forward_hidden() and
+  ///    forward_embeddings() work, and every call that returns logits throws.
+  std::string tensor_prefix;
 };
 
 /// Canonical name of a weight format, as the command line and `.uinfer` files
@@ -131,7 +151,11 @@ struct LayerWeights {
 /// `quant` names the format; LoadOptions::Quant lists which members it fills.
 /// `is_q8` is true when the linears and the embedding are in the `q_*` members
 /// (every int8 format). `final_norm` is the last RMSNorm weight `[hidden]`,
-/// always f32.
+/// always f32; empty means that the model has no final norm.
+///
+/// `has_output_layer` is false for a decoder loaded with
+/// LoadOptions::tensor_prefix. The embedding members then hold the input
+/// embedding, and the model gives hidden states but no logits.
 struct Weights {
   ModelConfig config;
   std::vector<float> embed;
@@ -142,6 +166,7 @@ struct Weights {
   std::vector<LayerWeights> layers;
   bool is_q8 = false;
   LoadOptions::Quant quant = LoadOptions::Quant::F32;
+  bool has_output_layer = true;
 
   /// Maps the HF tensor names of a Qwen2 checkpoint into this struct:
   /// `model.embed_tokens.weight`, `model.layers.{i}.input_layernorm.weight`,
@@ -162,6 +187,16 @@ struct Weights {
   /// and sets `is_q8`. No-op if already q8. Used by tests and the loader's
   /// int8 path.
   void quantize_q8();
+};
+
+/// One sequence's part of a Qwen2Model::forward_batch call.
+struct BatchItem {
+  /// The token to run.
+  int32_t token = 0;
+  /// Its position; must equal `table->size`.
+  int pos = 0;
+  /// The sequence's blocks (not null). Every item has its own table.
+  BlockTable* table = nullptr;
 };
 
 /// A ready-to-run Qwen2 model: weights, kernel table, and a worker pool.
@@ -214,6 +249,56 @@ class Qwen2Model {
   /// short `logits` buffer.
   void forward(std::span<const int32_t> tokens, int pos0, KVCache& cache, std::span<float> logits,
                bool all_logits = false);
+
+  /// forward() without the output layer: `hidden` receives the row-major
+  /// `[n, config().hidden]` states of all n tokens after the last RMSNorm, or
+  /// after the last layer when the model has no final norm. Positions, cache and
+  /// errors are those of forward(); `hidden` must hold n * config().hidden
+  /// floats.
+  void forward_hidden(std::span<const int32_t> tokens, int pos0, KVCache& cache,
+                      std::span<float> hidden);
+
+  /// forward_hidden() on input vectors instead of token ids: `embeddings` is
+  /// row-major `[n, config().hidden]` and takes the place of the embedding
+  /// lookup, so passing the embedding rows of some tokens gives the same bits as
+  /// forward_hidden() on those tokens. For decoders that continue from another
+  /// model's hidden states. Throws Error when `embeddings` is empty or its size
+  /// is not a multiple of config().hidden. `embeddings` and `hidden` may be the
+  /// same memory.
+  void forward_embeddings(std::span<const float> embeddings, int pos0, KVCache& cache,
+                          std::span<float> hidden);
+
+  /// forward() with the keys and values in blocks of a shared pool: the same
+  /// computation and the same `logits`, bit for bit on `ref` and within the
+  /// kernel tolerance on other backends.
+  ///
+  /// `pos0` must equal `table.size`. To go back to an earlier position, free the
+  /// blocks that are no longer needed, drop them from the table and lower its
+  /// size first. The blocks for the new positions are taken
+  /// from `pool` and appended to `table`, whose size grows by n. The pool must
+  /// have this model's layers, KV heads and head_dim, and `pos0 + n` must not
+  /// exceed config().max_pos.
+  ///
+  /// Throws Error like forward(), and when the pool has too few free blocks. After
+  /// an Error the table is unchanged and every block taken by this call is free
+  /// again.
+  void forward_paged(std::span<const int32_t> tokens, int pos0, PagedKVPool& pool,
+                     BlockTable& table, std::span<float> logits, bool all_logits = false);
+
+  /// Runs one token of each of B sequences (B = items.size() >= 1) in one pass
+  /// that reads every weight matrix once.
+  ///
+  /// `logits` is row-major `[B, vocab]`; row b belongs to `items[b]`. Each table
+  /// grows by one position, taking a block from `pool` when it needs one. Row b
+  /// is what forward_paged() would give for `items[b]` alone: bit for bit on
+  /// `ref`, within the kernel tolerance on other backends, because they may use
+  /// a different kernel for one row than for several.
+  ///
+  /// Throws Error when two items share a table, a `pos` is not its table's size,
+  /// a token is out of range, `logits` is too short, or the pool has too few
+  /// free blocks for all items together. After an Error no table has changed and
+  /// every block taken by this call is free again.
+  void forward_batch(std::span<const BatchItem> items, PagedKVPool& pool, std::span<float> logits);
 
   ~Qwen2Model();
 
