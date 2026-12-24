@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <functional>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -16,6 +16,7 @@
 #include <uinfer/config.h>
 #include <uinfer/error.h>
 #include <uinfer/kernels.h>
+#include <uinfer/quant.h>
 #include <uinfer/safetensors.h>
 
 #include "../../src/kernels/metal/metal_engine.h"
@@ -328,6 +329,74 @@ TEST_F(MetalModel, ForwardMatchesRef) {
   }
 }
 
+// bf16 weights run like the same values stored as f32, bit for bit, and like ref.
+TEST_F(MetalModel, Bf16MatchesTheSameWeightsInF32) {
+  uinfer::Weights f32 = Load(false);
+  uinfer::Weights bf16 = f32;
+  bf16.quant = uinfer::LoadOptions::Quant::Bf16;
+  const auto round = [](std::vector<float>& from, uinfer::BF16Matrix& to, int64_t cols) {
+    to = uinfer::to_bf16_matrix(from.data(),
+                                static_cast<int>(static_cast<int64_t>(from.size()) / cols),
+                                static_cast<int>(cols));
+    for (size_t i = 0; i < from.size(); ++i) {
+      from[i] = std::bit_cast<float>(static_cast<uint32_t>(to.w[i]) << 16);
+    }
+  };
+  const int64_t hidden = f32.config.hidden;
+  const int64_t q_dim = int64_t{f32.config.n_heads} * f32.config.head_dim;
+  round(f32.embed, bf16.bf_embed, hidden);
+  bf16.embed.clear();
+  for (size_t l = 0; l < f32.layers.size(); ++l) {
+    uinfer::LayerWeights& from = f32.layers[l];
+    uinfer::LayerWeights& to = bf16.layers[l];
+    round(from.wq, to.bf_wq, hidden);
+    round(from.wk, to.bf_wk, hidden);
+    round(from.wv, to.bf_wv, hidden);
+    round(from.wo, to.bf_wo, q_dim);
+    round(from.w_gate, to.bf_gate, hidden);
+    round(from.w_up, to.bf_up, hidden);
+    round(from.w_down, to.bf_down, f32.config.intermediate);
+    for (auto* unused : {&to.wq, &to.wk, &to.wv, &to.wo, &to.w_gate, &to.w_up, &to.w_down}) {
+      unused->clear();
+    }
+  }
+  const auto tokens = Tokens(140);
+  const auto got = Run(*uinfer::MetalForward::create(bf16, 512), tokens, 0);
+  const auto same = Run(*uinfer::MetalForward::create(f32, 512), tokens, 0);
+  EXPECT_EQ(std::memcmp(got.data(), same.data(), got.size() * 4), 0);
+
+  uinfer::LoadOptions options;
+  options.backend = uinfer::Backend::Ref;
+  options.max_seq = 512;
+  const auto cpu = uinfer::Qwen2Model::from_weights(std::move(f32), options);
+  uinfer::KVCache cache(cpu->config(), 512);
+  std::vector<float> want(got.size());
+  cpu->forward(tokens, 0, cache, want, true);
+  double worst = 0.0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    worst = std::max(worst, std::fabs(double{got[i]} - want[i]));
+  }
+  EXPECT_LE(worst, uinfer::thresholds::METAL_MAX_ABS);
+}
+
+// Damaged weights must not look like a valid result.
+TEST_F(MetalModel, NanInAWeightReachesEveryLogit) {
+  auto weights = Load(false);
+  weights.layers[0].wq[0] = std::numeric_limits<float>::quiet_NaN();
+  const auto logits = Run(*uinfer::MetalForward::create(weights, 512), Tokens(3), 0);
+  EXPECT_TRUE(std::all_of(logits.begin(), logits.end(), [](float v) { return std::isnan(v); }));
+}
+
+TEST_F(MetalDevice, RmsNormKeepsNan) {
+  const std::vector<float> w(20, 0.5f);
+  for (const size_t broken : {size_t{1}, size_t{20}}) {
+    std::vector<float> x(20, 1.0f), y(20);
+    std::fill_n(x.begin(), broken, std::numeric_limits<float>::quiet_NaN());
+    uinfer::metal_rmsnorm(x.data(), w.data(), y.data(), 20, 1e-6f);
+    EXPECT_TRUE(std::all_of(y.begin(), y.end(), [](float v) { return std::isnan(v); })) << broken;
+  }
+}
+
 // One token at a time, all at once, and the last position only: the same bits.
 TEST_F(MetalModel, StepsMatchOnePass) {
   const auto tokens = Tokens(140);
@@ -375,6 +444,14 @@ TEST_F(MetalModel, RejectsBadCallsAndKeepsTheCache) {
   EXPECT_THROW(model->truncate(1), uinfer::Error);
   EXPECT_EQ(model->size(), 0);
   EXPECT_THROW(uinfer::MetalForward::create(Load(false), 0), uinfer::Error);
+  auto odd = Load(false);
+  odd.config.head_dim = 15;
+  try {
+    uinfer::MetalForward::create(odd, 8);
+    ADD_FAILURE() << "an odd head_dim was accepted";
+  } catch (const uinfer::Error& error) {
+    EXPECT_NE(std::string(error.what()).find("head_dim must be even"), std::string::npos);
+  }
   auto dot = Load(true);
   dot.quant = uinfer::LoadOptions::Quant::Int8Dot;
   EXPECT_THROW(uinfer::MetalForward::create(dot, 8), uinfer::Error);

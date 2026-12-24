@@ -80,7 +80,8 @@ kernel void rmsnorm(device const float* x [[buffer(0)]], device const float* w [
   float largest = 0.0f;
   for (uint i = 0; i < p.n; ++i) largest = max(largest, abs(in[i]));
   if (largest == 0.0f) {
-    for (uint i = 0; i < p.n; ++i) out[i] = 0.0f;
+    // Zeros, or NaN, which max() skips and the product keeps.
+    for (uint i = 0; i < p.n; ++i) out[i] = in[i] * w[i];
     return;
   }
   float4 acc = float4(0.0f);

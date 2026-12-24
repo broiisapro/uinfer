@@ -81,9 +81,9 @@ MetalForward::Impl::Impl(Engine& device, const Weights& weights, int positions)
   if (!weights.has_output_layer) {
     throw Error("metal: the weights have no output layer");
   }
-  if (config.head_dim > metal::kMaxHeadDim) {
-    throw Error("metal: head_dim must be <= " + std::to_string(metal::kMaxHeadDim) + ", got " +
-                std::to_string(config.head_dim));
+  if (config.head_dim < 2 || config.head_dim % 2 != 0 || config.head_dim > metal::kMaxHeadDim) {
+    throw Error("metal: head_dim must be even and from 2 to " + std::to_string(metal::kMaxHeadDim) +
+                ", got " + std::to_string(config.head_dim));
   }
   if (static_cast<int>(weights.layers.size()) != config.n_layers) {
     throw Error("metal: expected " + std::to_string(config.n_layers) + " layers, got " +
