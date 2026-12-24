@@ -1,0 +1,4 @@
+file(GLOB UINFER_METAL_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
+if(UINFER_METAL_TEST_SOURCES)
+  uinfer_add_test(uinfer_metal_tests SOURCES ${UINFER_METAL_TEST_SOURCES} LIBS uinfer::uinfer)
+endif()
