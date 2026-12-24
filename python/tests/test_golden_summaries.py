@@ -196,3 +196,12 @@ def test_a_run_without_hidden_keeps_the_committed_hidden_records():
     own = summary("a", hidden={"file": "new"}, hidden_shape=[1])
     golden_logits.keep_hidden_records(committed, own)
     assert own["prompts"][0]["hidden"] == {"file": "new"}
+
+
+def test_only_the_committed_model_writes_the_committed_summary(tmp_path):
+    from uinfer_validate import golden_logits
+
+    committed = load(SUMMARY_PATH)["model"]["repo"]
+    assert golden_logits.summary_path(committed, tmp_path) == SUMMARY_PATH
+    other = golden_logits.summary_path("Qwen/Qwen2.5-1.5B-Instruct", tmp_path)
+    assert other == tmp_path / "goldens_summary.json"
