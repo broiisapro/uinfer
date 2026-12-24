@@ -59,9 +59,9 @@ libraries are compiled, because `registry.cpp` dispatches to all of them.
 is Ninja and the binary directory is `build/<preset>/`. All presets set `UINFER_WERROR=ON` and
 export compile commands; macOS presets pin `/usr/bin/clang`, Linux presets pin `clang`. The cache
 variable `UINFER_PRESET_NAME` lets `cmake/Dependencies.cmake` place FetchContent downloads under
-`$UINFER_FETCHCONTENT_DIR/<preset>` when that environment variable is set (CI sets it per runner);
-otherwise dependencies live in `build/<preset>/_deps`. ccache is used as the compiler launcher when
-it is installed.
+`$UINFER_FETCHCONTENT_DIR/<preset>` when that environment variable is set (CI sets it so the
+downloads can be cached); otherwise dependencies live in `build/<preset>/_deps`. ccache is used as
+the compiler launcher when it is installed.
 
 | Preset | Notes |
 |---|---|
@@ -72,7 +72,7 @@ it is installed.
 | `x86_64-rosetta` | macOS, `CMAKE_OSX_ARCHITECTURES=x86_64`; test preset sets `ROSETTA_ADVERTISE_AVX=1` so Rosetta reports AVX/AVX2 in CPUID |
 | `openmp` | macOS release with `UINFER_OPENMP=ON`; requires Homebrew libomp (or `-DUINFER_LIBOMP_ROOT`) and fails with a clear message when it is absent |
 | `linux-arm64` | Linux container/runner, arm64 |
-| `linux-x64` | Linux runner, x86_64 (used by the hosted `avx2-x86_64` job after ship; not exercised locally) |
+| `linux-x64` | Linux runner, x86_64; the preset the `avx2-x86_64` job runs |
 
 `linux-amd64-qemu` is reserved for the post-Rosetta fallback and deliberately not defined yet.
 
@@ -146,25 +146,28 @@ with `repr()` precision; `--check` fails when the committed header is stale and 
 
 ### CI
 
-`.github/workflows/ci.yml` runs on pull requests and on pushes to `main`, with
-`concurrency: ci-${{ github.ref }}` and one job per final check name. Each job checks out the
-repository, puts Homebrew on the path, sets the per-runner `UINFER_FETCHCONTENT_DIR`, and calls a
-script under `scripts/ci/` that can also be run by hand:
+`.github/workflows/ci.yml` runs on GitHub's hosted runners: for every pull request that is not a
+draft, again on every push to it, on every push to `main`, and by hand. A new push cancels the
+previous run of the same pull request; a run on `main` is never cancelled. The C++ jobs share
+`.github/actions/native-setup`, which installs the build tools and restores two caches: the pinned
+dependency sources, keyed by the hash of `cmake/Dependencies.cmake`, and one ccache per job. Each job
+calls a script under `scripts/ci/` that can also be run by hand:
 
-| Check | Runs |
-|---|---|
-| `build-test` | `scripts/ci/build-test.sh`: `cmake --preset release`, build, `ctest --preset release`, `check_no_foreign_kernels.sh build/release` |
-| `sanitizers` | `scripts/ci/sanitizers.sh`: the `asan` preset end to end |
-| `tsan` | `scripts/ci/tsan.sh`: the `tsan` preset end to end |
-| `avx2-x86_64` | `scripts/ci/avx2-x86_64.sh`: the `x86_64-rosetta` preset; the test binaries are x86_64 and run under Rosetta 2 (ctest itself is a native arm64 binary, so it is not prefixed with `arch -x86_64`) |
-| `linux-arm64` | `scripts/ci/linux-arm64.sh`: build and test in an arm64 Ubuntu 24.04 container built from `scripts/ci/Dockerfile.linux-arm64`, with a mounted dependency cache and no root-owned files left behind |
-| `python` | `scripts/ci/python.sh`: `uv sync --project python --frozen` then `pytest python/tests -q` (no model downloads) |
-| `lint` | `scripts/ci/lint.sh`: clang-format 23.1.3 from the locked dev group on every tracked C/C++ file, `gen_thresholds.py --check`, `check_no_foreign_kernels.sh --source-only` |
+| Check | Machine | Runs |
+|---|---|---|
+| `build-test` | `macos-latest` | `scripts/ci/build-test.sh`: `cmake --preset release`, build, `ctest --preset release`, `check_no_foreign_kernels.sh build/release` |
+| `sanitizers` | `macos-latest` | `scripts/ci/sanitizers.sh`: the `asan` preset end to end |
+| `tsan` | `macos-latest` | `scripts/ci/tsan.sh`: the `tsan` preset end to end |
+| `avx2-x86_64` | `ubuntu-latest` | `scripts/ci/avx2-x86_64-linux.sh`: the `linux-x64` preset, natively. On a Mac, `scripts/ci/avx2-x86_64.sh` tests the same backend with the `x86_64-rosetta` preset; the test binaries run under Rosetta 2 (ctest itself is a native arm64 binary, so it is not prefixed with `arch -x86_64`) |
+| `linux-arm64` | `ubuntu-24.04-arm` | `scripts/ci/linux-arm64.sh`: the `linux-arm64` preset, natively. On a Mac the same script builds and tests in an arm64 Ubuntu 24.04 container built from `scripts/ci/Dockerfile.linux-arm64`, with a mounted dependency cache and no root-owned files left behind |
+| `python` | `ubuntu-latest` | `scripts/ci/python.sh`: `uv sync --project python --frozen` then `pytest python/tests -q` (no model downloads) |
+| `lint` | `ubuntu-latest` | `scripts/ci/lint.sh`: clang-format 23.1.3 from the locked dev group on every tracked C/C++ file, `gen_thresholds.py --check`, `check_no_foreign_kernels.sh --source-only` |
+| `required` | `ubuntu-latest` | fails unless all seven jobs above succeeded, so a skipped or cancelled job cannot pass for a green one |
 
-`model-parity.yml` is deliberately not required: it runs on demand only (the nightly schedule
-arrives with Epic 3) and currently exercises the download-and-verify path plus the parity entry
-points, which exit 2 until their implementations land. All seven check names reported and passed
-on PR #15 (the first run of the workflow).
+`model-parity.yml` is deliberately not required. It runs every night and by hand on `macos-latest`:
+it builds the release preset, fetches and verifies the pinned models (cached by the hash of
+`scripts/models.lock`), produces the PyTorch reference logits, and runs
+`uinfer-parity --check logits,greedy,ppl,int8` on the `neon`, `ref` and `accelerate` backends.
 
 ### Local verification
 
@@ -194,7 +197,7 @@ file build/x86_64-rosetta/bin/uinfer                                 # Mach-O 64
   backend inside the Rosetta build. Multi-architecture (universal) builds are rejected.
 - **`CMAKE_CXX_SCAN_FOR_MODULES OFF`** (#9): Ubuntu 24.04's CMake 3.28 with clang and Ninja enables
   C++20 module dependency scanning, which needs `clang-scan-deps`; the project uses no modules.
-- **Plain `ctest` in the Rosetta job** (#15): Homebrew's ctest is an arm64-only binary, so
+- **Plain `ctest` in the Rosetta script** (#15): Homebrew's ctest is an arm64-only binary, so
   `arch -x86_64 ctest` cannot run; ctest only launches the test binaries, and the x86_64 test
   binaries run under Rosetta automatically. The reasoning is recorded in
   `scripts/ci/avx2-x86_64.sh`.
@@ -253,12 +256,12 @@ Any later dependency addition is a dedicated change to the lockfile.
 - `Rng` is implemented rather than stubbed (#11, reasoning above).
 - `resolve_auto()` returns the fastest available backend rather than an unavailable hardware
   backend while the hardware tables are placeholders (#11).
-- The `avx2-x86_64` job uses plain `ctest` instead of `arch -x86_64 ctest`, which cannot execute an
+- The Rosetta script uses plain `ctest` instead of `arch -x86_64 ctest`, which cannot execute an
   arm64-only Homebrew ctest (#15; documented in `scripts/ci/avx2-x86_64.sh`).
 - `IncludeBlocks: Preserve` was added to `.clang-format` to keep the header-first contract tests
   intact under formatting (#11).
 - `linux-amd64-qemu` is reserved and not defined; `linux-x64` is defined but not exercised locally
-  (there is no x86_64 Linux runner in the private build) (#9, #15).
+  (at the time there was no x86_64 Linux runner; the `avx2-x86_64` job uses it now) (#9, #15).
 - `src/model/rope_table.cpp`, `src/runtime/generate.cpp` and `src/runtime/chat_template.cpp` are
   committed empty: no public declaration lives there yet, and their owners fill them (#11).
 - `Contract.StubsThrowNotImplemented` is an Epic 0 state test and shrinks as implementations land
