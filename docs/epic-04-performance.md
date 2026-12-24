@@ -1,7 +1,5 @@
 # Epic 04 — Performance
 
-<!-- DRAFT. Before this is opened: add the sections listed under "To add" at the end, and the measured results. -->
-
 ## Goal
 
 Epics 01 and 02 gave a correct engine with one int8 format and straightforward kernels. This epic makes it
@@ -29,6 +27,7 @@ the kernels' own format). It also adds the measurements that show how close deco
 | #125 | Reader and writer for `.uinfer` files |
 | #127 | Quality checks and speed gates for the new formats, and the bandwidth report |
 | #128 | Packed, cache-blocked f32 GEMM for AVX2 |
+| #140 | The model runs every weight format |
 | #142 | Tests that run every NEON code path by name |
 | #144 | `uinfer convert` replaces nothing but `.uinfer` files |
 | #145 | NEON packs the tokens once under the dynamic schedule |
@@ -50,6 +49,26 @@ The entries start as null, and a caller that needs a missing one gets an error i
 | `gemv_q4`, `gemm_q4` | int4, one f16 scale per group | f32 |
 | `quantize_act_q8` | none | f32 to int8, one scale per vector |
 | `rmsnorm_quant_q8` | norm weights | RMSNorm and `quantize_act_q8` in one step |
+
+### Every format through the model (#140)
+
+`src/model/weight_matrix.h` wraps each matrix in one type that knows its format, so the forward pass is written
+once. `PrepareInput` readies the input of a layer once for all matrices that read it: with `int8-dot`, the
+activations are quantized once for the query, key and value projections, and once for the two MLP projections.
+
+| `--quant` | Weights | From |
+|---|---|---|
+| `f32` | f32 | model folder |
+| `int8` | int8, one scale per row | model folder |
+| `int8-dot` | as `int8`, activations also int8 | model folder |
+| `int8-g32`, `int8-g64`, `int8-g128` | int8, one scale per group | model folder |
+| `bf16` | bf16 | model folder |
+| `int4-rtn` | int4 by plain rounding, embedding int8 | model folder |
+| `int4` | int4 with error correction | `.uinfer` file from `uinfer-gptq` |
+
+All of them can be converted to a `.uinfer` file first, except `int4`, which already is one. The loader converts
+one block of rows at a time, so it never holds a second copy of a matrix. A weight that is NaN or infinite is
+an error in the integer formats, and a backend without the kernels for a format says so by name.
 
 ### int8 weights with int8 activations
 
@@ -164,6 +183,9 @@ low, which would make the share look better than it is.
   separately (#132).
 - **Every NEON path runs by name,** `NeonPaths.*`. A CPU picks only its best path, so a mistake in the others
   would show up only on an older machine (#142).
+- **Every format runs through the tiny model,** `WeightFormats.*`: against an f32 model with the same rounded
+  weights, with one and four threads, and token by token against the whole prompt. The last two must give
+  the same bits (#140).
 - **Thread pool tests force the order** instead of waiting for it: `ThreadPool.FreeThreadTakesTheRemainingChunks`
   and `ThreadPool.SlowWorkerIsWaitedForAndHoldsOnlyOneChunk` (#113).
 - **`Convert.RoundTripBitExact`** covers every kind of tensor in a `.uinfer` file, and damaged files are
@@ -199,19 +221,26 @@ low, which would make the share look better than it is.
 
 ## Results
 
-<!-- No numbers until they have been measured on an idle machine and are in bench/results/. -->
+**Speed has not been measured on an idle machine yet**, so this record has no speed numbers, and none of the
+speed limits above has been checked. They will be added from `bench/results/`. The int8-dot and bf16
+limits also still need a run on the real model.
+
+Peak memory of a short `uinfer run` with Qwen2.5-0.5B and 4 threads (#140):
+
+| Format | Peak |
+|---|---|
+| `f32` | 2.044 GB |
+| `bf16` | 1.062 GB |
+| `int8` | 0.568 GB |
+| `int4-rtn` | 0.394 GB |
+| `int4` | 0.389 GB |
+
+`f32`, `int8`, `bf16` and `int4` chose the same first 4 tokens there; `int4-rtn` differed from the third on.
 
 ## Known limits
 
-- Only f32 and int8 run through the model so far. The other formats have kernels, and `--quant` answers with an
-  error that names what is supported.
+- The model does not use `rmsnorm_quant_q8` yet: it runs the RMSNorm and the quantization one after the other.
 - Efficiency cores are a preference, not a guarantee: macOS decides where a thread runs.
 - With the OpenMP build, the scheduling class of the extra threads is left alone.
 - The `sme` backend is experimental: no CI job builds or tests it.
 - The AVX2 kernels don't use F16C, AVX-512 or VNNI, even where the processor has them.
-
-<!--
-To add, once each is on main (nothing below is described above as if it existed):
-- Every format through the model, fused projections (joined q/k/v and gate/up).
-- Results: the idle benchmark, the three gate lines, the bandwidth chart, INT8DOT and BF16 parity lines, load time.
--->
