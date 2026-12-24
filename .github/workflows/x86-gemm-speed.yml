@@ -1,0 +1,61 @@
+name: x86-gemm-speed
+
+# Temporary: compares the old and the new AVX2 GEMM on a real x86_64 machine.
+# Lives only on this branch and is never merged.
+on:
+  push:
+    branches: [test/x86-gemm-speed]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: measure-${{ matrix.run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang cmake ninja-build
+      - name: Build
+        run: |
+          cmake --preset linux-x64
+          cmake --build --preset linux-x64 --target uinfer_micro_bench uinfer_kernels_tests
+      - name: Test
+        run: ctest --preset linux-x64 -R 'GemmF32|Avx2' -E Cli
+      - name: Measure
+        run: |
+          lscpu | head -30
+          build/linux-x64/bin/uinfer_micro_bench \
+            --benchmark_filter='gemm_f32/avx2' \
+            --benchmark_repetitions=5 \
+            --benchmark_min_time=0.2s \
+            --benchmark_enable_random_interleaving=true \
+            --benchmark_format=json > result.json
+          echo "BEGIN_RESULT"
+          python3 - <<'PY'
+          import json, statistics as st
+          rows = {}
+          for b in json.load(open("result.json"))["benchmarks"]:
+              if b.get("run_type") != "iteration":
+                  continue
+              _, side, shape, threads = b["name"].split("/")[:4]
+              rows.setdefault((shape, threads), {}).setdefault(side, []).append(b["real_time"])
+          print("shape threads old_ms new_ms speedup_median speedup_best")
+          for (shape, threads), r in rows.items():
+              new, old = r["avx2"], r["avx2_baseline"]
+              print(shape, threads, f"{st.median(old)/1e6:.3f} {st.median(new)/1e6:.3f}",
+                    f"{st.median(old)/st.median(new):.2f} {min(old)/min(new):.2f}")
+          PY
+          echo "END_RESULT"
