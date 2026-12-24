@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -99,6 +100,30 @@ TEST(Sampler, GreedyTieLowestId) {
   const std::vector<float> flat = {3.0f, 3.0f, 3.0f};
   uinfer::Sampler ties({.temperature = -2.0f, .top_p = 0.5f, .seed = 5});
   EXPECT_EQ(ties.sample(flat), 0);
+}
+
+TEST(Sampler, GreedyMatchesASimpleSearch) {
+  uinfer::Sampler sampler({.temperature = 0.0f, .top_p = 1.0f, .seed = 0});
+  uinfer::Rng rng(3);
+  for (const size_t size : {1, 2, 255, 256, 257, 1000, 4096}) {
+    for (int round = 0; round < 50; ++round) {
+      std::vector<float> logits(size);
+      for (float& value : logits) {
+        // Few different values, so that most rounds have ties, and some that
+        // compare as neither larger nor smaller.
+        const double draw = rng.next_double();
+        value = draw < 0.02 ? std::numeric_limits<float>::quiet_NaN()
+                            : static_cast<float>(std::floor(draw * 300.0)) - 150.0f;
+      }
+      size_t expected = 0;
+      for (size_t i = 1; i < size; ++i) {
+        if (logits[i] > logits[expected]) {
+          expected = i;
+        }
+      }
+      ASSERT_EQ(sampler.sample(logits), static_cast<int32_t>(expected)) << "size " << size;
+    }
+  }
 }
 
 TEST(Sampler, TopPIncludesCrossingToken) {

@@ -2,14 +2,17 @@
 #include <uinfer/tokenizer.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <queue>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -73,48 +76,88 @@ void MergeRanks::add(std::string_view left, std::string_view right, std::int32_t
   pair_rank.emplace(JoinPairKey(left, right), rank);
 }
 
+namespace {
+
+// A symbol is a slice of the word. Merged symbols leave the list, but keep their
+// place in the vector with length 0.
+struct Symbol {
+  std::size_t begin = 0;
+  std::size_t length = 0;
+  std::ptrdiff_t previous = -1;
+  std::ptrdiff_t next = -1;
+};
+
+// The merge of the symbol at `left` with its neighbour, as it was when queued.
+struct Merge {
+  std::int32_t rank = 0;
+  std::ptrdiff_t left = 0;
+  std::size_t left_length = 0;
+  std::size_t right_length = 0;
+
+  // For a queue whose top is the lowest rank, and the leftmost of equal ones.
+  bool operator<(const Merge& other) const {
+    return std::tie(rank, left) > std::tie(other.rank, other.left);
+  }
+};
+
+}  // namespace
+
+// Always applies the leftmost merge of the lowest rank. The queue makes that
+// n log n for a word of n characters.
 std::vector<std::int32_t> bpe_tokenize(const VocabIndex& vocab, const MergeRanks& merges,
                                        std::string_view mapped_word) {
-  std::vector<std::string> symbols;
+  std::vector<Symbol> symbols;
   symbols.reserve(mapped_word.size());
   std::size_t pos = 0;
   while (pos < mapped_word.size()) {
     std::uint32_t codepoint = 0;
     const auto length = decode_codepoint(mapped_word, pos, codepoint);
-    symbols.emplace_back(mapped_word.substr(pos, length));
+    const auto index = static_cast<std::ptrdiff_t>(symbols.size());
+    symbols.push_back({pos, length, index - 1, index + 1});
     pos += length;
   }
+  if (!symbols.empty()) symbols.back().next = -1;
 
-  while (symbols.size() > 1) {
-    std::optional<std::int32_t> best_rank;
-    std::size_t best_pos = 0;
-    for (std::size_t index = 0; index + 1 < symbols.size(); ++index) {
-      const auto rank = merges.find(symbols[index], symbols[index + 1]);
-      if (rank.has_value() && (!best_rank.has_value() || *rank < *best_rank)) {
-        best_rank = rank;
-        best_pos = index;
-      }
+  const auto at = [&symbols](std::ptrdiff_t index) -> Symbol& {
+    return symbols[static_cast<std::size_t>(index)];
+  };
+  const auto text = [mapped_word](const Symbol& symbol) {
+    return mapped_word.substr(symbol.begin, symbol.length);
+  };
+  std::priority_queue<Merge> queue;
+  const auto queue_merge = [&](std::ptrdiff_t left) {
+    if (left < 0 || at(left).next < 0) return;
+    const Symbol& first = at(left);
+    const Symbol& second = at(first.next);
+    if (const auto rank = merges.find(text(first), text(second))) {
+      queue.push({*rank, left, first.length, second.length});
     }
-    if (!best_rank.has_value()) break;
-    const std::string& left = symbols[best_pos];
-    const std::string& right = symbols[best_pos + 1];
-    std::vector<std::string> merged;
-    merged.reserve(symbols.size());
-    for (std::size_t index = 0; index < symbols.size();) {
-      if (index + 1 < symbols.size() && symbols[index] == left && symbols[index + 1] == right) {
-        merged.push_back(left + right);
-        index += 2;
-      } else {
-        merged.push_back(std::move(symbols[index]));
-        index += 1;
-      }
+  };
+  for (std::size_t index = 0; index + 1 < symbols.size(); ++index) {
+    queue_merge(static_cast<std::ptrdiff_t>(index));
+  }
+
+  while (!queue.empty()) {
+    const Merge merge = queue.top();
+    queue.pop();
+    Symbol& left = at(merge.left);
+    // Symbols only grow or go, so equal lengths mean that the pair is unchanged.
+    if (left.length != merge.left_length || left.next < 0 ||
+        at(left.next).length != merge.right_length) {
+      continue;
     }
-    symbols = std::move(merged);
+    Symbol& right = at(left.next);
+    left.length += right.length;
+    left.next = right.next;
+    right.length = 0;
+    if (left.next >= 0) at(left.next).previous = merge.left;
+    queue_merge(left.previous);
+    queue_merge(merge.left);
   }
 
   std::vector<std::int32_t> ids;
-  ids.reserve(symbols.size());
-  for (const auto& symbol : symbols) {
+  for (std::ptrdiff_t index = symbols.empty() ? -1 : 0; index >= 0; index = at(index).next) {
+    const std::string symbol(text(at(index)));
     const auto it = vocab.token_to_id.find(symbol);
     if (it == vocab.token_to_id.end()) {
       throw Error("uinfer::Tokenizer: BPE produced a symbol outside the vocabulary: \"" + symbol +

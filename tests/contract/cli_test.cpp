@@ -997,6 +997,58 @@ TEST(Cli, UinferFileProblemsAreNamed) {
   EXPECT_NE(error_of("").find("neither a model folder nor a .uinfer file"), std::string::npos);
 }
 
+TEST(Cli, ServeHelpAndBadOptions) {
+  const TempDir dir;
+  EXPECT_EQ(RunWithOutput("serve --help", dir.path() / "out", dir.path() / "err"), 0);
+  EXPECT_NE(ReadAll(dir.path() / "out").find("Usage: uinfer serve"), std::string::npos);
+  EXPECT_EQ(ReadAll(dir.path() / "err"), "");
+
+  const std::string model = "serve --model " + TinyFixtureDir().string();
+  for (const std::string& arguments :
+       {std::string("serve"), model + " --port 65536", model + " --port -1", model + " --port x",
+        model + " --max-batch 0", model + " --max-seq 0", model + " --host=", model + " --temp 1",
+        model + " --backend metal"}) {
+    EXPECT_EQ(RunWithOutput(arguments, dir.path() / "out", dir.path() / "err"), 2) << arguments;
+    EXPECT_NE(ReadAll(dir.path() / "err"), "") << arguments;
+    EXPECT_EQ(ReadAll(dir.path() / "out"), "") << arguments;
+  }
+}
+
+TEST(Cli, ServePrintsItsAddressAndEndsWithZeroOnASignal) {
+  const TempDir dir;
+  const std::string model = MakeTinyModelDir(dir, true).string();
+  const std::string out = (dir.path() / "out").string();
+  const std::string err = (dir.path() / "err").string();
+  for (const std::string signal : {"INT", "TERM"}) {
+    // The shell waits for the printed line for as long as the server lives.
+    const std::string script = std::string(UINFER_BIN_DIR) + "/uinfer serve --model " + model +
+                               " --backend ref --threads 1 --port 0 >" + out + " 2>" + err +
+                               " & pid=$!; while ! grep -q listening " + out +
+                               " && kill -0 $pid; do sleep 0.05; done; kill -" + signal +
+                               " $pid; wait $pid";
+    const int status = std::system(script.c_str());
+    EXPECT_TRUE(WIFEXITED(status)) << signal;
+    EXPECT_EQ(WEXITSTATUS(status), 0) << signal << ReadAll(err);
+    EXPECT_TRUE(std::regex_match(
+        ReadAll(out), std::regex("uinfer serve: listening on http://127\\.0\\.0\\.1:[1-9]\\d*\n")))
+        << ReadAll(out);
+    EXPECT_EQ(ReadAll(err), "") << "no warning is needed for a loopback address";
+  }
+}
+
+TEST(Cli, ServeWarnsAboutAPublicAddressAndReportsAFailedBind) {
+  const TempDir dir;
+  const std::string model = MakeTinyModelDir(dir, true).string();
+  // 192.0.2.0/24 is reserved for documentation; no machine has such an address.
+  EXPECT_EQ(RunWithOutput("serve --model " + model + " --backend ref --host 192.0.2.1 --port 0",
+                          dir.path() / "out", dir.path() / "err"),
+            1);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("cannot listen on http://192.0.2.1:0"),
+            std::string::npos);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("there is no authentication"), std::string::npos);
+  EXPECT_EQ(ReadAll(dir.path() / "out"), "");
+}
+
 #else
 TEST(Cli, BinaryUnavailable) { GTEST_SKIP() << "UINFER_BIN_DIR is not defined"; }
 #endif

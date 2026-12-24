@@ -1,8 +1,8 @@
 #include <uinfer/error.h>
 #include <uinfer/tokenizer.h>
 
+#include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -125,6 +125,27 @@ std::size_t WhitespaceRunEnd(std::string_view text, std::size_t pos) {
     cursor += length;
   }
   return cursor;
+}
+
+utf8proc_propval_t CombiningClass(utf8proc_int32_t codepoint) {
+  return utf8proc_get_property(codepoint)->combining_class;
+}
+
+// Canonical ordering: each run of marks with a combining class other than 0 goes
+// in the order of the classes, and marks of the same class keep their order.
+void SortCombiningMarks(std::vector<utf8proc_int32_t>& codepoints) {
+  const auto by_class = [](utf8proc_int32_t a, utf8proc_int32_t b) {
+    return CombiningClass(a) < CombiningClass(b);
+  };
+  const auto is_mark = [](utf8proc_int32_t codepoint) { return CombiningClass(codepoint) != 0; };
+  auto begin = std::find_if(codepoints.begin(), codepoints.end(), is_mark);
+  while (begin != codepoints.end()) {
+    const auto end = std::find_if_not(begin, codepoints.end(), is_mark);
+    if (!std::is_sorted(begin, end, by_class)) {
+      std::stable_sort(begin, end, by_class);
+    }
+    begin = std::find_if(end, codepoints.end(), is_mark);
+  }
 }
 
 }  // namespace
@@ -271,16 +292,34 @@ std::vector<std::pair<std::size_t, std::size_t>> split_pretokens(std::string_vie
 
 std::string nfc_normalize(std::string_view text) {
   if (text.empty()) return {};
-  utf8proc_uint8_t* result = nullptr;
-  const auto options = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE);
-  const auto size = utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(text.data()),
-                                 static_cast<utf8proc_ssize_t>(text.size()), &result, options);
-  if (size < 0 || result == nullptr) {
-    return std::string(text);
+  // The steps of utf8proc_map, except for the order of the combining marks: it
+  // swaps neighbours, which takes minutes for a long run of marks in a bad order.
+  constexpr auto kOptions = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE);
+  constexpr int kMaxDecomposed = 32;  // Of one code point; NFC needs 4.
+  std::vector<utf8proc_int32_t> codepoints;
+  codepoints.reserve(text.size() + 1);
+  const auto* bytes = reinterpret_cast<const utf8proc_uint8_t*>(text.data());
+  const auto size = static_cast<utf8proc_ssize_t>(text.size());
+  int boundary_class = 0;
+  for (utf8proc_ssize_t pos = 0; pos < size;) {
+    utf8proc_int32_t codepoint = 0;
+    const utf8proc_ssize_t length = utf8proc_iterate(bytes + pos, size - pos, &codepoint);
+    if (length <= 0 || codepoint < 0) return std::string(text);  // Not UTF-8.
+    pos += length;
+    utf8proc_int32_t parts[kMaxDecomposed];
+    const utf8proc_ssize_t count =
+        utf8proc_decompose_char(codepoint, parts, kMaxDecomposed, kOptions, &boundary_class);
+    if (count < 0 || count > kMaxDecomposed) return std::string(text);
+    codepoints.insert(codepoints.end(), parts, parts + count);
   }
-  std::string normalized(reinterpret_cast<const char*>(result), static_cast<std::size_t>(size));
-  std::free(result);
-  return normalized;
+  SortCombiningMarks(codepoints);
+
+  // Composes in place and writes UTF-8 over the code points, with a zero behind it.
+  const auto count = static_cast<utf8proc_ssize_t>(codepoints.size());
+  codepoints.push_back(0);
+  const utf8proc_ssize_t written = utf8proc_reencode(codepoints.data(), count, kOptions);
+  if (written < 0) return std::string(text);
+  return {reinterpret_cast<const char*>(codepoints.data()), static_cast<std::size_t>(written)};
 }
 
 }  // namespace uinfer::tokenizer_detail
@@ -305,8 +344,12 @@ std::vector<int32_t> Tokenizer::encode(std::string_view utf8, bool parse_special
       }
       if (word_ids.empty()) {
         word_ids = tokenizer_detail::bpe_tokenize(impl_->vocab, impl_->merges, mapped);
-        const std::lock_guard<std::mutex> lock(impl_->word_cache_mutex);
-        impl_->word_cache.emplace(std::move(mapped), word_ids);
+        if (mapped.size() <= tokenizer_detail::kMaxCachedWordBytes) {
+          const std::lock_guard<std::mutex> lock(impl_->word_cache_mutex);
+          if (impl_->word_cache.size() < tokenizer_detail::kMaxCachedWords) {
+            impl_->word_cache.emplace(std::move(mapped), word_ids);
+          }
+        }
       }
       ids.insert(ids.end(), word_ids.begin(), word_ids.end());
     }
