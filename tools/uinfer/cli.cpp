@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "../../src/model/weight_format.h"
 
 #include <charconv>
 #include <cmath>
@@ -129,10 +130,34 @@ std::string CommandLine::Require(std::string_view name) const {
   return *value;
 }
 
+std::string QuantChoices() {
+  const std::vector<LoadOptions::Quant>& quants = detail::AllQuants();
+  std::string text;
+  for (size_t index = 0; index < quants.size(); ++index) {
+    if (index > 0) {
+      text += index + 1 == quants.size() ? " or " : ", ";
+    }
+    text += quant_name(quants[index]);
+  }
+  return text;
+}
+
+LoadOptions::Quant ParseQuantOption(std::string_view text) {
+  const std::optional<LoadOptions::Quant> quant = parse_quant(text);
+  if (!quant.has_value()) {
+    throw UsageError("invalid value for '--quant': '" + std::string(text) + "' (expected " +
+                     QuantChoices() + ")");
+  }
+  return *quant;
+}
+
 ModelOptions ParseModelOptions(const CommandLine& command_line, bool require_model) {
   ModelOptions options;
   if (const std::optional<std::string> model = command_line.Find("model")) {
     options.model = *model;
+  }
+  if (const std::optional<std::string> tokenizer = command_line.Find("tokenizer")) {
+    options.tokenizer = *tokenizer;
   }
   if (require_model && options.model.empty()) {
     throw UsageError("option '--model' is required");
@@ -141,27 +166,40 @@ ModelOptions ParseModelOptions(const CommandLine& command_line, bool require_mod
     const std::optional<Backend> parsed = parse_backend(*backend);
     if (!parsed.has_value()) {
       throw UsageError("invalid value for '--backend': '" + *backend +
-                       "' (expected ref, neon, accelerate, avx2 or auto)");
+                       "' (expected ref, neon, accelerate, avx2, sme, metal or auto)");
     }
     options.backend = *parsed;
   }
   if (const std::optional<std::string> quant = command_line.Find("quant")) {
-    if (*quant == "f32") {
-      options.quant = LoadOptions::Quant::F32;
-    } else if (*quant == "int8") {
-      options.quant = LoadOptions::Quant::Int8;
-    } else {
-      throw UsageError("invalid value for '--quant': '" + *quant + "' (expected f32 or int8)");
-    }
+    options.quant = ParseQuantOption(*quant);
+  } else if (detail::IsUinferFile(options.model)) {
+    options.quant = detail::ReadUinferQuant(options.model);
   }
-  if (options.quant == LoadOptions::Quant::Int8 && options.backend == Backend::Accelerate) {
-    throw UsageError("--quant int8 is not supported by the accelerate backend (no int8 path)");
+  if (options.quant != LoadOptions::Quant::F32 && options.backend == Backend::Accelerate) {
+    throw UsageError(std::string("--quant ") + quant_name(options.quant) +
+                     " is not supported by the accelerate backend (it runs f32 only)");
   }
   if (const std::optional<std::string> threads = command_line.Find("threads")) {
     options.threads = ParseInt(*threads, "--threads");
     if (options.threads < 0) {
       throw UsageError("invalid value for '--threads': must be >= 0");
     }
+  }
+  if (const std::optional<std::string> efficiency = command_line.Find("threads-e")) {
+    options.efficiency_threads = ParseCount(*efficiency, "--threads-e", 0);
+  }
+  if (const std::optional<std::string> schedule = command_line.Find("schedule")) {
+    if (*schedule == "static") {
+      options.schedule = Schedule::Static;
+    } else if (*schedule == "dynamic") {
+      options.schedule = Schedule::Dynamic;
+    } else {
+      throw UsageError("invalid value for '--schedule': '" + *schedule +
+                       "' (expected static or dynamic)");
+    }
+  } else if (options.efficiency_threads > 0) {
+    // Equal fixed shares would make the fast cores wait for the slow ones.
+    options.schedule = Schedule::Dynamic;
   }
   if (const std::optional<std::string> max_seq = command_line.Find("max-seq")) {
     options.max_seq = ParseInt(*max_seq, "--max-seq");
@@ -201,21 +239,37 @@ std::vector<int32_t> ParseIds(std::string_view text) {
   return ids;
 }
 
-std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options) {
+LoadOptions ToLoadOptions(const ModelOptions& options) {
   LoadOptions load;
   load.backend = options.backend;
   load.quant = options.quant;
   load.threads = options.threads;
+  load.efficiency_threads = options.efficiency_threads;
+  load.schedule = options.schedule;
   load.max_seq = options.max_seq;
-  return Qwen2Model::load(options.model, load);
+  return load;
+}
+
+std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options) {
+  return Qwen2Model::load(options.model, ToLoadOptions(options));
 }
 
 Tokenizer LoadTokenizer(const ModelOptions& options) {
-  return Tokenizer::from_file(options.model / "tokenizer.json");
+  std::filesystem::path folder = options.tokenizer;
+  if (folder.empty()) {
+    folder = detail::IsUinferFile(options.model) ? options.model.parent_path() : options.model;
+  }
+  const std::filesystem::path file = folder / "tokenizer.json";
+  if (options.tokenizer.empty() && detail::IsUinferFile(options.model) &&
+      !std::filesystem::exists(file)) {
+    throw Error("no tokenizer.json next to '" + options.model.string() +
+                "'; pass the model folder that has it with --tokenizer DIR");
+  }
+  return Tokenizer::from_file(file);
 }
 
-const char* QuantName(LoadOptions::Quant quant) {
-  return quant == LoadOptions::Quant::Int8 ? "int8" : "f32";
+const char* ScheduleName(Schedule schedule) {
+  return schedule == Schedule::Dynamic ? "dynamic" : "static";
 }
 
 std::string ResolvedBackend(const Qwen2Model& model) { return model.kernels().name; }

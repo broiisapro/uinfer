@@ -1,13 +1,31 @@
 #include <uinfer/model.h>
 
+#include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include <uinfer/error.h>
+
+static_assert(
+    std::is_same_v<decltype(&uinfer::Qwen2Model::forward_paged),
+                   void (uinfer::Qwen2Model::*)(std::span<const int32_t>, int, uinfer::PagedKVPool&,
+                                                uinfer::BlockTable&, std::span<float>, bool)>);
+static_assert(std::is_same_v<decltype(&uinfer::Qwen2Model::forward_batch),
+                             void (uinfer::Qwen2Model::*)(std::span<const uinfer::BatchItem>,
+                                                          uinfer::PagedKVPool&, std::span<float>)>);
+
+TEST(Contract, BatchItemDefaults) {
+  const uinfer::BatchItem item;
+  EXPECT_EQ(item.token, 0);
+  EXPECT_EQ(item.pos, 0);
+  EXPECT_EQ(item.table, nullptr);
+}
 
 TEST(Contract, Model) {
   const uinfer::LoadOptions options;
