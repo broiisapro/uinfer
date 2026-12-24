@@ -1,4 +1,5 @@
 #include "neon_kernels.h"
+#include "neon_split_gemv.h"
 
 #include <string>
 
@@ -33,7 +34,8 @@ inline float HorizontalSum4(float32x4_t a, float32x4_t b, float32x4_t c, float32
 
 }  // namespace
 
-// y[r] = sum_j (q[r,j] * scale[r]) * x[j] + bias[r], W8A32. The int8 weights
+// y[r] = sum_j (q[r,j] * scale[r]) * x[j] + bias[r], W8A32. CPUs with SDOT use
+// the digit sums of neon_split_gemv.h. Otherwise the int8 weights
 // are widened inside registers and accumulated with vfmaq_f32; the per-row
 // scale is applied once to the finished dot, which differs in rounding from the
 // reference's per-weight dequantization (it stays within INT8_KERNEL_REL_TOL,
@@ -41,6 +43,11 @@ inline float HorizontalSum4(float32x4_t a, float32x4_t b, float32x4_t c, float32
 void NeonGemvQ8(const QMatrix8& w, const float* x, const float* bias, float* y, ThreadPool& pool) {
   if (w.group != 0) {
     throw Error("not implemented: uinfer::gemv_q8 with group != 0 (Phase 2)");
+  }
+  if (SplitGemv<Int8Codes>(
+          w.q, w.cols, w.scale, w.rows, w.cols, w.cols, x, bias, y, [](float s) { return s; },
+          pool)) {
+    return;
   }
   pool.parallel_for(0, w.rows, kRowGrain, [&](int64_t begin, int64_t end) {
     for (int64_t r = begin; r < end; ++r) {
@@ -74,36 +81,34 @@ void NeonGemvQ8(const QMatrix8& w, const float* x, const float* bias, float* y, 
   });
 }
 
-// Y[i,r] = sum_j (q[r,j] * scale[r]) * X[i,j] + bias[r]. Eight tokens or more
-// widen the weights into the tiled f32 GEMM. Fewer use the widening and
-// per-output scale rule of NeonGemvQ8, reusing each weight chunk across four
-// tokens. The choice depends only on `n`; rows are partitioned with grain 16.
-void NeonGemmQ8(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
-                ThreadPool& pool) {
-  if (w.group != 0) {
-    throw Error("not implemented: uinfer::gemm_q8 with group != 0 (Phase 2)");
-  }
-  if (n >= kTiledMinTokens) {
-    NeonGemmWidened(
-        x, bias, y, n, w.rows, w.cols,
-        [&](int64_t row, int col, int count, float* out) {
-          const int8_t* q = w.q + row * w.cols + col;
-          const float scale = w.scale[row];
-          int j = 0;
-          for (; j + 16 <= count; j += 16) {
-            float32x4_t wide[4];
-            WidenInt8x16(q + j, wide[0], wide[1], wide[2], wide[3]);
-            for (int v = 0; v < 4; ++v) {
-              vst1q_f32(out + j + v * 4, vmulq_n_f32(wide[v], scale));
-            }
+// The int8 weights as f32 in the tiled GEMM. Pays for packing from about eight
+// tokens on.
+void NeonGemmQ8Tiled(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
+                     ThreadPool& pool) {
+  NeonGemmWidened(
+      x, bias, y, n, w.rows, w.cols,
+      [&](int64_t row, int col, int count, float* out) {
+        const int8_t* q = w.q + row * w.cols + col;
+        const float scale = w.scale[row];
+        int j = 0;
+        for (; j + 16 <= count; j += 16) {
+          float32x4_t wide[4];
+          WidenInt8x16(q + j, wide[0], wide[1], wide[2], wide[3]);
+          for (int v = 0; v < 4; ++v) {
+            vst1q_f32(out + j + v * 4, vmulq_n_f32(wide[v], scale));
           }
-          for (; j < count; ++j) {
-            out[j] = static_cast<float>(q[j]) * scale;
-          }
-        },
-        pool);
-    return;
-  }
+        }
+        for (; j < count; ++j) {
+          out[j] = static_cast<float>(q[j]) * scale;
+        }
+      },
+      pool);
+}
+
+// The widening and per-output scale rule of NeonGemvQ8, reusing each weight chunk
+// across four tokens.
+void NeonGemmQ8Widen(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
+                     ThreadPool& pool) {
   pool.parallel_for(0, w.rows, kRowGrain, [&](int64_t begin, int64_t end) {
     for (int64_t r = begin; r < end; ++r) {
       const int8_t* row = w.q + r * w.cols;
@@ -197,6 +202,27 @@ void NeonGemmQ8(const float* x, const QMatrix8& w, const float* bias, float* y, 
       }
     }
   });
+}
+
+// Y[i,r] = sum_j (q[r,j] * scale[r]) * X[i,j] + bias[r]. The choice depends only
+// on the CPU, `n` and the shape; rows are partitioned in multiples of 16.
+void NeonGemmQ8(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
+                ThreadPool& pool) {
+  if (w.group != 0) {
+    throw Error("not implemented: uinfer::gemm_q8 with group != 0 (Phase 2)");
+  }
+  if (n == 1) {
+    NeonGemvQ8(w, x, bias, y, pool);
+    return;
+  }
+  if (NeonGemmQ8Split(x, w, bias, y, n, pool)) {
+    return;
+  }
+  if (n >= kTiledMinTokens) {
+    NeonGemmQ8Tiled(x, w, bias, y, n, pool);
+  } else {
+    NeonGemmQ8Widen(x, w, bias, y, n, pool);
+  }
 }
 
 }  // namespace uinfer
