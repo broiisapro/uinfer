@@ -190,24 +190,43 @@ def output_error(weight: torch.Tensor, result: gptq.Q4Matrix, x: torch.Tensor) -
     return torch.linalg.norm(delta @ x.double().T).item()
 
 
+def slow_scale(values: np.ndarray, importance: np.ndarray) -> np.float16:
+    """The best of 31 scales from max/7 down to 0.4 times that, one at a time."""
+    best, least = None, None
+    for step in range(31):
+        factor = np.float32(1.0 - 0.02 * step)
+        scale = np.float16(np.float32(np.abs(values).max()) / np.float32(7.0) * factor)
+        ratio = values / np.float32(scale)
+        codes = np.clip(np.sign(ratio) * np.floor(np.abs(ratio) + 0.5), -8, 7)
+        error = float((importance * (values - codes * np.float32(scale)).astype(np.float64) ** 2).sum())
+        if least is None or error < least * (1 - 1e-6):
+            best, least = scale, error
+    return best
+
+
 def slow_gptq(weight: torch.Tensor, hessian: torch.Tensor, group: int) -> tuple:
-    """GPTQ from its definition: after each column, the best correction of the
-    remaining columns uses a fresh inverse of the remaining Hessian."""
+    """GPTQ from its definition: the most important column first; after each one,
+    the best correction of the rest uses a fresh inverse of their Hessian."""
     w = weight.double().clone()
-    cols = w.shape[1]
-    h = hessian + 0.01 * hessian.diagonal().mean() * torch.eye(cols, dtype=torch.float64)
+    rows, cols = w.shape
+    importance = hessian.diagonal()
+    scales = torch.zeros(rows, cols // group, dtype=torch.float16)
+    for row in range(rows):
+        for g in range(cols // group):
+            part = slice(g * group, (g + 1) * group)
+            scales[row, g] = float(slow_scale(weight[row, part].numpy(), importance[part].numpy()))
+    h = hessian + 0.01 * importance.mean() * torch.eye(cols, dtype=torch.float64)
     codes = torch.zeros(w.shape, dtype=torch.int8)
-    scales = torch.zeros(w.shape[0], cols // group, dtype=torch.float16)
-    for j in range(cols):
-        if j % group == 0:
-            largest = w[:, j : j + group].float().abs().amax(dim=1)
-            scales[:, j // group] = (largest / 7.0).half()
+    left = sorted(range(cols), key=lambda j: -importance[j].item())
+    while left:
+        j = left[0]
         step = scales[:, j // group].float()
         code = gptq.round_half_away(w[:, j].float() / step).clamp(-8, 7)
         codes[:, j] = code.to(torch.int8)
-        inverse = torch.linalg.inv(h[j:, j:])
+        inverse = torch.linalg.inv(h[left][:, left])
         error = w[:, j] - code.double() * step.double()
-        w[:, j:] -= torch.outer(error / inverse[0, 0], inverse[0])
+        w[:, left] -= torch.outer(error / inverse[0, 0], inverse[0])
+        left = left[1:]
     return codes, scales
 
 
@@ -218,10 +237,37 @@ def test_gptq_matches_the_slow_definition():
     codes, scales = slow_gptq(weight, hessian, 32)
     assert torch.equal(result.codes, codes)
     assert torch.equal(result.scales, scales)
-    # The later groups take their scale from corrected weights, not the originals.
-    original = gptq.quantize_rtn(weight, 32).scales
-    assert torch.equal(result.scales[:, 0], original[:, 0])
-    assert not torch.equal(result.scales[:, 1:], original[:, 1:])
+    # The search must have had something to find, and the order must matter here.
+    assert (result.scales < gptq.quantize_rtn(weight, 32).scales).any()
+    assert not torch.equal(hessian.diagonal().argsort(descending=True), torch.arange(96))
+
+
+def test_scale_search_trades_one_large_weight_for_the_others():
+    weight = torch.full((1, 32), 0.1)
+    weight[0, 3] = 1.0
+    even = torch.ones(32)
+    scale = gptq.search_scales(weight, 32, even)
+    assert scale.item() < 1.0 / 7.0
+    # When the large weight is the one that counts, it keeps its exact scale.
+    even[3] = 1e6
+    kept = gptq.search_scales(weight, 32, even)
+    assert abs(7 * kept.item() - 1.0) < abs(7 * scale.item() - 1.0)
+
+
+def test_scale_search_never_does_worse_than_the_largest_weight():
+    weight = random_weight(64, 256, seed=21)
+    importance = torch.rand(256, generator=torch.Generator().manual_seed(21))
+
+    def loss(scales: torch.Tensor) -> torch.Tensor:
+        blocks = weight.reshape(64, 2, 128)
+        step = scales.float().unsqueeze(-1)
+        codes = gptq.round_half_away(blocks / step).clamp(-8, 7)
+        return ((blocks - codes * step) ** 2 * importance.reshape(2, 128)).sum(dim=-1)
+
+    searched = loss(gptq.search_scales(weight, 128, importance))
+    largest = loss(gptq.quantize_rtn(weight, 128).scales)
+    assert (searched <= largest).all()
+    assert searched.sum() < 0.95 * largest.sum()
 
 
 @pytest.mark.parametrize("group", [32, 128])
@@ -237,12 +283,14 @@ def test_gptq_beats_rtn_on_correlated_inputs(group, seed):
 
 
 @pytest.mark.parametrize("group", [32, 128])
-def test_identity_hessian_reduces_to_rtn(group):
+def test_identity_hessian_reduces_to_rounding(group):
     weight = random_weight(16, 256, seed=4)
     result = gptq.quantize_gptq(weight, torch.eye(256), group)
-    rounded = gptq.quantize_rtn(weight, group)
-    assert torch.equal(result.codes, rounded.codes)
-    assert torch.equal(result.scales, rounded.scales)
+    scales = gptq.search_scales(weight, group, torch.ones(256))
+    assert torch.equal(result.scales, scales)
+    step = scales.float().repeat_interleave(group, dim=1)
+    codes = gptq.round_half_away(weight / step).clamp(-8, 7)
+    assert torch.equal(result.codes, codes.to(torch.int8))
 
 
 def test_gptq_leaves_its_arguments_alone():
@@ -522,6 +570,12 @@ def logits_of(model, ids: torch.Tensor) -> torch.Tensor:
         return model(ids, use_cache=False).logits
 
 
+def final_hessian(model, ids: torch.Tensor) -> torch.Tensor:
+    """The Hessian of what the output head sees in the unquantized model."""
+    with torch.no_grad():
+        return hessian_of(model.model(ids, use_cache=False).last_hidden_state.reshape(-1, 64))
+
+
 def test_driver_quantizes_every_linear_and_the_embedding():
     model = tiny_model()
     biases = {k: v.clone() for k, v in model.state_dict().items() if "bias" in k or "norm" in k}
@@ -529,11 +583,11 @@ def test_driver_quantizes_every_linear_and_the_embedding():
     result = gptq.quantize_model(model, token_ids(6, 32, seed=14), group=32, batch_size=4)
 
     expected = {f"model.layers.{i}.{name}.weight" for i in range(3) for name in LINEARS}
-    assert set(result.errors) == expected
+    assert set(result.errors) == set(result.matrices)
     assert set(result.matrices) == expected | {"model.embed_tokens.weight"}
-    # The embedding has no calibration step.
-    rounded = gptq.quantize_rtn(embedding, 32)
-    assert torch.equal(result.matrices["model.embed_tokens.weight"].codes, rounded.codes)
+    # The embedding is calibrated as the output head it also is.
+    head = gptq.quantize_gptq(embedding, final_hessian(tiny_model(), token_ids(6, 32, seed=14)), 32)
+    assert torch.equal(result.matrices["model.embed_tokens.weight"].codes, head.codes)
     # The model now computes with the quantized weights; the rest is untouched.
     state = model.state_dict()
     for name, matrix in result.matrices.items():
@@ -615,7 +669,8 @@ def test_driver_stores_an_untied_head_in_place_of_the_embedding():
     head = model.lm_head.weight.detach().clone()
     result = gptq.quantize_model(model, token_ids(2, 16, seed=19), group=32)
     assert "model.embed_tokens.weight" not in result.matrices
-    expected = gptq.quantize_rtn(head, 32)
+    unquantized = tiny_model(tied=False, layers=1)
+    expected = gptq.quantize_gptq(head, final_hessian(unquantized, token_ids(2, 16, seed=19)), 32)
     assert torch.equal(result.matrices["lm_head.weight"].codes, expected.codes)
 
 

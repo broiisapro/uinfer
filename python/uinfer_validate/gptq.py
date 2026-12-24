@@ -3,9 +3,10 @@
 This is the producer side of FR-3.1. The numbers match the engine's int4 matrix:
 
 - Codes are symmetric int4, limited to [-8, 7]. Each row is cut into groups of
-  32, 64 or 128 columns, and each group has ``scale = max|w| / 7``, stored as
-  float16. Weights are divided by the float16 value that is stored, not by the
-  exact one. Scales are ordered by row, then by group.
+  32, 64 or 128 columns with one scale each, stored as float16. Weights are
+  divided by the float16 value that is stored, not by the exact one. Scales are
+  ordered by row, then by group. Plain rounding uses ``max|w| / 7``; GPTQ
+  searches for the scale with the least error (``search_scales``).
 - Rounding is half away from zero, like ``std::round`` in ``src/quant/int8.cpp``.
 - Two codes share a byte. The low half holds the even column, and a half-byte
   ``n`` means ``n - 8``.
@@ -13,8 +14,8 @@ This is the producer side of FR-3.1. The numbers match the engine's int4 matrix:
 The seven linears of every decoder layer are calibrated on random windows of the
 WikiText-2 train split, which ``scripts/fetch_model.sh --with wikitext-train``
 downloads. The test split, on which perplexity is measured, is refused. The
-embedding has no calibration step and is rounded to nearest; it is also the LM
-head of the tied Qwen2.5 models. Norms and biases stay float32.
+embedding is also the LM head of the tied Qwen2.5 models, and is calibrated as
+that, on the final hidden states. Norms and biases stay float32.
 
 The result is a ``.uinfer`` file (``include/uinfer/format.h``) that the engine
 loads without conversion. Usage errors and missing files exit with status 2
@@ -54,6 +55,9 @@ GROUP_SIZES = (32, 64, 128)
 CODE_MIN = -8
 CODE_MAX = 7
 PERCDAMP = 0.01
+# Scales tried per group, as fractions of max|w| / 7. The largest comes first
+# and wins a tie.
+SCALE_FRACTIONS = tuple(1.0 - 0.02 * step for step in range(31))
 
 UINFER_MAGIC = b"UINF"
 UINFER_VERSION = 1
@@ -151,6 +155,36 @@ def quantize_rtn(weight: torch.Tensor, group: int) -> Q4Matrix:
     return Q4Matrix(codes, scales, group)
 
 
+def search_scales(weight: torch.Tensor, group: int, importance: torch.Tensor) -> torch.Tensor:
+    """The float16 scale of each group of ``weight [out, in]`` with the least error.
+
+    The error of a scale is the squared rounding error of its group, each column
+    weighted by ``importance [in]``. A scale below ``max|w| / 7`` cuts off the
+    largest weights and rounds all the others more finely.
+    """
+    rows, cols = weight.shape
+    scales = torch.empty(rows, cols // group, dtype=torch.float16)
+    for g in range(cols // group):
+        columns = slice(g * group, (g + 1) * group)
+        block, factor = weight[:, columns].float(), importance[columns].float()
+        # Raises when the largest scale does not fit; the others are smaller.
+        best = _group_scale(block)
+        exact = block.abs().amax(dim=-1) / 7.0
+        least = None
+        for fraction in SCALE_FRACTIONS:
+            scale = (exact * fraction).to(torch.float16)
+            delta = block - _encode(block, scale) * scale.float().unsqueeze(-1)
+            error = (delta.square_() * factor).sum(dim=-1)
+            if least is None:
+                least = error
+                continue
+            better = error < least
+            best = torch.where(better, scale, best)
+            least = torch.where(better, error, least)
+        scales[:, g] = best
+    return scales
+
+
 class HessianAccumulator:
     """Collects ``H = 2 X X^T / n`` over batches of one layer's inputs.
 
@@ -216,10 +250,12 @@ def quantize_gptq(
     """Quantize ``weight [out, in]`` so that its outputs, not its entries, stay close.
 
     ``hessian [in, in]`` is ``2 X X^T`` of the layer's inputs, up to a constant
-    factor, which cancels out. Columns are rounded from left to right, and each
-    column's rounding error is moved into the columns that are not fixed yet. A
-    group's scale is set when its first column is reached, from the weights as
-    corrected so far.
+    factor, which cancels out. Its diagonal says how much each column matters.
+    Columns are rounded one at a time, the most important first, and each
+    column's rounding error is moved into the columns that are not fixed yet, so
+    it ends up where it does the least harm. A group's columns are spread over
+    that order, so all scales are set before the first column, from the original
+    weights.
 
     A column whose input was always zero (zero Hessian diagonal) has no effect on
     the calibration outputs; its weights become 0, as in the original algorithm,
@@ -231,30 +267,33 @@ def quantize_gptq(
         raise ValueError(f"Hessian must have shape {(cols, cols)}, got {tuple(hessian.shape)}")
     if not torch.isfinite(hessian).all():
         raise ValueError("Hessian has non-finite values")
-    dead = (hessian.diagonal() == 0).cpu()
+    importance = hessian.diagonal().cpu()
+    dead = importance == 0
     if dead.all():
         raise ValueError("the Hessian has no active input: its diagonal is all zeros")
 
-    factor = inverse_factor(hessian, percdamp)
+    order = torch.argsort(importance, descending=True, stable=True)
+    factor = inverse_factor(hessian.cpu()[order][:, order], percdamp)
     w = _cpu_double_copy(weight)
     w[:, dead] = 0.0
+    scales = search_scales(w, group, importance)
+    w = w[:, order]
     codes = torch.zeros(rows, cols, dtype=torch.int8)
-    scales = torch.zeros(rows, cols // group, dtype=torch.float16)
 
-    for g in range(cols // group):
-        start, end = g * group, (g + 1) * group
-        scale = _group_scale(w[:, start:end].float())
-        scales[:, g] = scale
-        step = scale.double()
+    # Column j of w is column order[j] of the weight.
+    for start in range(0, cols, group):
+        end = start + group
         errors = torch.empty(rows, group, dtype=torch.float64)
         for j in range(start, end):
+            column = int(order[j])
+            scale = scales[:, column // group]
             code = _encode(w[:, j : j + 1].float(), scale).squeeze(1)
-            codes[:, j] = code.to(torch.int8)
-            error = (w[:, j] - code.double() * step) / factor[j, j]
+            codes[:, column] = code.to(torch.int8)
+            error = (w[:, j] - code.double() * scale.double()) / factor[j, j]
             w[:, j:end] -= torch.outer(error, factor[j, j:end])
             errors[:, j - start] = error
-        # The columns after the group need all of its corrections, but not before
-        # their own group starts, so they are applied together.
+        # The columns after this block need all of its corrections, but not
+        # before their own turn, so they are applied together.
         w[:, end:] -= errors @ factor[start:end, end:]
     return Q4Matrix(codes, scales, group)
 
@@ -439,10 +478,11 @@ def quantize_model(
     layer's Hessians exist at any time. The forward passes run on the model's
     device, the quantization itself in float64 on the CPU.
 
-    The embedding, which is also the LM head when the two are tied, has no
-    calibration step: it is rounded to nearest. This happens first, because the
-    engine looks tokens up in the quantized matrix. A model with a separate head
-    gets ``lm_head.weight`` rounded instead, the one matrix the engine keeps.
+    The embedding, which is also the LM head when the two are tied, is calibrated
+    as the head, on the final hidden states of the unquantized model. This happens
+    first, because the engine looks tokens up in the quantized matrix, and so
+    every layer is calibrated behind it. A model with a separate head gets
+    ``lm_head.weight`` quantized instead, the one matrix the engine keeps.
     """
     config = model.config
     if len(set(config.layer_types)) != 1:
@@ -451,11 +491,26 @@ def quantize_model(
     tied = config.tie_word_embeddings
     embedding_name = "model.embed_tokens.weight" if tied else "lm_head.weight"
     embedding = model.model.embed_tokens.weight if tied else model.lm_head.weight
-    matrices = {embedding_name: quantize_rtn(embedding, group)}
-    embedding.copy_(matrices[embedding_name].dequantize())
-    errors = {}
-
     batches = list(calibration_ids.to(embedding.device).split(batch_size))
+    matrices, errors = {}, {}
+
+    def quantize(name: str, weight: torch.Tensor, hessian: torch.Tensor) -> None:
+        matrix = quantize_gptq(weight, hessian, group, percdamp)
+        pair = (
+            output_rms(weight, matrix, hessian),
+            output_rms(weight, quantize_rtn(weight, group), hessian),
+        )
+        matrices[name], errors[name] = matrix, pair
+        weight.copy_(matrix.dequantize())
+        if log is not None:
+            log(f"{name}: output rms {pair[0]:.6g} (round-to-nearest {pair[1]:.6g})")
+
+    seen = HessianAccumulator(config.hidden_size, embedding.device)
+    for batch in batches:
+        seen.add(model.model(batch, use_cache=False).last_hidden_state)
+    quantize(embedding_name, embedding, seen.hessian())
+    del seen
+
     hidden_states, keywords = _first_layer_inputs(model, batches)
     for index, layer in enumerate(model.model.layers):
         linears = {
@@ -465,18 +520,7 @@ def quantize_model(
         }
         hessians = _collect_hessians(layer, linears, hidden_states, keywords)
         for name, linear in linears.items():
-            hessian = hessians.pop(name)
-            matrix = quantize_gptq(linear.weight, hessian, group, percdamp)
-            rounded = quantize_rtn(linear.weight, group)
-            pair = (
-                output_rms(linear.weight, matrix, hessian),
-                output_rms(linear.weight, rounded, hessian),
-            )
-            full_name = f"model.layers.{index}.{name}.weight"
-            matrices[full_name], errors[full_name] = matrix, pair
-            linear.weight.copy_(matrix.dequantize())
-            if log is not None:
-                log(f"{full_name}: output rms {pair[0]:.6g} (round-to-nearest {pair[1]:.6g})")
+            quantize(f"model.layers.{index}.{name}.weight", linear.weight, hessians.pop(name))
         for i, kwargs in enumerate(keywords):
             hidden_states[i] = layer(hidden_states[i], **kwargs)
     return QuantizedModel(matrices, errors)
