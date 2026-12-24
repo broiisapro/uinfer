@@ -14,5 +14,8 @@ endif()
 if(TARGET uinfer_kernels_avx2)
   target_link_libraries(uinfer_kernels_ref PRIVATE uinfer_kernels_avx2)
 endif()
+if(TARGET uinfer_kernels_sme)
+  target_link_libraries(uinfer_kernels_ref PRIVATE uinfer_kernels_sme)
+endif()
 
 uinfer_set_warnings(uinfer_kernels_ref)
