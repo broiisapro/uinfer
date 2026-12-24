@@ -43,9 +43,8 @@ documented accelerate q8 entries are the only skipped tests (#89).
 `Qwen2Model::load(dir, options)` reads `config.json`, opens `model.safetensors`, maps the Hugging Face
 tensor names into `Weights`, converts each BF16 tensor to f32 exactly (a 16-bit left shift), validates
 every shape against the config, and closes the file before returning (#86). Tied checkpoints need no
-`lm_head.weight`; a checkpoint with a separate output matrix is refused with an error (since #114), because `Weights` has
-room for only one.
-Missing and unexpected tensor names are reported together, sorted within each group, and an unsupported
+`lm_head.weight`; a checkpoint with a separate output matrix is refused with an error (since #114),
+because `Weights` has room for only one. Missing and unexpected tensor names are reported together, sorted within each group, and an unsupported
 dtype is rejected with the tensor name. A backend that is not compiled in or not supported at runtime
 fails before the checkpoint is opened, so a bad `--backend` is a fast error (#86).
 
@@ -152,8 +151,8 @@ re-measured value matches the reference within 0.1% (#93).
 ### CLI subcommands and their contract (#88, #90, #94, #95, #99, #101)
 
 One executable dispatches every subcommand from `tools/uinfer/main.cpp`: the ones below, and `convert`,
-which was added later and writes a model as one `.uinfer` file (#114). Every subcommand accepts `--help`, and the shared options are `--model`, `--backend`, `--quant`, `--threads` and `--max-seq`
-(#88). Exit codes are 0 for success, 2 for a usage error (unknown flag, stray argument, missing or
+which was added later and writes a model as one `.uinfer` file (#114). Every subcommand accepts
+`--help`, and the shared options are `--model`, `--backend`, `--quant`, `--threads` and `--max-seq` (#88). Exit codes are 0 for success, 2 for a usage error (unknown flag, stray argument, missing or
 invalid value) and 1 for a runtime failure (#88).
 
 - **`info [--json]`** prints the CPU brand, detected features (NEON/DotProd/I8MM/BF16/SME on arm64;
