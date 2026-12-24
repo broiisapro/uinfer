@@ -31,6 +31,9 @@ namespace uinfer {
 // keeps decoding free of heap allocations. Wider matrices are widened instead.
 constexpr int kSplitMaxCols = 8192;
 constexpr int kSplitRows = 4;
+// The most tokens of the several-row version. Its digits then take 640 KiB for
+// 4864 columns; with longer prompts the tiled f32 GEMM is faster.
+constexpr int kSplitMaxTokens = 32;
 
 // Writes the digits of x as [n / 16 rounded up][4 digits][16], zero padded.
 // Returns false, and leaves the caller to widen, when x is not finite or when one

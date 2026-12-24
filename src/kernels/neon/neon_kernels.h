@@ -11,12 +11,13 @@ namespace uinfer {
 // implementations live in neon_f32.cpp (and neon_q8.cpp once q8 lands). Nothing
 // outside src/kernels/neon includes this header.
 
-// Rows per chunk for one int8 or int4 matrix times one vector: a multiple of 16
-// with at least 131072 weights. Waking the workers takes longer than the product
+// Rows per chunk for an int8 or int4 product, given the multiplications of one
+// row (columns times tokens): a multiple of 16
+// that makes at least 131072 of them. Waking the workers takes longer than the product
 // of a smaller matrix, such as the key and value projections of a 0.5B model.
-inline int64_t NeonGemvRowGrain(int cols) {
+inline int64_t NeonGemvRowGrain(int64_t cols) {
   constexpr int64_t kMinWeights = 131072;
-  const int64_t rows = kMinWeights / std::max(cols, 1);
+  const int64_t rows = kMinWeights / std::max<int64_t>(cols, 1);
   return std::max<int64_t>((rows + 15) / 16 * 16, 16);
 }
 
@@ -39,6 +40,21 @@ void NeonGemmWidened(const float* x, const float* bias, float* y, int n, int m, 
 void NeonGemvQ8(const QMatrix8& w, const float* x, const float* bias, float* y, ThreadPool& pool);
 void NeonGemmQ8(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
                 ThreadPool& pool);
+// Instructions of the integer kernels, to name one in tests.
+enum class NeonInt8Isa { Base, DotProd, I8mm };
+
+// The implementations NeonGemmQ8 chooses between, for tests and benchmarks.
+// Split needs SDOT, at most 8192 columns and 32 tokens. It returns false without
+// writing otherwise, and gives every token the bits of NeonGemvQ8. Widen reads
+// the weights as f32, for four tokens at a time. Tiled goes through the f32 tiles.
+bool NeonGemmQ8Split(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
+                     ThreadPool& pool);
+bool NeonGemmQ8SplitIsa(NeonInt8Isa isa, const float* x, const QMatrix8& w, const float* bias,
+                        float* y, int n, ThreadPool& pool);
+void NeonGemmQ8Widen(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
+                     ThreadPool& pool);
+void NeonGemmQ8Tiled(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
+                     ThreadPool& pool);
 void NeonGemvQ8g(const QMatrix8& w, const float* x, const float* bias, float* y, ThreadPool& pool);
 void NeonGemmQ8g(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
                  ThreadPool& pool);
@@ -56,7 +72,6 @@ void NeonGemmQ8Dot(const int8_t* xq, const float* x_scales, const QMatrix8& w, c
 // The same two kernels with the instruction set named, to test every path on
 // one machine. Base needs plain Armv8.0. Asking for an instruction the CPU does
 // not have is an illegal instruction.
-enum class NeonInt8Isa { Base, DotProd, I8mm };
 void NeonGemvQ8DotIsa(NeonInt8Isa isa, const QMatrix8& w, const int8_t* xq, float x_scale,
                       const float* bias, float* y, ThreadPool& pool);
 void NeonGemmQ8DotIsa(NeonInt8Isa isa, const int8_t* xq, const float* x_scales, const QMatrix8& w,
