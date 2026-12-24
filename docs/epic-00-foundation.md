@@ -172,8 +172,9 @@ it builds the release preset, fetches and verifies the pinned models (cached by 
 
 ### Local verification
 
-Commands and summarized results on the merged main state (everything also passes in the CI jobs
-listed above):
+Commands and summarized results on the main state of that time (a later run lists more tests). The
+`openmp` preset needs `brew install libomp`. `macos-sanitizers.yml` repeats `debug`, `openmp` and
+`x86_64-rosetta` on `macos-latest` every night, since no pull request uses them:
 
 ```
 cmake --preset release        && cmake --build --preset release        && ctest --preset release        # 19/19 passed

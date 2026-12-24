@@ -1,23 +1,31 @@
-# Renders the uinfer chat demo. Place the `uinfer` binary on PATH and run
-# `vhs demo/chat.tape` from the repository root.
+# Records demo/chat.gif: a real chat with the int8 model, summary lines included.
+# Run it from the repository root, after the release build and
+# scripts/fetch_model.sh:
+#
+#   vhs demo/chat.tape
 Output demo/chat.gif
 
+Set Shell "bash"
 Set FontSize 20
 Set Width 1200
-Set Height 720
+Set Height 640
 Set Padding 20
-Set BorderRadius 8
+Set Framerate 24
+Set TypingSpeed 40ms
 Set Theme "Catppuccin Mocha"
-Set Shell "bash"
 
-Type "uinfer chat --model $HOME/.cache/uinfer-models/Qwen2.5-0.5B-Instruct --quant int8"
+Type "./build/release/bin/uinfer chat --model models/Qwen2.5-0.5B-Instruct --quant int8"
 Enter
+# The chat shows "> " when it is ready for the next message.
+Wait+Line@60s /^>\s*$/
+Sleep 1s
+
+Type "Why does the sea have tides? Answer in two sentences."
+Enter
+Wait+Line@60s /^>\s*$/
 Sleep 2s
 
-Type "What is the capital of Canada?"
+Type "Now say it to a five-year-old."
 Enter
-Sleep 15s
-
-Type "/exit"
-Enter
-Sleep 1s
+Wait+Line@60s /^>\s*$/
+Sleep 4s
