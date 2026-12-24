@@ -558,8 +558,10 @@ TEST_P(Int8, GemmMatchesDequantRef) {
   uinfer::ThreadPool pool_one(1);
   uinfer::ThreadPool pool_four(4);
 
-  for (const int n : {1, 3}) {
-    for (const auto& [rows, cols] : Q8GemmShapes()) {
+  // Many tokens on wide rows reach the tiles and blocks of a tiled kernel.
+  const std::vector<std::pair<int, int>> tiled_shapes = {{17, 17}, {13, 2049}, {5, 4871}};
+  for (const int n : {1, 3, 9, 40, 130}) {
+    for (const auto& [rows, cols] : n <= 3 ? Q8GemmShapes() : tiled_shapes) {
       SCOPED_TRACE("N=" + std::to_string(n) + " rows=" + std::to_string(rows) +
                    " cols=" + std::to_string(cols));
       const Q8Data data = MakeRandomQ8(rows, cols, 24000u + 131u * rows + cols + n);
