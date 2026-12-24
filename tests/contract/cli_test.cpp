@@ -210,7 +210,7 @@ TEST(Cli, UnknownCommand) {
 TEST(Cli, HelpIsPerCommand) {
   const TempDir dir;
   for (const std::string command :
-       {"run", "chat", "bench", "dump-logits", "ppl", "info", "convert"}) {
+       {"run", "chat", "bench", "dump-logits", "dump-hidden", "ppl", "info", "convert"}) {
     EXPECT_EQ(RunWithOutput(command + " --help", dir.path() / "out", dir.path() / "err"), 0)
         << command;
     EXPECT_NE(ReadAll(dir.path() / "out").find("Usage: uinfer " + command), std::string::npos)
@@ -229,6 +229,10 @@ TEST(Cli, UnknownFlagsAndBadValuesExitTwo) {
       "run --model " + tiny + " --ids 1 --backend gpu",
       "run --model " + tiny + " --ids 1 --quant q4",
       "run --model " + tiny + " --ids 1 --threads -1",
+      "run --model " + tiny + " --ids 1 --spec-k 4",
+      "run --model " + tiny + " --ids 1 --draft-quant int8",
+      "run --model " + tiny + " --ids 1 --draft " + tiny + " --spec-k 0",
+      "bench --model " + tiny + " --pp 4 --prompts file",
       "run --model " + tiny + " --ids 1 --threads-e -1",
       "run --model " + tiny + " --ids 1 --threads-e many",
       "run --model " + tiny + " --ids 1 --threads-e 2 --schedule guided",
@@ -695,6 +699,68 @@ TEST(Cli, BenchReportsLoadTime) {
       << ReadAll(dir.path() / "err");
   const nlohmann::json record = nlohmann::json::parse(ReadAll(dir.path() / "out"));
   EXPECT_GT(record.at("load_ms").get<double>(), 0.0);
+}
+
+TEST(Cli, DraftModelKeepsTheGreedyOutput) {
+  const TempDir dir;
+  const std::string tiny = TinyFixtureDir().string();
+  const auto run = [&](const std::string& options) {
+    EXPECT_EQ(RunWithOutput("run --model " + tiny + " --ids 5,80,13,42 -n 40 --print-ids" +
+                                " --backend ref --threads 1" + options,
+                            dir.path() / "out", dir.path() / "err"),
+              0)
+        << ReadAll(dir.path() / "err");
+    return ReadAll(dir.path() / "out");
+  };
+  const std::string alone = run("");
+  EXPECT_EQ(ReadAll(dir.path() / "err").find("draft:"), std::string::npos);
+  // The model as its own draft: every guess is right.
+  EXPECT_EQ(run(" --draft " + tiny), alone);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("(100.0%)"), std::string::npos)
+      << ReadAll(dir.path() / "err");
+  EXPECT_EQ(run(" --draft " + tiny + " --draft-quant int8 --spec-k 7"), alone);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("draft: accepted "), std::string::npos);
+}
+
+TEST(Cli, BenchMeasuresPromptsWithAndWithoutADraftModel) {
+  const TempDir dir;
+  const std::filesystem::path model = MakeTinyModelDir(dir, false);
+  const std::filesystem::path tokenizer =
+      std::filesystem::path(UINFER_FIXTURES_DIR) / "qwen2.5-tokenizer";
+  const std::filesystem::path prompts = dir.path() / "prompts.txt";
+  std::ofstream(prompts) << "Hello\n\nCount to three.\r\n";
+  const std::string bench = "bench --model " + model.string() +
+                            " --backend ref --threads 1 --tg 6 --reps 1 --max-seq 128 --json";
+  const auto record = [&](const std::string& options) {
+    EXPECT_EQ(RunWithOutput(bench + options, dir.path() / "out", dir.path() / "err"), 0)
+        << ReadAll(dir.path() / "err");
+    return nlohmann::json::parse(ReadAll(dir.path() / "out"));
+  };
+  const nlohmann::json plain = record(" --pp 4");
+  EXPECT_EQ(plain.at("spec_k"), 0);
+  EXPECT_EQ(plain.at("prompts"), 0);
+  EXPECT_FALSE(plain.contains("draft"));
+  const nlohmann::json drafted = record(" --pp 4 --draft " + model.string() + " --spec-k 3");
+  EXPECT_EQ(drafted.at("spec_k"), 3);
+  EXPECT_EQ(drafted.at("draft"), "f32");
+  EXPECT_EQ(drafted.at("acceptance_rate"), 1.0);
+  EXPECT_GT(drafted.at("tg_tps").at("median").get<double>(), 0.0);
+
+  // The tiny model's vocabulary is smaller than the tokenizer's, so the prompts
+  // are read and turned into ids, and the model then refuses the ids.
+  EXPECT_EQ(
+      RunWithOutput(bench + " --prompts " + prompts.string() + " --tokenizer " + tokenizer.string(),
+                    dir.path() / "out", dir.path() / "err"),
+      1);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("token id"), std::string::npos)
+      << ReadAll(dir.path() / "err");
+  std::ofstream(prompts) << "\n";
+  EXPECT_EQ(
+      RunWithOutput(bench + " --prompts " + prompts.string() + " --tokenizer " + tokenizer.string(),
+                    dir.path() / "out", dir.path() / "err"),
+      1);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("has no prompts"), std::string::npos)
+      << ReadAll(dir.path() / "err");
 }
 
 TEST(Cli, ConvertWritesAFileOrSaysWhyNot) {

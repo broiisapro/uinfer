@@ -13,7 +13,8 @@ else()
     uinfer_kernels_ref
     uinfer_quant
     uinfer_model
-    uinfer_runtime)
+    uinfer_runtime
+    uinfer_spec)
   if(UINFER_HAVE_NEON)
     list(APPEND UINFER_CLI_LIBRARIES uinfer_kernels_neon)
   endif()

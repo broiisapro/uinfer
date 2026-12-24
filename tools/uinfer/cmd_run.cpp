@@ -15,6 +15,7 @@
 
 #include "../../src/runtime/generate_internal.h"
 #include "cli.h"
+#include "draft.h"
 
 namespace uinfer::cli {
 namespace {
@@ -33,6 +34,11 @@ void PrintRunHelp() {
       "  --seed S         sampling seed (default: 0)\n"
       "  --print-ids      print generated ids instead of decoded text\n"
       "  --tokenizer DIR  folder with tokenizer.json (default: next to the weights)\n"
+      "  --draft DIR      smaller model that guesses ahead; the main model checks its\n"
+      "                   guesses, so the output keeps the main model's distribution\n"
+      "  --draft-quant Q  weight format of the draft model (default: f32, or what a\n"
+      "                   .uinfer file holds)\n"
+      "  --spec-k K       tokens the draft model guesses per round (default: 4)\n"
       "  --backend B      ref, neon, accelerate, avx2, sme, metal or auto\n"
       "                   (default: auto)\n"
       "  --quant Q        weight format: f32, int8, int8-dot, int8-g32, int8-g64,\n"
@@ -62,7 +68,7 @@ int RunRun(std::span<const std::string> arguments) {
   const CommandLine command_line(
       arguments,
       {"model", "tokenizer", "prompt", "ids", "n", "temp", "top-p", "seed", "backend", "quant",
-       "threads", "threads-e", "schedule", "max-seq"},
+       "threads", "threads-e", "schedule", "max-seq", "draft", "draft-quant", "spec-k"},
       {"print-ids", "help"});
   if (command_line.Has("help")) {
     PrintRunHelp();
@@ -70,6 +76,7 @@ int RunRun(std::span<const std::string> arguments) {
   }
 
   const ModelOptions options = ParseModelOptions(command_line, true);
+  const std::optional<DraftOptions> draft_options = ParseDraftOptions(command_line, options);
   const std::optional<std::string> prompt_text = command_line.Find("prompt");
   const std::optional<std::string> prompt_ids = command_line.Find("ids");
   if (prompt_text.has_value() == prompt_ids.has_value()) {
@@ -86,6 +93,10 @@ int RunRun(std::span<const std::string> arguments) {
   const bool print_ids = command_line.Has("print-ids");
 
   std::unique_ptr<Qwen2Model> model = LoadModel(options);
+  std::unique_ptr<Qwen2Model> draft;
+  if (draft_options.has_value()) {
+    draft = LoadModel(draft_options->model);
+  }
   const bool has_tokenizer = std::filesystem::is_regular_file(TokenizerFile(options));
   std::optional<Tokenizer> tokenizer;
   std::vector<int32_t> ids;
@@ -132,7 +143,15 @@ int RunRun(std::span<const std::string> arguments) {
     };
   }
 
-  const GenerateResult result = Generate(*model, cache, ids, generate, on_token);
+  GenerateResult result;
+  SpecStats stats;
+  if (draft != nullptr) {
+    KVCache draft_cache(draft->config(), options.max_seq);
+    result = GenerateWithDraft(*model, *draft, cache, draft_cache, ids, generate, draft_options->k,
+                               stats, on_token);
+  } else {
+    result = Generate(*model, cache, ids, generate, on_token);
+  }
 
   if (print_ids) {
     const std::string text = JoinIds(result.ids);
@@ -151,6 +170,11 @@ int RunRun(std::span<const std::string> arguments) {
   const std::string summary = FormatSummaryLine(result, ResolvedBackend(*model),
                                                 quant_name(options.quant), model->pool().size());
   std::fprintf(stderr, "%s\n", summary.c_str());
+  if (draft != nullptr) {
+    std::fprintf(stderr, "draft: accepted %lld of %lld proposed tokens (%.1f%%)\n",
+                 static_cast<long long>(stats.accepted), static_cast<long long>(stats.proposed),
+                 100.0 * AcceptanceRate(stats));
+  }
   return 0;
 }
 
