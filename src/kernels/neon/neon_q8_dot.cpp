@@ -265,15 +265,14 @@ void NeonQuantizeActQ8(const float* x, int n, int8_t* q, float* scale) {
   }
 }
 
-// RMSNorm and quantization in two passes over x instead of four. The first pass
-// finds the sum of squares and max|x * w|, the second writes the codes. The norm
-// scales every element alike, so the largest output is max|x * w| times the norm.
+// RMSNorm and quantization without storing the values in between. The second pass
+// takes the largest normalized value and not max|x * w|, which could overflow or
+// vanish although the normalized values do not.
 void NeonRmsNormQuantQ8(const float* x, const float* w, float eps, int n, int8_t* q, float* scale) {
   if (n < 1) {
     throw Error("rmsnorm_quant_q8: n must be >= 1, got " + std::to_string(n));
   }
   float64x2_t squares[4] = {vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0)};
-  float32x4_t max_v = vdupq_n_f32(0.0f);
   int i = 0;
   for (; i + 8 <= n; i += 8) {
     for (int half = 0; half < 2; ++half) {
@@ -282,20 +281,33 @@ void NeonRmsNormQuantQ8(const float* x, const float* w, float eps, int n, int8_t
       const float64x2_t high = vcvt_high_f64_f32(v);
       squares[half * 2] = vfmaq_f64(squares[half * 2], low, low);
       squares[half * 2 + 1] = vfmaq_f64(squares[half * 2 + 1], high, high);
-      max_v = vmaxq_f32(max_v, vabsq_f32(vmulq_f32(v, vld1q_f32(w + i + half * 4))));
     }
   }
   double sum_squares =
       vaddvq_f64(vaddq_f64(vaddq_f64(squares[0], squares[1]), vaddq_f64(squares[2], squares[3])));
-  float max_abs = vmaxvq_f32(max_v);
   for (; i < n; ++i) {
     sum_squares += static_cast<double>(x[i]) * static_cast<double>(x[i]);
-    max_abs = std::max(max_abs, std::fabs(x[i] * w[i]));
+  }
+  if (sum_squares == 0.0) {
+    // With eps 0 the norm would be infinite, and 0 times infinity is NaN.
+    *scale = 0.0f;
+    std::memset(q, 0, static_cast<size_t>(n));
+    return;
   }
   const float norm =
       static_cast<float>(1.0 / std::sqrt(sum_squares / static_cast<double>(n) + eps));
-  // With eps 0, an all-zero x has an infinite norm; its codes are still 0.
-  const float step = (max_abs == 0.0f) ? 0.0f : max_abs * norm / 127.0f;
+  const auto normalized = [&](int at) {
+    return vmulq_f32(vmulq_n_f32(vld1q_f32(x + at), norm), vld1q_f32(w + at));
+  };
+  float32x4_t max_v = vdupq_n_f32(0.0f);
+  for (i = 0; i + 8 <= n; i += 8) {
+    max_v = vmaxq_f32(max_v, vmaxq_f32(vabsq_f32(normalized(i)), vabsq_f32(normalized(i + 4))));
+  }
+  float max_abs = vmaxvq_f32(max_v);
+  for (; i < n; ++i) {
+    max_abs = std::max(max_abs, std::fabs(x[i] * norm * w[i]));
+  }
+  const float step = max_abs / 127.0f;
   *scale = step;
   if (step == 0.0f) {
     std::memset(q, 0, static_cast<size_t>(n));
@@ -303,10 +315,7 @@ void NeonRmsNormQuantQ8(const float* x, const float* w, float eps, int n, int8_t
   }
   const float32x4_t step_v = vdupq_n_f32(step);
   const int8x16_t lowest = vdupq_n_s8(-127);
-  const auto four = [&](int at) {
-    const float32x4_t y = vmulq_f32(vmulq_n_f32(vld1q_f32(x + at), norm), vld1q_f32(w + at));
-    return vcvtaq_s32_f32(vdivq_f32(y, step_v));
-  };
+  const auto four = [&](int at) { return vcvtaq_s32_f32(vdivq_f32(normalized(at), step_v)); };
   i = 0;
   for (; i + 16 <= n; i += 16) {
     const int16x8_t low = vcombine_s16(vqmovn_s32(four(i)), vqmovn_s32(four(i + 4)));
