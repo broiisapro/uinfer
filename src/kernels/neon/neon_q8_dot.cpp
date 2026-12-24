@@ -188,7 +188,7 @@ void NeonGemvQ8DotIsa(NeonInt8Isa isa, const QMatrix8& w, const int8_t* xq, floa
                       const float* bias, float* y, ThreadPool& pool) {
   CheckMatrix(w, "gemv_q8_dot");
   const auto dot = (isa == NeonInt8Isa::Base) ? &DotBase : &DotSdot;
-  pool.parallel_for(0, w.rows, kRowGrain, [&](int64_t begin, int64_t end) {
+  pool.parallel_for(0, w.rows, NeonGemvRowGrain(w.cols), [&](int64_t begin, int64_t end) {
     for (int64_t r = begin; r < end; ++r) {
       y[r] = Finish(dot(w.q + r * w.cols, xq, w.cols), w.scale[r], x_scale, bias, r);
     }

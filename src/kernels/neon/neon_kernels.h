@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
+
 #include <uinfer/kernels.h>
 
 namespace uinfer {
@@ -7,6 +10,15 @@ namespace uinfer {
 // Internal NEON entry points. neon_kernels.cpp fills the table; the
 // implementations live in neon_f32.cpp (and neon_q8.cpp once q8 lands). Nothing
 // outside src/kernels/neon includes this header.
+
+// Rows per chunk for one int8 or int4 matrix times one vector: a multiple of 16
+// with at least 131072 weights. Waking the workers takes longer than the product
+// of a smaller matrix, such as the key and value projections of a 0.5B model.
+inline int64_t NeonGemvRowGrain(int cols) {
+  constexpr int64_t kMinWeights = 131072;
+  const int64_t rows = kMinWeights / std::max(cols, 1);
+  return std::max<int64_t>((rows + 15) / 16 * 16, 16);
+}
 
 void NeonGemvF32(const float* w, const float* x, const float* bias, float* y, int m, int k,
                  ThreadPool& pool);

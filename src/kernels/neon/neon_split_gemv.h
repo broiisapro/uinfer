@@ -10,6 +10,8 @@
 #include <uinfer/cpu_info.h>
 #include <uinfer/threadpool.h>
 
+#include "neon_kernels.h"
+
 // W * x for integer weights and f32 activations without widening the weights.
 // Internal to src/kernels/neon.
 //
@@ -139,7 +141,6 @@ template <class Codes, class Scale, class LoadScaleFn>
 bool SplitGemv(const typename Codes::Type* w, int64_t stride, const Scale* scales, int rows,
                int cols, int group, const float* x, const float* bias, float* y,
                LoadScaleFn load_scale, ThreadPool& pool) {
-  constexpr int64_t kRowGrain = 16;
   if (!CpuInfo::get().dotprod || cols > kSplitMaxCols) {
     return false;
   }
@@ -150,7 +151,7 @@ bool SplitGemv(const typename Codes::Type* w, int64_t stride, const Scale* scale
   }
   const int64_t scales_per_row = (group == cols) ? 1 : cols / group;
   const float place[4] = {unit * 0x1p24f, unit * 0x1p16f, unit * 0x1p8f, unit};
-  pool.parallel_for(0, rows, kRowGrain, [&](int64_t begin, int64_t end) {
+  pool.parallel_for(0, rows, NeonGemvRowGrain(cols), [&](int64_t begin, int64_t end) {
     const float32x4_t place_v = vld1q_f32(place);
     const auto run = [&]<int Rows>(int64_t r) {
       float32x4_t total[Rows];
