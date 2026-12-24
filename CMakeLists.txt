@@ -12,6 +12,21 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# On Linux, clang links the sanitizer runtime into the program, where the copy of
+# operator new in ThreadSanitizer collides with a test that replaces it. The
+# linux-tsan preset links the shared runtime instead; clang does not record where
+# that library is.
+if(CMAKE_EXE_LINKER_FLAGS MATCHES "-shared-libsan")
+  execute_process(
+    COMMAND "${CMAKE_CXX_COMPILER}" -print-runtime-dir
+    OUTPUT_VARIABLE UINFER_SANITIZER_RUNTIME_DIR
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
+  # In the linker flags rather than CMAKE_BUILD_RPATH: the programs that
+  # dependencies run while configuring need it too.
+  string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,-rpath,${UINFER_SANITIZER_RUNTIME_DIR}")
+endif()
+
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(Options)
 include(Warnings)

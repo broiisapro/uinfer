@@ -35,6 +35,9 @@ void PrintDumpHelp() {
       "  --backend B      ref, neon, accelerate, avx2 or auto (default: auto)\n"
       "  --quant Q        f32 or int8 (default: f32)\n"
       "  --threads K      worker threads, 0 = performance cores (default: 0)\n"
+      "  --threads-e N    extra threads for efficiency cores (default: 0)\n"
+      "  --schedule S     static or dynamic (default: dynamic with --threads-e,\n"
+      "                   else static); never changes any result\n"
       "  --max-seq L      KV cache capacity in positions (default: 2048)\n");
 }
 
@@ -47,9 +50,10 @@ std::filesystem::path HiddenPath(const std::filesystem::path& directory, int lay
 }  // namespace
 
 int RunDumpLogits(std::span<const std::string> arguments) {
-  const CommandLine command_line(
-      arguments, {"model", "ids", "out", "hidden", "backend", "quant", "threads", "max-seq"},
-      {"all", "help"});
+  const CommandLine command_line(arguments,
+                                 {"model", "ids", "out", "hidden", "backend", "quant", "threads",
+                                  "threads-e", "schedule", "max-seq"},
+                                 {"all", "help"});
   if (command_line.Has("help")) {
     PrintDumpHelp();
     return 0;
@@ -69,12 +73,8 @@ int RunDumpLogits(std::span<const std::string> arguments) {
     SafetensorsFile file = SafetensorsFile::open(options.model / "model.safetensors");
     weights = Weights::from_safetensors(file, config, options.quant == LoadOptions::Quant::Int8);
   }
-  LoadOptions load;
-  load.backend = options.backend;
-  load.quant = options.quant;
-  load.threads = options.threads;
-  load.max_seq = options.max_seq;
-  std::shared_ptr<detail::ForwardState> state = detail::BuildForwardState(std::move(weights), load);
+  std::shared_ptr<detail::ForwardState> state =
+      detail::BuildForwardState(std::move(weights), ToLoadOptions(options));
 
   const int n = static_cast<int>(ids.size());
   const int vocab = config.vocab;

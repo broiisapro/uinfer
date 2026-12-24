@@ -201,6 +201,54 @@ void CheckSameOutputTwice(uinfer::Backend backend) {
 
 }  // namespace
 
+// Every kernel splits output rows only, so the split must not change one bit,
+// whichever threads run it and in whatever order.
+TEST(Determinism, EveryThreadMixGivesIdenticalLogits) {
+  const std::vector<int32_t> prompt = FirstPromptIds();
+  for (const uinfer::Backend backend :
+       {uinfer::Backend::Ref, uinfer::Backend::Neon, uinfer::Backend::Avx2}) {
+    if (uinfer::kernels_for(backend) == nullptr) {
+      continue;
+    }
+    for (const auto quant : {uinfer::LoadOptions::Quant::F32, uinfer::LoadOptions::Quant::Int8}) {
+      std::vector<std::vector<float>> expected;
+      for (const uinfer::ThreadPoolOptions& mix : {
+               uinfer::ThreadPoolOptions{1, 0, uinfer::Schedule::Static},
+               uinfer::ThreadPoolOptions{4, 0, uinfer::Schedule::Static},
+               uinfer::ThreadPoolOptions{4, 0, uinfer::Schedule::Dynamic},
+               uinfer::ThreadPoolOptions{1, 2, uinfer::Schedule::Dynamic},
+               uinfer::ThreadPoolOptions{4, 6, uinfer::Schedule::Static},
+               uinfer::ThreadPoolOptions{4, 6, uinfer::Schedule::Dynamic},
+           }) {
+        uinfer::LoadOptions options;
+        options.backend = backend;
+        options.quant = quant;
+        options.threads = mix.threads;
+        options.efficiency_threads = mix.efficiency_threads;
+        options.schedule = mix.schedule;
+        const auto model = uinfer::Qwen2Model::from_weights(LoadTinyWeights(), options);
+        ASSERT_EQ(model->pool().size(), mix.threads + mix.efficiency_threads);
+        ASSERT_EQ(model->pool().schedule(), mix.schedule);
+        // One prompt pass (matrix products) and one step (matrix times vector).
+        uinfer::KVCache cache(model->config(), 512);
+        std::vector<std::vector<float>> logits(2);
+        logits[0].resize(prompt.size() * kVocab);
+        logits[1].resize(kVocab);
+        model->forward(prompt, 0, cache, logits[0], true);
+        const std::vector<int32_t> next = {prompt.front()};
+        model->forward(next, static_cast<int>(prompt.size()), cache, logits[1]);
+        if (expected.empty()) {
+          expected = logits;
+        }
+        EXPECT_TRUE(BitIdentical(logits, expected))
+            << uinfer::backend_name(backend) << " threads=" << mix.threads << "+"
+            << mix.efficiency_threads
+            << (mix.schedule == uinfer::Schedule::Dynamic ? " dynamic" : " static");
+      }
+    }
+  }
+}
+
 TEST(Determinism, SameOutputTwice) {
   CheckSameOutputTwice(uinfer::Backend::Ref);
   if (uinfer::kernels_for(uinfer::Backend::Neon) != nullptr) {
