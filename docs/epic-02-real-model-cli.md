@@ -17,7 +17,7 @@ teacher-forced top-1 agreement (#93).
 | #73 int8 weight-only path | #87 | Per-row int8 linears and embedding, q8 forward branches, backend rejection |
 | #74 real-model parity | #93 | PyTorch fp32 logits/greedy/perplexity/int8 comparison over the real Qwen2.5-0.5B |
 | #75 decode hot path | #96 | Allocation-free warm decode and threaded attention heads |
-| #76 CLI skeleton | #88 | Six subcommands, shared option parsing, `info`, `dump-logits`, `ppl` |
+| #76 CLI skeleton | #88 | The first subcommands, shared option parsing, `info`, `dump-logits`, `ppl` |
 | #77 generation loop | #90 | `Generate`, `uinfer run`, streaming UTF-8, exact summary line |
 | #78 chat | #94 | ChatML template, interactive and one-shot chat, multi-turn KV reuse |
 | #79 benchmark record | #95 | `uinfer bench` table/JSON record and the demo tape |
@@ -43,8 +43,8 @@ documented accelerate q8 entries are the only skipped tests (#89).
 `Qwen2Model::load(dir, options)` reads `config.json`, opens `model.safetensors`, maps the Hugging Face
 tensor names into `Weights`, converts each BF16 tensor to f32 exactly (a 16-bit left shift), validates
 every shape against the config, and closes the file before returning (#86). Tied checkpoints need no
-`lm_head.weight`; an untied checkpoint's `lm_head.weight` is mapped into the single embedding matrix.
-Missing and unexpected tensor names are reported together, sorted within each group, and an unsupported
+`lm_head.weight`; a checkpoint with a separate output matrix is refused with an error (since #114),
+because `Weights` has room for only one. Missing and unexpected tensor names are reported together, sorted within each group, and an unsupported
 dtype is rejected with the tensor name. A backend that is not compiled in or not supported at runtime
 fails before the checkpoint is opened, so a bad `--backend` is a fast error (#86).
 
@@ -84,9 +84,10 @@ maximum |Δlogit| of `3.709e-02` and 98.93% teacher-forced top-1 agreement with 
 ### Real-model parity (#93)
 
 `uinfer-parity --model $UINFER_MODEL_DIR/Qwen2.5-0.5B --engine build/release/bin/uinfer
---check logits,greedy,ppl,int8 --backends ref,neon,accelerate` compares the engine with Hugging Face
+--check logits,greedy,ppl,int8 --backends neon,ref,accelerate` compares the engine with Hugging Face
 fp32 references over the three fixed prompts and the WikiText-2 excerpt, and talks to the engine only
-through the CLI (`dump-logits` → `.npy`, `ppl`, the `run` summary line) (#93). It reports
+through the CLI (`dump-logits` → `.npy`, `ppl`, the `run` summary line) (#93). List `neon` first: greedy
+decoding, perplexity and the int8 check use only the first backend, and `ref` is very slow there. It reports
 `PARITY PASS` per backend, `GREEDY PASS`, `PPL PASS` and `INT8 PASS`; the AVX2 backend is checked
 separately under Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` and is informational because Rosetta timings
 are emulated (#93).
@@ -101,17 +102,19 @@ uv run --project python python python/uinfer_validate/golden_logits.py --model "
 git checkout -- tests/fixtures/qwen-parity/goldens_summary.json
 ```
 
+The output is from the `model-parity` workflow on 2026-12-24, at `f1f1365`:
+
 ```
 $ uv run --project python uinfer-parity --model ~/.cache/uinfer-models/Qwen2.5-0.5B \
-    --engine build/release/bin/uinfer --check logits,greedy,ppl,int8 --backends ref,neon,accelerate
+    --engine build/release/bin/uinfer --check logits,greedy,ppl,int8 --backends neon,ref,accelerate
+PARITY PASS backend=neon dtype=f32 max_abs_diff=0.000190735 top1=100.00%
+PARITY DETAIL backend=neon mean_abs_diff=1.24667e-05 kl_hf_uinfer=9.90335e-11
 PARITY PASS backend=ref dtype=f32 max_abs_diff=0.00018698 top1=100.00%
 PARITY DETAIL backend=ref mean_abs_diff=1.33108e-05 kl_hf_uinfer=9.47031e-11
-PARITY PASS backend=neon dtype=f32 max_abs_diff=0.000282764 top1=100.00%
-PARITY DETAIL backend=neon mean_abs_diff=1.47274e-05 kl_hf_uinfer=1.08755e-10
 PARITY PASS backend=accelerate dtype=f32 max_abs_diff=0.00017643 top1=100.00%
 PARITY DETAIL backend=accelerate mean_abs_diff=1.14493e-05 kl_hf_uinfer=9.12504e-11
 GREEDY PASS prompts=3 tokens=32 identical=3
-PPL PASS uinfer=20.2888 hf=20.2867 rel=0.000100933
+PPL PASS uinfer=20.2888 hf=20.2867 rel=0.000100856
 INT8 PASS ppl_f32=20.2888 ppl_int8=20.3455 ratio=1.0028 top1_vs_f32=96.82%
 exit=0
 ```
@@ -150,9 +153,9 @@ re-measured value matches the reference within 0.1% (#93).
 
 ### CLI subcommands and their contract (#88, #90, #94, #95, #99, #101)
 
-One executable dispatches six subcommands from `tools/uinfer/main.cpp`; every subcommand accepts
-`--help`, and the shared options are `--model`, `--backend`, `--quant`, `--threads` and `--max-seq`
-(#88). Exit codes are 0 for success, 2 for a usage error (unknown flag, stray argument, missing or
+One executable dispatches every subcommand from `tools/uinfer/main.cpp`: the ones below, and `convert`,
+which was added later and writes a model as one `.uinfer` file (#114). Every subcommand accepts
+`--help`, and the shared options are `--model`, `--backend`, `--quant`, `--threads` and `--max-seq` (#88). Exit codes are 0 for success, 2 for a usage error (unknown flag, stray argument, missing or
 invalid value) and 1 for a runtime failure (#88).
 
 - **`info [--json]`** prints the CPU brand, detected features (NEON/DotProd/I8MM/BF16/SME on arm64;

@@ -474,6 +474,35 @@ TEST(UinferFile, RefusedWeightsLeaveTheOldFileAlone) {
   EXPECT_EQ(FilesIn(dir.path()), 1u);
 }
 
+TEST(UinferFile, WeightsTheReaderWouldRefuseAreNotWritten) {
+  const uinfer_test::TempDir dir;
+  const std::filesystem::path path = dir.path() / "model.uinfer";
+  const auto expect = [&](const uinfer::Weights& weights, const std::string& needle) {
+    try {
+      uinfer::write_uinfer(path, weights, Quant::Int8G32);
+      ADD_FAILURE() << "expected uinfer::Error with '" << needle << "'";
+    } catch (const uinfer::Error& error) {
+      EXPECT_NE(std::string(error.what()).find(needle), std::string::npos) << error.what();
+    }
+    EXPECT_EQ(FilesIn(dir.path()), 0u);
+  };
+
+  uinfer::Weights weights = MakeWeights(Quant::Int8G32);
+  weights.config.head_dim = 16;
+  expect(weights, "head_dim");
+
+  weights = MakeWeights(Quant::Int8G32);
+  weights.config.hidden = 132;
+  weights.config.head_dim = 33;
+  weights.q_embed.cols = 132;
+  expect(weights, "132 columns are not a multiple of group 32");
+
+  // The file has no place to say that the output layer is missing.
+  weights = MakeWeights(Quant::Int8G32);
+  weights.has_output_layer = false;
+  expect(weights, "without an output layer");
+}
+
 TEST(UinferFile, AFailedWriteLeavesNothingBehind) {
   const uinfer_test::TempDir dir;
   const uinfer::Weights weights = MakeWeights(Quant::Int8);

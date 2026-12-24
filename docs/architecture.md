@@ -6,10 +6,8 @@ A from-scratch C++20 inference engine for Qwen2.5-0.5B (24 layers, hidden 896, 1
 heads, head_dim 64, SwiGLU MLP 4864, vocab 151,936, tied embeddings). It reads the official safetensors
 weights, tokenizes with its own byte-level BPE, runs the forward pass with a KV cache, and samples. Kernel
 backends: `ref` (scalar oracle), `neon` (hand-written `arm_neon.h`), `accelerate` (Apple vendor baseline,
-f32 only), `avx2` (AVX2+FMA intrinsics). The model runs two weight formats: f32 and int8 weight-only
-(per-output-row scales). Storage and kernels for more formats (grouped int8, int8 with int8 activations, bf16,
-int4) exist, and `--quant` knows their names, but the forward pass does not run them yet and says so; section 6
-says which backend has them.
+f32 only), `avx2` (AVX2+FMA intrinsics). The model runs f32, int8 weight-only (one scale per output
+row or per group), int8 with int8 activations, bf16 and int4; section 6 says which backend has which kernels.
 Python (`python/`) is used only to produce goldens beforehand and to evaluate dumps/benchmarks afterwards.
 
 ### 2. Module map
@@ -23,6 +21,8 @@ Python (`python/`) is used only to produce goldens beforehand and to evaluate du
 | `src/kernels/neon/` | `uinfer_kernels_neon` | NEON kernels (arm64 only) |
 | `src/kernels/accelerate/` | `uinfer_kernels_accelerate` | `cblas_sgemv/sgemm`, vDSP/vForce (Apple only, f32 only) |
 | `src/kernels/avx2/` | `uinfer_kernels_avx2` | AVX2+FMA kernels (x86_64 only, compiled with `-mavx2 -mfma`) |
+| `src/kernels/sme/` | `uinfer_kernels_sme` | Experimental f32 GEMM for the SME matrix unit (only with `UINFER_SME`) |
+| `src/kernels/metal/` | `uinfer_kernels_metal` | `MetalForward`, the GPU kernels and their shader source (only with `UINFER_METAL`) |
 | `src/quant/` | `uinfer_quant` | int8 quantization per row or per group of 32, 64 or 128 columns, int4 rounding (`quantize_rows_q4_rtn`), bf16 matrices |
 | `src/model/` | `uinfer_model` | `Weights` loading/mapping, `KVCache`, RoPE tables, `Qwen2Model::forward` |
 | `src/runtime/` | `uinfer_runtime` | `ThreadPool`, `Rng`, `Sampler`, generation loop, ChatML template, `CpuInfo` |
@@ -102,13 +102,22 @@ Positions are 0-based everywhere (KV cache, RoPE table, `forward`'s `pos0`). Log
 
 `KernelTable` is a struct of function pointers; each backend exports one `const KernelTable&` and fills
 only its own table. `kernels_for(Backend)` returns `nullptr` for a backend that is not compiled in or not
-supported at runtime (AVX2 requires CPUID AVX2+FMA; Accelerate only on Apple). `sme` and `metal` are also
-valid names, for backends whose sources do not exist yet, so `kernels_for` returns `nullptr` for them. `Backend::Auto` resolves to
+supported at runtime (AVX2 requires CPUID AVX2+FMA; Accelerate only on Apple). `Backend::Auto` resolves to
 `neon` on arm64, `avx2` on x86_64 with AVX2+FMA, else `ref`. A backend may leave an entry `nullptr` only
 where the contract says so: the f32 entries are required, those for other weight formats are not.
-`accelerate` has f32 only (`--quant int8 --backend accelerate` is an error), `neon` has everything except
-int4, and `ref` and `avx2` fill every entry. `neon` checks the CPU at run time and uses the int8 and bf16
-dot product and matrix instructions (SDOT, SMMLA, BFDOT, BFMMLA) only where they exist. The `neon` and `avx2` libraries never call Accelerate, BLAS or ggml; a CI check inspects their
+`accelerate` has f32 only (`--quant int8 --backend accelerate` is an error); `ref`, `neon` and
+`avx2` fill every entry. `neon` checks the CPU at run time and uses the int8 and bf16 dot product and matrix
+instructions (SDOT, SMMLA, BFDOT, BFMMLA) only where they exist.
+
+Two more backends are off by default. No pull request builds them; Metal is built and tested every night:
+
+- `sme` (`-DUINFER_SME=ON`, arm64 with SME) has an experimental f32 GEMM on the matrix unit. Its other f32
+  and int8 entries call the NEON kernels, and the newer formats are missing.
+- Metal (`-DUINFER_METAL=ON` or the preset `release-metal`, Apple only) has no `KernelTable`, so `kernels_for`
+  returns `nullptr` for it. `MetalForward` in `metal.h` runs the whole model on the GPU for one sequence, in
+  f32, bf16 or per-row int8. Only its tests use it so far; the command line does not.
+
+The `neon` and `avx2` libraries never call Accelerate, BLAS or ggml; a CI check inspects their
 symbol tables.
 
 Every backend's kernels are tested against `ref` on randomized shapes including sizes that are not
@@ -149,7 +158,7 @@ Real-model checks (`uinfer-parity --check logits,greedy,ppl,int8`) talk to the e
 ### 9. Build, presets and CI
 
 CMake ≥ 3.28 + Ninja + `CMakePresets.json`. Presets (configure, build and test share names): `debug`,
-`release`, `release-metal` (sets `UINFER_METAL`; no Metal sources yet), `asan` (ASan+UBSan), `tsan`, `x86_64-rosetta` (`CMAKE_OSX_ARCHITECTURES=x86_64`, AVX2 backend,
+`release`, `release-metal` (sets `UINFER_METAL`), `asan` (ASan+UBSan), `tsan`, `x86_64-rosetta` (`CMAKE_OSX_ARCHITECTURES=x86_64`, AVX2 backend,
 tests run under Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` so CPUID reports AVX/AVX2), `linux-arm64`, `linux-x64`, `linux-asan`, `linux-tsan`, `openmp`. Dependencies come from `FetchContent`
 pinned to tag + commit SHA, with a SHA256 of each downloaded archive, in `cmake/Dependencies.cmake`
 (GoogleTest, Google Benchmark, nlohmann/json, utf8proc, and metal-cpp when `UINFER_METAL` is on); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedantic`, plus `-Werror` in every
@@ -157,9 +166,10 @@ preset (`cmake/Warnings.cmake` lists exceptions; there are none); formatting: `c
 
 CI checks (required on `main`): `build-test`, `sanitizers`, `tsan`, `avx2-x86_64`, `linux-arm64`,
 `python`, `lint`, all on GitHub's hosted runners, and `required`, which is green only when the other
-seven succeeded. Benchmarks and real-model downloads never run in required CI; `model-parity`
-and `macos-sanitizers` are separate, optional workflows that run every night and by hand: the required
-sanitizer jobs run on arm64 Linux, and only macOS has Accelerate and the thread scheduling classes.
+seven succeeded. Benchmarks and real-model downloads never run in required CI; three
+separate, optional workflows run every night and by hand. `model-parity` compares with PyTorch. `fuzz` feeds
+damaged files to every reader. `macos-sanitizers` runs the sanitizers on macOS, where Accelerate and the
+thread scheduling classes exist, tests the Metal backend, and builds the presets that no pull request uses.
 
 ### 10. Interface contracts
 
@@ -182,10 +192,12 @@ Summary:
 - `tokenizer.h` — `Tokenizer`, `Tokenizer::StreamDecoder`.
 - `rng.h` / `sampler.h` — `Rng` (xoshiro256** seeded by SplitMix64), `SamplerConfig`, `Sampler`.
 - `cpu_info.h` — `CpuInfo` (brand, features, P/E core counts).
-- Declared ahead of their implementation: `paged_kv.h` (`BlockTable`, `PagedKVPool`), `scheduler.h`
-  (`GenRequest`, `Scheduler`), `serve.h` (`ServeOptions`, `serve`), `speculative.h` (`SpecOptions`, `SpecStats`,
-  `speculative_generate`) and `metal.h` (`MetalForward`; `metal_available()` is always false for now). The
-  forward variants in `model.h` for paged caches, batches and hidden states belong to this group too.
+- `metal.h` — `metal_available()`, `MetalForward`; without `UINFER_METAL` the first is false and the second throws.
+- `paged_kv.h` — `BlockTable`, `PagedKVPool`: caches of several sequences in one pool of blocks. `forward_paged` and
+  `forward_batch` in `model.h` use it; no command does yet.
+- Declared ahead of their implementation: `scheduler.h` (`GenRequest`, `Scheduler`), `serve.h` (`ServeOptions`,
+  `serve`), `speculative.h` (`SpecOptions`, `SpecStats`, `speculative_generate`), and in `model.h`
+  `forward_hidden` and `forward_embeddings`.
 
 Interface changes go through a dedicated interface PR before any dependent work.
 
@@ -196,7 +208,7 @@ Interface changes go through a dedicated interface PR before any dependent work.
 | Tokenizer | Own byte-level BPE + utf8proc tables | `tokenizers-cpp` (Rust FFI); `std::regex` pre-tokenizer | Rust toolchain on every target (incl. x86_64/Rosetta and Linux Docker) and a weaker from-scratch claim; `std::regex` lacks `\p{L}`/lookahead and is slow. |
 | Threading | Own persistent `std::thread` pool, static contiguous row chunks | OpenMP (Homebrew libomp); GCD `dispatch_apply` | Apple clang ships no OpenMP and arm64 libomp cannot link into the x86_64 build; GCD is Apple-only and hides partitioning. Static chunks give determinism and cache-line-safe output writes. OpenMP stays an optional comparison build. |
 | Kernel dispatch | Function-pointer table per backend, chosen once at load | Virtual interface; templates/compile-time backend | One indirect call per kernel is negligible against 0.5–2 GB of weight traffic per token; lets one binary hold several backends for runtime selection and parameterized tests. |
-| Weight precision at rest | f32 copy, or int8 + f32 per-row scales | Keep bf16 mmap and widen on the fly | The f32 path is a clean baseline to measure int8 against; bf16 kernels exist, but the model does not run them yet. |
+| Weight precision at rest | One copy in the format of `--quant`, f32 by default | Keep the bf16 checkpoint mapped and widen on the fly | The f32 path is a clean baseline to measure the other formats against. |
 | Tensor data access | `pread` into a reused 4 MiB block | Convert straight from the whole-file mapping | Mapped pages of the checkpoint would stay resident next to the converted weights. |
 | int8 load path | Quantize row blocks as they are read | Load all f32 then quantize; quantize tensor-by-tensor from the mmap | Keeps int8 peak RSS ≤ 1.0 GB. Scales are per row, so the result is the same as quantizing the whole matrix. |
 | Weight orientation | HF `[out, in]` | Transpose to `[in, out]` | GEMV reads contiguous rows; output-row partitioning and per-row scales fall out naturally. |
