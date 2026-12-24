@@ -10,9 +10,6 @@ using namespace metal;
 
 struct MatmulParams { uint tokens, rows, cols, first_token, first_row, has_bias; };
 
-template <typename W4, typename W1>
-struct Weights { using Four = W4; using One = W1; };
-
 // Y[t, r] = X[t] . W[r] (* scale[r]) + bias[r] for a tile of NT tokens x NR rows.
 // Every output adds in the same order (four chains in steps of four columns, the
 // chains joined pairwise, then the last columns), whatever the tile, so cutting
@@ -98,7 +95,7 @@ kernel void rmsnorm(device const float* x [[buffer(0)]], device const float* w [
   for (uint i = 0; i < p.n; ++i) out[i] = in[i] / largest / norm * w[i];
 }
 
-struct RopeParams { uint heads, head_dim, first_pos, rotate, head_stride, pos_stride, out_offset; };
+struct RopeParams { uint heads, head_dim, first_pos, rotate, head_stride, pos_stride; };
 
 // Rotates (or only copies) v[token][head][head_dim]. The output strides let the
 // same kernel work in place and write into the cache.
@@ -109,7 +106,7 @@ kernel void rope(device const float* v [[buffer(0)]], device float* out [[buffer
   const uint half_dim = p.head_dim / 2;
   const uint i = at.x;
   device const float* in = v + (ulong(at.z) * p.heads + at.y) * p.head_dim;
-  device float* to = out + p.out_offset + ulong(at.y) * p.head_stride + ulong(at.z) * p.pos_stride;
+  device float* to = out + ulong(at.y) * p.head_stride + ulong(at.z) * p.pos_stride;
   const float v0 = in[i];
   const float v1 = in[i + half_dim];
   float c = 1.0f;

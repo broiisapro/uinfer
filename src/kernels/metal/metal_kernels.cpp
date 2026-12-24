@@ -80,8 +80,8 @@ void metal_rope(float* v, int n_heads, int head_dim, const float* cos, const flo
   const Buffer sin_row = engine.make_buffer(sin, Bytes(head_dim / 2));
   const uint32_t dim = static_cast<uint32_t>(head_dim);
   Engine::Pass pass(engine);
-  pass.rope(values.get(), values.get(), cos_row.get(), sin_row.get(), 1,
-            {static_cast<uint32_t>(n_heads), dim, 0, 1, dim, 0, 0});
+  pass.rope(values.get(), values.get(), 0, cos_row.get(), sin_row.get(), 1,
+            {static_cast<uint32_t>(n_heads), dim, 0, 1, dim, 0});
   pass.finish();
   CopyOut(values, v, floats);
 }

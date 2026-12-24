@@ -172,10 +172,10 @@ void Engine::Pass::rmsnorm(MTL::Buffer* x, MTL::Buffer* w, MTL::Buffer* y, uint3
   run("rmsnorm", MTL::Size(tokens, 1, 1));
 }
 
-void Engine::Pass::rope(MTL::Buffer* v, MTL::Buffer* out, MTL::Buffer* cos, MTL::Buffer* sin,
-                        uint32_t tokens, const RopeParams& params) {
+void Engine::Pass::rope(MTL::Buffer* v, MTL::Buffer* out, size_t out_offset, MTL::Buffer* cos,
+                        MTL::Buffer* sin, uint32_t tokens, const RopeParams& params) {
   encoder_->setBuffer(v, 0, 0);
-  encoder_->setBuffer(out, 0, 1);
+  encoder_->setBuffer(out, out_offset * sizeof(float), 1);
   encoder_->setBuffer(cos, 0, 2);
   encoder_->setBuffer(sin, 0, 3);
   encoder_->setBytes(&params, sizeof(params), 4);

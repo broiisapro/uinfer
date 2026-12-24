@@ -26,7 +26,7 @@ struct NormParams {
   float eps;
 };
 struct RopeParams {
-  uint32_t heads, head_dim, first_pos, rotate, head_stride, pos_stride, out_offset;
+  uint32_t heads, head_dim, first_pos, rotate, head_stride, pos_stride;
 };
 struct AttentionParams {
   uint32_t heads, group, head_dim, first_pos, stride;
@@ -67,8 +67,9 @@ class Engine {
                 uint32_t tokens);
     void rmsnorm(MTL::Buffer* x, MTL::Buffer* w, MTL::Buffer* y, uint32_t tokens,
                  const NormParams& params);
-    void rope(MTL::Buffer* v, MTL::Buffer* out, MTL::Buffer* cos, MTL::Buffer* sin, uint32_t tokens,
-              const RopeParams& params);
+    // `out_offset` counts floats.
+    void rope(MTL::Buffer* v, MTL::Buffer* out, size_t out_offset, MTL::Buffer* cos,
+              MTL::Buffer* sin, uint32_t tokens, const RopeParams& params);
     void attention(MTL::Buffer* q, MTL::Buffer* k, MTL::Buffer* v, size_t kv_offset,
                    MTL::Buffer* out, uint32_t tokens, const AttentionParams& params);
     void silu_mul(MTL::Buffer* gate, MTL::Buffer* up, MTL::Buffer* out, size_t n);

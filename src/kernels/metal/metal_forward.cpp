@@ -232,13 +232,13 @@ void MetalForward::Impl::run(std::span<const int32_t> tokens, int n_logits) {
     pass.matmul(layer.wq, xn.get(), 0, layer.bq.get(), q.get(), n);
     pass.matmul(layer.wk, xn.get(), 0, layer.bk.get(), k.get(), n);
     pass.matmul(layer.wv, xn.get(), 0, layer.bv.get(), v.get(), n);
-    pass.rope(q.get(), q.get(), cos.get(), sin.get(), n,
-              {heads, head_dim, pos0, 1, head_dim, heads * head_dim, 0});
+    pass.rope(q.get(), q.get(), 0, cos.get(), sin.get(), n,
+              {heads, head_dim, pos0, 1, head_dim, heads * head_dim});
     const size_t cache_offset = cache_at + size_t{pos0} * head_dim;
-    pass.rope(k.get(), cache_k.get(), cos.get(), sin.get(), n,
-              {kv_heads, head_dim, pos0, 1, head_stride, head_dim, U32(cache_offset)});
-    pass.rope(v.get(), cache_v.get(), cos.get(), sin.get(), n,
-              {kv_heads, head_dim, pos0, 0, head_stride, head_dim, U32(cache_offset)});
+    pass.rope(k.get(), cache_k.get(), cache_offset, cos.get(), sin.get(), n,
+              {kv_heads, head_dim, pos0, 1, head_stride, head_dim});
+    pass.rope(v.get(), cache_v.get(), cache_offset, cos.get(), sin.get(), n,
+              {kv_heads, head_dim, pos0, 0, head_stride, head_dim});
     pass.attention(q.get(), cache_k.get(), cache_v.get(), cache_at, attn.get(), n,
                    {heads, heads / kv_heads, head_dim, pos0, head_stride});
     pass.matmul(layer.wo, attn.get(), 0, nullptr, hidden.get(), n);
