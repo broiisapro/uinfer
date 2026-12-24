@@ -6,7 +6,9 @@ A from-scratch C++20 inference engine for Qwen2.5-0.5B (24 layers, hidden 896, 1
 heads, head_dim 64, SwiGLU MLP 4864, vocab 151,936, tied embeddings). It reads the official safetensors
 weights, tokenizes with its own byte-level BPE, runs the forward pass with a KV cache, and samples. Kernel
 backends: `ref` (scalar oracle), `neon` (hand-written `arm_neon.h`), `accelerate` (Apple vendor baseline,
-f32 only), `avx2` (AVX2+FMA intrinsics). Weight formats: f32 and int8 weight-only (per-output-row scales).
+f32 only), `avx2` (AVX2+FMA intrinsics). The CLI and the loader run two weight formats: f32 and int8
+weight-only (per-output-row scales). Storage and kernels for more formats (grouped int8, int8 with int8
+activations, bf16, int4) exist, but are not connected to the loader yet; section 6 says which backend has them.
 Python (`python/`) is used only to produce goldens beforehand and to evaluate dumps/benchmarks afterwards.
 
 ### 2. Module map
@@ -14,19 +16,19 @@ Python (`python/`) is used only to produce goldens beforehand and to evaluate du
 | Directory | Library target | Responsibility |
 |---|---|---|
 | `include/uinfer/` | `uinfer::uinfer` (INTERFACE) | Public headers; the frozen interface contracts below |
-| `src/io/` | `uinfer_io` | safetensors reader (mmap for the header and views, `pread` for tensor data), `config.json`, BF16→F32, `.npy` read/write |
+| `src/io/` | `uinfer_io` | safetensors reader (mmap for the header and views, `pread` for tensor data), `config.json`, BF16→F32, `.npy` read/write, `.uinfer` weight files (`write_uinfer`, `read_uinfer`) |
 | `src/tokenizer/` | `uinfer_tokenizer` | NFC, special-token split, Qwen2 pre-tokenizer (hand-written matcher), byte-level map, BPE merges, streaming UTF-8 decode |
 | `src/kernels/registry.cpp` + `src/kernels/ref/` | `uinfer_kernels_ref` | `kernels_for()` dispatch; scalar reference kernels (the oracle) |
 | `src/kernels/neon/` | `uinfer_kernels_neon` | NEON kernels (arm64 only) |
 | `src/kernels/accelerate/` | `uinfer_kernels_accelerate` | `cblas_sgemv/sgemm`, vDSP/vForce (Apple only, f32 only) |
 | `src/kernels/avx2/` | `uinfer_kernels_avx2` | AVX2+FMA kernels (x86_64 only, compiled with `-mavx2 -mfma`) |
-| `src/quant/` | `uinfer_quant` | int8 per-row quantization (int4 in Phase 3) |
+| `src/quant/` | `uinfer_quant` | int8 quantization per row or per group of 32, 64 or 128 columns, int4 rounding (`quantize_rows_q4_rtn`), bf16 matrices |
 | `src/model/` | `uinfer_model` | `Weights` loading/mapping, `KVCache`, RoPE tables, `Qwen2Model::forward` |
 | `src/runtime/` | `uinfer_runtime` | `ThreadPool`, `Rng`, `Sampler`, generation loop, ChatML template, `CpuInfo` |
 | `tools/uinfer/` | `uinfer` (exe) | CLI: `run`, `chat`, `bench`, `dump-logits`, `ppl`, `info` |
 | `tests/<module>/` | `uinfer_<module>_tests` (exe) | GoogleTest, discovered by `gtest_discover_tests` |
-| `bench/micro/` | `uinfer_micro_bench` (exe) | Google Benchmark kernel microbenchmarks |
-| `python/uinfer_validate/` | `uinfer-parity`, `uinfer-bench`, `uinfer-report` | goldens, parity, perplexity, benchmarks, report |
+| `bench/micro/` | `uinfer_micro_bench` (exe) | Google Benchmark kernel microbenchmarks and a memory bandwidth test |
+| `python/uinfer_validate/` | `uinfer-parity`, `uinfer-bench`, `uinfer-report`, `uinfer-gptq` | goldens, parity, perplexity, benchmarks, report, GPTQ int4 codes |
 | `scripts/` | — | `fetch_model.sh`, `models.lock`, `gen_thresholds.py`, `check_no_foreign_kernels.sh`, `build_llamacpp.sh`, `profile.sh`, `ci/` (one script per CI job) |
 
 All binaries are written to `build/<preset>/bin/`. Each module adds its own sources in its own
@@ -78,7 +80,12 @@ Positions are 0-based everywhere (KV cache, RoPE table, `forward`'s `pos0`). Log
 - Linear weights: HF orientation `[out, in]`, row-major, f32 or int8. Output rows are both the threading
   axis and the int8 scale axis.
 - int8: `q` row-major `[rows, cols]` int8 in [-127, 127]; `scale[r] = max_j |W[r,j]| / 127`;
-  `q = round_half_away_from_zero(W / scale)`; group size 0 = one scale per row (groups along K in Phase 2).
+  `q = round_half_away_from_zero(W / scale)`; group size 0 = one scale per row. With a group of 32, 64 or 128,
+  `scale` is `[rows, cols / group]` and each scale covers that many neighbouring columns.
+- int4: two codes per byte (even column in the low half), stored as `code + 8`, codes in [-8, 7]; one f16
+  scale per group, `[rows, cols / group]`.
+- bf16: row-major `[rows, cols]`, the upper 16 bits of each f32.
+- `.uinfer` files: a JSON header and 64-byte-aligned blocks in these layouts; `format.h` has the byte layout.
 - Embedding / LM head: one `[vocab, hidden]` matrix used twice. The lookup copies (f32) or dequantizes
   (int8) a single row.
 - KV cache: f32 `[layer][kv_head][pos][head_dim]`, capacity `max_seq` fixed at construction.
@@ -89,23 +96,26 @@ Positions are 0-based everywhere (KV cache, RoPE table, `forward`'s `pos0`). Log
 
 `KernelTable` is a struct of function pointers; each backend exports one `const KernelTable&` and fills
 only its own table. `kernels_for(Backend)` returns `nullptr` for a backend that is not compiled in or not
-supported at runtime (AVX2 requires CPUID AVX2+FMA; Accelerate only on Apple). `Backend::Auto` resolves to
+supported at runtime (AVX2 requires CPUID AVX2+FMA; Accelerate only on Apple). `sme` and `metal` are also
+valid names, for backends whose sources do not exist yet, so `kernels_for` returns `nullptr` for them. `Backend::Auto` resolves to
 `neon` on arm64, `avx2` on x86_64 with AVX2+FMA, else `ref`. A backend may leave an entry `nullptr` only
-where the contract says so (`accelerate` has no q8 entries; `--quant int8 --backend accelerate` is an
-error). The `neon` and `avx2` libraries never call Accelerate, BLAS or ggml; a CI check inspects their
+where the contract says so: the f32 entries are required, those for other weight formats are not.
+`accelerate` has f32 only (`--quant int8 --backend accelerate` is an error), `neon` has f32 and per-row int8,
+and `ref` and `avx2` fill every entry, including grouped int8, int8 dot products, bf16 and int4. The `neon` and `avx2` libraries never call Accelerate, BLAS or ggml; a CI check inspects their
 symbol tables.
 
 Every backend's kernels are tested against `ref` on randomized shapes including sizes that are not
-multiples of 16 and K = 1 (`CompiledBackends/Kernels.*`, and `CompiledBackends/Int8.*` for the q8
-entries, parameterized over the compiled backends). `ref` is itself
-validated against NumPy-produced goldens.
+multiples of 16 and K = 1 (`CompiledBackends/Kernels.*`, `CompiledBackends/Int8.*` for the per-row
+int8 entries and `CompiledBackends/QuantKernels.*` for the other formats, parameterized over the compiled
+backends). `ref` is itself validated against NumPy-produced goldens.
 
 ### 7. Threading and determinism
 
 `ThreadPool(n)` is persistent (n includes the calling thread; workers spin briefly then park on a
 condition variable). `parallel_for(begin, end, grain, fn)` splits `[begin, end)` into at most n contiguous
 chunks whose sizes (except possibly the last) are multiples of `grain`; the partition depends only on
-(range, grain, n), never on timing. The `ref`, `neon` and `avx2` GEMV/GEMM pass `grain = 16` rows so no two threads write the same
+(range, grain, n), never on timing. (`threadpool.h` also declares a shared chunk queue and efficiency-core
+workers; the pool does not implement them yet.) The `ref`, `neon` and `avx2` GEMV/GEMM pass `grain = 16` rows so no two threads write the same
 64-byte cache line of the output; decode attention splits the query heads (`grain = 1`). Reductions are
 never split across threads in Phase 1, so with these backends a given thread count + binary produces
 bit-identical logits run to run (`Determinism.SameOutputTwice` requires bit equality for `ref` and
@@ -129,10 +139,10 @@ Real-model checks (`uinfer-parity --check logits,greedy,ppl,int8`) talk to the e
 ### 9. Build, presets and CI
 
 CMake ≥ 3.28 + Ninja + `CMakePresets.json`. Presets (configure, build and test share names): `debug`,
-`release`, `asan` (ASan+UBSan), `tsan`, `x86_64-rosetta` (`CMAKE_OSX_ARCHITECTURES=x86_64`, AVX2 backend,
+`release`, `release-metal` (sets `UINFER_METAL`; no Metal sources yet), `asan` (ASan+UBSan), `tsan`, `x86_64-rosetta` (`CMAKE_OSX_ARCHITECTURES=x86_64`, AVX2 backend,
 tests run under Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` so CPUID reports AVX/AVX2), `linux-arm64`, `linux-x64`, `openmp`. Dependencies come from `FetchContent`
 pinned to tag + commit SHA, with a SHA256 of each downloaded archive, in `cmake/Dependencies.cmake`
-(GoogleTest, Google Benchmark, nlohmann/json, utf8proc); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedantic`, plus `-Werror` in every
+(GoogleTest, Google Benchmark, nlohmann/json, utf8proc, and metal-cpp when `UINFER_METAL` is on); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedantic`, plus `-Werror` in every
 preset (`cmake/Warnings.cmake` lists exceptions; there are none); formatting: `clang-format` from the pinned PyPI wheel.
 
 CI checks (required on `main`): `build-test`, `sanitizers`, `tsan`, `avx2-x86_64`, `linux-arm64`,
@@ -147,18 +157,24 @@ Summary:
 
 - `error.h` — `uinfer::Error : std::runtime_error`.
 - `tensor.h` — `DType {F32, F16, BF16, I8}`, `dtype_size()`, `TensorView` (zero-copy view into an mmap),
-  `QMatrix8` (non-owning int8 matrix view + scales).
+  `QMatrix8`, `QMatrix4`, `QMatrixBF16` (non-owning matrix views), `f16_to_f32`, `f32_to_f16`.
 - `safetensors.h` — `SafetensorsFile::open/find/names/metadata/read_tensor_range/read_tensor_into`; `bf16_to_f32`.
 - `config.h` — `ModelConfig::from_json` (+ derived `head_dim`, `n_kv_groups()`).
 - `npy.h` — `write_npy_f32`, `read_npy_f32`.
-- `threadpool.h` — `FunctionRef`, `ThreadPool`.
+- `threadpool.h` — `FunctionRef`, `Schedule`, `ThreadPoolOptions`, `ThreadPool`.
 - `kernels.h` — `KernelTable`, `Backend`, `kernels_for`, `backend_name`, `parse_backend`, `resolve_auto`.
-- `quant.h` — `Q8Matrix` (owning), `quantize_rows_q8`, `dequantize_row_q8`.
+- `quant.h` — `Q8Matrix`, `Q4Matrix`, `BF16Matrix` (owning), `quantize_rows_q8`, `dequantize_row_q8`,
+  `quantize_rows_q4_rtn`, `dequantize_row_q4`, `to_bf16_matrix`.
+- `format.h` — `write_uinfer`, `read_uinfer`.
 - `kv_cache.h` — `KVCache`.
-- `model.h` — `LayerWeights`, `Weights`, `LoadOptions`, `Qwen2Model`.
+- `model.h` — `LayerWeights`, `Weights`, `LoadOptions`, `quant_name`, `parse_quant`, `BatchItem`, `Qwen2Model`.
 - `tokenizer.h` — `Tokenizer`, `Tokenizer::StreamDecoder`.
 - `rng.h` / `sampler.h` — `Rng` (xoshiro256** seeded by SplitMix64), `SamplerConfig`, `Sampler`.
 - `cpu_info.h` — `CpuInfo` (brand, features, P/E core counts).
+- Declared ahead of their implementation: `paged_kv.h` (`BlockTable`, `PagedKVPool`), `scheduler.h`
+  (`GenRequest`, `Scheduler`), `serve.h` (`ServeOptions`, `serve`), `speculative.h` (`SpecOptions`, `SpecStats`,
+  `speculative_generate`) and `metal.h` (`MetalForward`; `metal_available()` is always false for now). The
+  forward variants in `model.h` for paged caches, batches and hidden states belong to this group too.
 
 Interface changes go through a dedicated interface PR before any dependent work.
 
@@ -169,12 +185,12 @@ Interface changes go through a dedicated interface PR before any dependent work.
 | Tokenizer | Own byte-level BPE + utf8proc tables | `tokenizers-cpp` (Rust FFI); `std::regex` pre-tokenizer | Rust toolchain on every target (incl. x86_64/Rosetta and Linux Docker) and a weaker from-scratch claim; `std::regex` lacks `\p{L}`/lookahead and is slow. |
 | Threading | Own persistent `std::thread` pool, static contiguous row chunks | OpenMP (Homebrew libomp); GCD `dispatch_apply` | Apple clang ships no OpenMP and arm64 libomp cannot link into the x86_64 build; GCD is Apple-only and hides partitioning. Static chunks give determinism and cache-line-safe output writes. OpenMP stays an optional comparison build. |
 | Kernel dispatch | Function-pointer table per backend, chosen once at load | Virtual interface; templates/compile-time backend | One indirect call per kernel is negligible against 0.5–2 GB of weight traffic per token; lets one binary hold several backends for runtime selection and parameterized tests. |
-| Weight precision at rest | f32 copy, or int8 + f32 per-row scales | Keep bf16 mmap and widen on the fly | Phase 1 measures a clean f32 baseline and the int8 speedup; bf16 compute is Phase 2 (FR-2.3). |
+| Weight precision at rest | f32 copy, or int8 + f32 per-row scales | Keep bf16 mmap and widen on the fly | The f32 path is a clean baseline to measure int8 against; bf16 kernels exist, but the loader does not use them yet. |
 | Tensor data access | `pread` into a reused 4 MiB block | Convert straight from the whole-file mapping | Mapped pages of the checkpoint would stay resident next to the converted weights. |
 | int8 load path | Quantize row blocks as they are read | Load all f32 then quantize; quantize tensor-by-tensor from the mmap | Keeps int8 peak RSS ≤ 1.0 GB. Scales are per row, so the result is the same as quantizing the whole matrix. |
 | Weight orientation | HF `[out, in]` | Transpose to `[in, out]` | GEMV reads contiguous rows; output-row partitioning and per-row scales fall out naturally. |
 | KV layout | `[layer][kv_head][pos][head_dim]` | `[layer][pos][kv_head][head_dim]` | Attention for one KV head streams contiguous positions; seven query heads share it. |
-| Prefill | Separate GEMM entry | Loop GEMV per token | Reuses each weight row across all prompt tokens; tiling deferred to Phase 2. |
+| Prefill | Separate GEMM entry | Loop GEMV per token | Reuses each weight row across all prompt tokens. `avx2` also packs the tokens and works in cache-sized blocks (`avx2_gemm_f32.cpp`). |
 | Engine ↔ Python | CLI + `.npy`/JSON files | pybind11 module | No Python inside the engine (keeps the no-hidden-reference rule auditable); the same CLI is what users and benchmarks run. |
 | Golden reference | PyTorch fp32 CPU, eager, deterministic | MPS; bf16 | MPS is not bit-reproducible and bf16 hides real bugs. |
 | Dependencies | FetchContent, tag + SHA | git submodules; vcpkg/Homebrew | Builds identically for arm64, x86_64 (Rosetta) and Linux with no extra tooling; submodules are fragile across worktrees. |
