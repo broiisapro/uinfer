@@ -24,6 +24,8 @@ const KernelTable& neon_kernels() {
       .gemm_q8g = NeonGemmQ8g,
       .gemv_bf16 = NeonGemvBf16,
       .gemm_bf16 = NeonGemmBf16,
+      .gemv_q4 = NeonGemvQ4,
+      .gemm_q4 = NeonGemmQ4,
       .rmsnorm_quant_q8 = NeonRmsNormQuantQ8,
   };
   return table;
