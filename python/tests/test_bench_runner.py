@@ -505,3 +505,67 @@ def test_unreadable_phase2_input_is_a_usage_error(phase2, capsys, option):
     assert run_phase2(phase2, option, str(phase2.tmp / "absent")) == 2
     assert "absent" in capsys.readouterr().err
     assert not list(phase2.results.glob("*.jsonl"))
+
+
+# Phase 3 ------------------------------------------------------------------
+
+
+@pytest.fixture()
+def phase3(phase2):
+    (phase2.model / "model-int4.uinfer").write_text("stub", encoding="utf-8")
+    return phase2
+
+
+def test_phase3_adds_the_int4_row(phase3, capsys):
+    assert run_bench(phase3, "--suite", "quick", "--phase", "3") == 0
+    rows = [(r["variant"], r["backend"], r["threads"]) for r in records_in(phase3)]
+    assert rows == [
+        ("f32", "neon", 4), ("int8", "neon", 4), ("f32", "accelerate", 4), ("int4", "neon", 4),
+    ]
+    for line in phase3.uinfer_log.read_text(encoding="utf-8").splitlines():
+        assert ("model-int4.uinfer" in line) == ("int4" in line.split("--quant")[1])
+
+
+def test_phase3_uses_the_given_file(phase3, capsys):
+    other = phase3.tmp / "other.uinfer"
+    assert run_bench(phase3, "--suite", "quick", "--phase", "3", "--int4-model", str(other)) == 2
+    assert f"no int4 model at {other}" in capsys.readouterr().err
+    assert not phase3.uinfer_log.exists()  # said before any benchmark ran
+    other.write_text("stub", encoding="utf-8")
+    assert run_bench(phase3, "--suite", "quick", "--phase", "3", "--int4-model", str(other)) == 0
+    assert "other.uinfer" in phase3.uinfer_log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("int4", "int8", "status"),
+    [
+        (80.1, 80.0, "PASS"),
+        (80.0, 80.0, "FAIL"),
+        (79.9, 80.0, "FAIL"),
+        (float("nan"), 80.0, "FAIL"),
+        (float("inf"), 80.0, "FAIL"),
+        (80.0, 0.0, "FAIL"),
+    ],
+)
+def test_int4_gate(int4, int8, status):
+    records = [make_record("int8", tg=int8), make_record("int4", tg=int4)]
+    ok, lines = bench_runner.evaluate_phase3_gates(records)
+    assert ok == (status == "PASS")
+    assert len(lines) == 1
+    assert re.fullmatch(rf"GATE {status} int4_tg_over_int8_tg=\S+ \(>1\.0\)", lines[0])
+
+
+@pytest.mark.parametrize("present", ["int8", "int4"])
+def test_int4_gate_without_a_record_fails(present):
+    ok, lines = bench_runner.evaluate_phase3_gates([make_record(present)])
+    assert not ok and lines == ["GATE FAIL int4_tg_over_int8_tg=missing (>1.0)"]
+
+
+def test_phase3_gate_decides_the_exit_code(phase3, capsys, monkeypatch):
+    monkeypatch.setattr(
+        bench_runner, "evaluate_phase3_gates", lambda records: (False, ["GATE FAIL int4"])
+    )
+    assert run_bench(phase3, "--suite", "quick", "--phase", "3", "--check-gates") == 1
+    output = capsys.readouterr().out
+    assert "GATE PASS int8_tg128_t4=" in output and "GATE FAIL int4" in output
+    assert "pp128_f32_speedup" not in output

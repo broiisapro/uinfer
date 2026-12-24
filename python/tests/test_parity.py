@@ -22,6 +22,7 @@ from uinfer_validate import parity
 from uinfer_validate.thresholds import (
     BF16_MAX_ABS,
     BF16_TOP1_PCT,
+    GPTQ_INT4_PPL_RATIO,
     INT8DOT_PPL_RATIO,
     METAL_MAX_ABS,
 )
@@ -320,6 +321,17 @@ if quant == "int8-dot" and arguments[0] == "ppl":
     ppl = float(record["value"]) * float(ratio)
     print(json.dumps({"ppl": ppl, "n_scored": record["n_scored"]}))
     sys.exit(0)
+if quant in ("int4", "int4-rtn") and arguments[0] == "ppl":
+    # Like the engine: GPTQ weights come from a file, plain rounding from the folder.
+    if options["--model"].endswith(".uinfer") != (quant == "int4"):
+        sys.exit("wrong model for " + quant)
+    ratio = os.environ.get("EDIT_GPTQ_RATIO" if quant == "int4" else "EDIT_RTN_RATIO")
+    if ratio == "error":
+        sys.exit(quant + " is not available")
+    record = json.load(open(PPL_PATH))
+    ppl = float(record["value"]) * float(ratio or (1.05 if quant == "int4" else 1.2))
+    print(json.dumps({"ppl": ppl, "n_scored": record["n_scored"]}))
+    sys.exit(0)
 code = subprocess.run([sys.executable, FAKE, *arguments]).returncode
 edit = os.environ.get("EDIT_LOGITS", "")
 if code == 0 and arguments[0] == "dump-logits" and edit:
@@ -463,3 +475,57 @@ def test_nan_logits_fail_f32_parity(editing, capsys, monkeypatch):
     assert re.search(
         r"^PARITY FAIL backend=ref dtype=f32 max_abs_diff=nan ", capsys.readouterr().out, re.M
     )
+
+
+def test_int4_passes(editing, capsys):
+    (editing.model / "model-int4.uinfer").write_text("stub", encoding="utf-8")
+    assert run_parity(editing, checks="int4", backends="accelerate,metal,ref") == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "INT4 PASS gptq_ratio=1.0500 gptq_ppl=21.3011 rtn_ppl=24.3441"
+    ]
+
+
+def test_int4_reads_the_given_file(editing, capsys, tmp_path):
+    other = tmp_path / "other.uinfer"
+    assert run_parity(editing, checks="int4", extra=("--int4-model", str(other))) == 1
+    output = capsys.readouterr().out
+    assert output.startswith(f"INT4 FAIL no int4 model at {other}")
+    assert "uinfer-gptq" in output
+    other.write_text("stub", encoding="utf-8")
+    assert run_parity(editing, checks="int4", extra=("--int4-model", str(other))) == 0
+
+
+@pytest.mark.parametrize(
+    ("gptq", "rtn", "status"),
+    [
+        (GPTQ_INT4_PPL_RATIO - 0.0005, 1.2, "PASS"),
+        (GPTQ_INT4_PPL_RATIO + 0.0005, 1.2, "FAIL"),
+        (1.05, 1.0501, "PASS"),
+        (1.05, 1.05, "FAIL"),
+        (1.05, 1.04, "FAIL"),
+        ("nan", 1.2, "FAIL"),
+        (1.05, "nan", "FAIL"),
+        (1.05, "inf", "FAIL"),
+    ],
+)
+def test_int4_limits(editing, capsys, monkeypatch, gptq, rtn, status):
+    (editing.model / "model-int4.uinfer").write_text("stub", encoding="utf-8")
+    monkeypatch.setenv("EDIT_GPTQ_RATIO", str(gptq))
+    monkeypatch.setenv("EDIT_RTN_RATIO", str(rtn))
+    assert run_parity(editing, checks="int4") == (0 if status == "PASS" else 1)
+    assert re.search(
+        rf"^INT4 {status} gptq_ratio=\S+ gptq_ppl=\S+ rtn_ppl=\S+$", capsys.readouterr().out, re.M
+    )
+
+
+@pytest.mark.parametrize("variable", ["EDIT_GPTQ_RATIO", "EDIT_RTN_RATIO"])
+def test_int4_engine_error_fails(editing, capsys, monkeypatch, variable):
+    (editing.model / "model-int4.uinfer").write_text("stub", encoding="utf-8")
+    monkeypatch.setenv(variable, "error")
+    assert run_parity(editing, checks="int4") == 1
+    assert re.search(r"^INT4 FAIL .*engine \(exit 1: ", capsys.readouterr().out, re.M)
+
+
+def test_int4_needs_a_backend_that_has_it(editing, capsys):
+    assert run_parity(editing, checks="int4", backends="accelerate,metal") == 1
+    assert capsys.readouterr().out.startswith("INT4 FAIL no ")

@@ -1,4 +1,4 @@
-"""Correctness harness ``uinfer-parity`` (FR-1.17–1.19, FR-1.21, FR-2.1, FR-2.3).
+"""Correctness harness ``uinfer-parity`` (FR-1.17–1.19, FR-1.21, FR-2.1, FR-2.3, FR-3.4).
 
 The harness drives the engine **only through its CLI contract** and
 compares against the committed HF fp32 goldens. The contract below is fixed by
@@ -25,7 +25,7 @@ success, non-zero on any error.
 ::
 
     uinfer ppl --model DIR --file F --ctx 512 --stride 512
-               [--backend B] [--quant f32|int8|int8-dot] [--json]
+               [--backend B] [--quant f32|int8|int8-dot|int4|int4-rtn] [--json]
 
 Non-overlapping ``ctx``-token windows advanced by ``stride``; the first token
 of each window is context-only and not scored; natural log, ``exp(mean NLL)``.
@@ -55,9 +55,9 @@ Harness usage
 ::
 
     uinfer-parity --model DIR --engine PATH
-                  --check logits,greedy,ppl,int8,int8-dot,bf16
+                  --check logits,greedy,ppl,int8,int8-dot,bf16,int4
                   [--backends ref,neon,accelerate,metal] [--dump-hidden]
-                  [--threads K] [--goldens-dir DIR]
+                  [--threads K] [--goldens-dir DIR] [--int4-model FILE]
 
 ``--check`` defaults to ``logits,greedy,ppl``. The logits check runs for every
 requested backend and prints, per backend::
@@ -82,6 +82,14 @@ with the same fp32 goldens as f32, once per requested backend that has the path.
 
     INT8DOT PASS ratio=<r> ppl_f32=<a> ppl_int8dot=<b>
     BF16 PASS max_abs_diff=<x> top1=<y>% backend=<b>
+
+INT4 runs on the same backend as INT8DOT. It compares two int4 perplexities:
+the GPTQ weights of ``--int4-model`` (default ``model-int4.uinfer`` in the model
+directory, written by ``uinfer-gptq``) and ``--quant int4-rtn``, the same
+checkpoint with plain rounding. GPTQ must stay within ``GPTQ_INT4_PPL_RATIO``
+of f32 and be better than plain rounding::
+
+    INT4 PASS gptq_ratio=<r> gptq_ppl=<a> rtn_ppl=<b>
 
 A greedy divergence is allowed only at a step whose HF top-2 margin is below
 ``thresholds.GREEDY_MARGIN_EXCEPTION``; allowed divergences are reported on the
@@ -113,6 +121,7 @@ import numpy as np
 from uinfer_validate.thresholds import (
     BF16_MAX_ABS,
     BF16_TOP1_PCT,
+    GPTQ_INT4_PPL_RATIO,
     GREEDY_MARGIN_EXCEPTION,
     INT8_PPL_RATIO,
     INT8_TOP1_VS_F32_PCT,
@@ -130,9 +139,10 @@ SUMMARY_PATH = FIXTURES / "goldens_summary.json"
 PPL_PATH = FIXTURES / "hf_ppl.json"
 EXCERPT_PATH = REPO_ROOT / "tests" / "fixtures" / "wikitext2_test_excerpt.txt"
 
-CHECKS = ("logits", "greedy", "ppl", "int8", "int8-dot", "bf16")
-# Backends without the int8-dot and bf16 paths.
-NO_DOT_OR_BF16 = ("accelerate", "metal")
+CHECKS = ("logits", "greedy", "ppl", "int8", "int8-dot", "bf16", "int4")
+# Backends without the int8-dot, bf16 and int4 paths.
+NO_DOT_BF16_INT4 = ("accelerate", "metal")
+INT4_MODEL_NAME = "model-int4.uinfer"
 DEFAULT_CHECKS = "logits,greedy,ppl"
 DEFAULT_BACKENDS = "ref"
 GREEDY_TOKENS = 32
@@ -349,6 +359,16 @@ def evaluate_int8dot(ppl_f32: float, ppl_dot: float) -> tuple[bool, list[str]]:
     status = "PASS" if ok else "FAIL"
     return ok, [
         f"INT8DOT {status} ratio={ratio:.4f} ppl_f32={_fmt(ppl_f32)} ppl_int8dot={_fmt(ppl_dot)}"
+    ]
+
+
+def evaluate_int4(ppl_f32: float, ppl_gptq: float, ppl_rtn: float) -> tuple[bool, list[str]]:
+    valid = all(math.isfinite(value) and value > 0 for value in (ppl_f32, ppl_gptq, ppl_rtn))
+    ratio = ppl_gptq / ppl_f32 if valid else math.nan
+    ok = ratio <= GPTQ_INT4_PPL_RATIO and ppl_gptq < ppl_rtn
+    status = "PASS" if ok else "FAIL"
+    return ok, [
+        f"INT4 {status} gptq_ratio={ratio:.4f} gptq_ppl={_fmt(ppl_gptq)} rtn_ppl={_fmt(ppl_rtn)}"
     ]
 
 
@@ -577,19 +597,19 @@ def check_bf16(
     backends: list[str],
     dest: Path,
 ) -> tuple[bool, list[str]]:
-    capable = [name for name in backends if name not in NO_DOT_OR_BF16]
+    capable = [name for name in backends if name not in NO_DOT_BF16_INT4]
     if not capable:
-        return False, [f"BF16 FAIL no bf16-capable backend requested (not {', '.join(NO_DOT_OR_BF16)})"]
+        return False, [f"BF16 FAIL no bf16-capable backend requested (not {', '.join(NO_DOT_BF16_INT4)})"]
     return check_logits(engine, model, threads, prompts, capable, dest, False, quant="bf16")
 
 
 def check_int8dot(
     engine: Path, model: Path, backends: list[str], ppl_f32: float | None
 ) -> tuple[bool, list[str]]:
-    backend = next((name for name in backends if name not in NO_DOT_OR_BF16), None)
+    backend = next((name for name in backends if name not in NO_DOT_BF16_INT4), None)
     if backend is None:
         return False, [
-            f"INT8DOT FAIL no int8-dot-capable backend requested (not {', '.join(NO_DOT_OR_BF16)})"
+            f"INT8DOT FAIL no int8-dot-capable backend requested (not {', '.join(NO_DOT_BF16_INT4)})"
         ]
     if ppl_f32 is None:
         _, lines, parsed = check_ppl(engine, model, backend)
@@ -603,6 +623,31 @@ def check_int8dot(
             f"INT8DOT FAIL ratio=<error> ppl_f32={_fmt(ppl_f32)} ppl_int8dot=<error> engine ({error})"
         ]
     return evaluate_int8dot(ppl_f32, parsed["ppl"])
+
+
+def check_int4(
+    engine: Path, model: Path, int4_model: Path, backends: list[str], ppl_f32: float | None
+) -> tuple[bool, list[str]]:
+    backend = next((name for name in backends if name not in NO_DOT_BF16_INT4), None)
+    if backend is None:
+        return False, [
+            f"INT4 FAIL no int4-capable backend requested (not {', '.join(NO_DOT_BF16_INT4)})"
+        ]
+    if not int4_model.is_file():
+        return False, [f"INT4 FAIL no int4 model at {int4_model}; run uinfer-gptq first"]
+    if ppl_f32 is None:
+        _, lines, parsed = check_ppl(engine, model, backend)
+        if not parsed:
+            return False, ["INT4 FAIL f32 ppl unavailable", f"INT4 DETAIL {lines[-1]}"]
+        ppl_f32 = parsed["ppl"]
+    values = []
+    for source, quant in ((int4_model, "int4"), (model, "int4-rtn")):
+        try:
+            parsed = parse_ppl_output(run_engine(engine, ppl_arguments(source, backend, quant)))
+        except EngineError as error:
+            return False, [f"INT4 FAIL quant={quant} engine ({error})"]
+        values.append(parsed["ppl"])
+    return evaluate_int4(ppl_f32, *values)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -622,6 +667,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"comma-separated backends, or 'auto' (default: {DEFAULT_BACKENDS})",
     )
     parser.add_argument("--threads", type=int, default=4, help="engine thread count (default: %(default)s)")
+    parser.add_argument("--int4-model", type=Path, default=None, help=f"GPTQ .uinfer file (default: {INT4_MODEL_NAME} in --model)")
     parser.add_argument("--goldens-dir", type=Path, default=None, help="override the goldens directory")
     parser.add_argument(
         "--dump-hidden",
@@ -688,6 +734,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if "int8-dot" in args.check:
         check_ok, lines = check_int8dot(args.engine, args.model, backends, ppl_f32)
+        ok = ok and check_ok
+        print("\n".join(lines))
+
+    if "int4" in args.check:
+        int4_model = args.int4_model or args.model / INT4_MODEL_NAME
+        check_ok, lines = check_int4(args.engine, args.model, int4_model, backends, ppl_f32)
         ok = ok and check_ok
         print("\n".join(lines))
 
