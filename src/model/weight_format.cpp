@@ -146,6 +146,9 @@ void RequireSource(const std::filesystem::path& model, Quant quant) {
     return;
   }
   std::error_code ignored;
+  if (!std::filesystem::exists(model, ignored)) {
+    throw Error("'" + model.string() + "' does not exist");
+  }
   if (std::filesystem::is_regular_file(model, ignored)) {
     throw Error("'" + model.string() + "' is neither a model folder nor a .uinfer file");
   }
