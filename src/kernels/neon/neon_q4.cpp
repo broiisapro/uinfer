@@ -7,8 +7,10 @@
 
 #include <arm_neon.h>
 
+#include <uinfer/cpu_info.h>
 #include <uinfer/error.h>
 #include <uinfer/tensor.h>
+#include <uinfer/threadpool.h>
 
 namespace uinfer {
 namespace {
@@ -32,20 +34,112 @@ inline int8x16x2_t UnpackCodes(const uint8_t* q) {
   return {{vzip1q_s8(even, odd), vzip2q_s8(even, odd)}};
 }
 
-struct Int4Codes {
-  using Type = uint8_t;
-  static int8x16_t Load(const uint8_t* row, int j) {
-    const uint8x8_t bytes = vld1_u8(row + j / 2);
-    const uint8x8_t low = vand_u8(bytes, vdup_n_u8(15));
-    const uint8x8_t high = vshr_n_u8(bytes, 4);
-    return vsubq_s8(vreinterpretq_s8_u8(vcombine_u8(vzip1_u8(low, high), vzip2_u8(low, high))),
-                    vdupq_n_s8(8));
+constexpr int kMaxGroups = kSplitMaxCols / 32;
+
+// Prepares the digits of neon_split_gemv.h for packed codes. A byte holds an even
+// and an odd column, so each digit becomes [16 even][16 odd] per 32 columns, and
+// the halves of 16 bytes can be used as they are. Also returns 8 times the sum
+// of each digit over each group: the stored halves are 8 too large.
+UINFER_TARGET_DOTPROD void PrepareDigits(int8_t* digits, int cols, int group, int32x4_t* eights) {
+  const int8x16_t ones = vdupq_n_s8(1);
+  for (int start = 0; start < cols; start += group) {
+    int32x4_t sums[4] = {vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0)};
+    for (int j = start; j < start + group; j += 32) {
+      int8_t* at = digits + static_cast<int64_t>(j) * 4;
+      const int8x16x4_t first = vld1q_s8_x4(at);
+      const int8x16x4_t second = vld1q_s8_x4(at + 64);
+      for (int d = 0; d < 4; ++d) {
+        sums[d] = vdotq_s32(vdotq_s32(sums[d], first.val[d], ones), second.val[d], ones);
+        vst1q_s8(at + d * 32, vuzp1q_s8(first.val[d], second.val[d]));
+        vst1q_s8(at + d * 32 + 16, vuzp2q_s8(first.val[d], second.val[d]));
+      }
+    }
+    eights[start / group] =
+        vshlq_n_s32(vpaddq_s32(vpaddq_s32(sums[0], sums[1]), vpaddq_s32(sums[2], sums[3])), 3);
   }
-  // Rows are whole groups of at least 32 columns, so there never is a tail.
-  static int8x16_t LoadTail(const uint8_t* /*row*/, int /*j*/, int /*count*/) {
-    return vdupq_n_s8(0);
+}
+
+// The scaled digit sums of `Rows` rows that start at row r.
+template <int Rows>
+UINFER_TARGET_DOTPROD void DigitSums(const QMatrix4& w, int64_t r, const int8_t* digits,
+                                     const int32x4_t* eights, float32x4_t* total) {
+  const int64_t stride = w.cols / 2;
+  const int groups = w.cols / w.group;
+  const uint8_t* q = w.q + r * stride;
+  const uint16_t* scales = w.scale_f16 + r * groups;
+  const uint8x16_t low_half = vdupq_n_u8(15);
+  for (int i = 0; i < Rows; ++i) {
+    total[i] = vdupq_n_f32(0.0f);
   }
-};
+  for (int g = 0; g < groups; ++g) {
+    int32x4_t acc[Rows][4];
+    for (int i = 0; i < Rows; ++i) {
+      for (int d = 0; d < 4; ++d) {
+        acc[i][d] = vdupq_n_s32(0);
+      }
+    }
+    for (int j = 0; j < w.group; j += 32) {
+      const int8x16x4_t high_digits = vld1q_s8_x4(digits);
+      const int8x16x4_t low_digits = vld1q_s8_x4(digits + 64);
+      for (int i = 0; i < Rows; ++i) {
+        const uint8x16_t bytes = vld1q_u8(q + i * stride);
+        const int8x16_t even = vreinterpretq_s8_u8(vandq_u8(bytes, low_half));
+        const int8x16_t odd = vreinterpretq_s8_u8(vshrq_n_u8(bytes, 4));
+        acc[i][0] =
+            vdotq_s32(vdotq_s32(acc[i][0], even, high_digits.val[0]), odd, high_digits.val[1]);
+        acc[i][1] =
+            vdotq_s32(vdotq_s32(acc[i][1], even, high_digits.val[2]), odd, high_digits.val[3]);
+        acc[i][2] =
+            vdotq_s32(vdotq_s32(acc[i][2], even, low_digits.val[0]), odd, low_digits.val[1]);
+        acc[i][3] =
+            vdotq_s32(vdotq_s32(acc[i][3], even, low_digits.val[2]), odd, low_digits.val[3]);
+      }
+      digits += 128;
+      q += 16;
+    }
+    for (int i = 0; i < Rows; ++i) {
+      const int32x4_t sums =
+          vpaddq_s32(vpaddq_s32(acc[i][0], acc[i][1]), vpaddq_s32(acc[i][2], acc[i][3]));
+      total[i] = vfmaq_n_f32(total[i], vcvtq_f32_s32(vsubq_s32(sums, eights[g])),
+                             f16_to_f32(scales[static_cast<int64_t>(i) * groups + g]));
+    }
+  }
+}
+
+// y = W * x + bias with the digit sums of neon_split_gemv.h. Returns false without
+// writing when they cannot be used.
+bool SplitGemvQ4(const QMatrix4& w, const float* x, const float* bias, float* y, ThreadPool& pool) {
+  if (!CpuInfo::get().dotprod || w.cols > kSplitMaxCols) {
+    return false;
+  }
+  alignas(64) int8_t digits[kSplitMaxCols * 4];
+  float unit = 0.0f;
+  if (!SplitActivations(x, w.cols, digits, &unit)) {
+    return false;
+  }
+  int32x4_t eights[kMaxGroups];
+  PrepareDigits(digits, w.cols, w.group, eights);
+  const float place[4] = {unit * 0x1p24f, unit * 0x1p16f, unit * 0x1p8f, unit};
+  pool.parallel_for(0, w.rows, NeonGemvRowGrain(w.cols), [&](int64_t begin, int64_t end) {
+    const float32x4_t place_v = vld1q_f32(place);
+    const auto run = [&]<int Rows>(int64_t r) {
+      float32x4_t total[Rows];
+      DigitSums<Rows>(w, r, digits, eights, total);
+      for (int i = 0; i < Rows; ++i) {
+        const float sum = vaddvq_f32(vmulq_f32(total[i], place_v));
+        y[r + i] = (bias != nullptr) ? sum + bias[r + i] : sum;
+      }
+    };
+    int64_t r = begin;
+    for (; r + kSplitRows <= end; r += kSplitRows) {
+      run.template operator()<kSplitRows>(r);
+    }
+    for (; r < end; ++r) {
+      run.template operator()<1>(r);
+    }
+  });
+  return true;
+}
 
 }  // namespace
 
@@ -56,8 +150,7 @@ struct Int4Codes {
 // fixed; rows are partitioned with grain 16.
 void NeonGemvQ4(const QMatrix4& w, const float* x, const float* bias, float* y, ThreadPool& pool) {
   CheckGroups(w, "gemv_q4");
-  if (SplitGemv<Int4Codes>(w.q, w.cols / 2, w.scale_f16, w.rows, w.cols, w.group, x, bias, y,
-                           &f16_to_f32, pool)) {
+  if (SplitGemvQ4(w, x, bias, y, pool)) {
     return;
   }
   const int groups = w.cols / w.group;
