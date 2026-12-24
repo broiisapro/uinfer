@@ -106,8 +106,9 @@ supported at runtime (AVX2 requires CPUID AVX2+FMA; Accelerate only on Apple). `
 valid names, for backends whose sources do not exist yet, so `kernels_for` returns `nullptr` for them. `Backend::Auto` resolves to
 `neon` on arm64, `avx2` on x86_64 with AVX2+FMA, else `ref`. A backend may leave an entry `nullptr` only
 where the contract says so: the f32 entries are required, those for other weight formats are not.
-`accelerate` has f32 only (`--quant int8 --backend accelerate` is an error), `neon` has f32 and per-row int8,
-and `ref` and `avx2` fill every entry, including grouped int8, int8 dot products, bf16 and int4. The `neon` and `avx2` libraries never call Accelerate, BLAS or ggml; a CI check inspects their
+`accelerate` has f32 only (`--quant int8 --backend accelerate` is an error), `neon` has everything except
+int4, and `ref` and `avx2` fill every entry. `neon` checks the CPU at run time and uses the int8 and bf16
+dot product and matrix instructions (SDOT, SMMLA, BFDOT, BFMMLA) only where they exist. The `neon` and `avx2` libraries never call Accelerate, BLAS or ggml; a CI check inspects their
 symbol tables.
 
 Every backend's kernels are tested against `ref` on randomized shapes including sizes that are not
