@@ -69,7 +69,6 @@ the compiler launcher when it is installed.
 | `debug` | macOS, no optimization |
 | `asan` | macOS, `-fsanitize=address,undefined -fno-sanitize-recover=all`; test preset sets `ASAN_OPTIONS=detect_leaks=0` (no LeakSanitizer on macOS) and `UBSAN_OPTIONS=halt_on_error=1` |
 | `tsan` | macOS, `-fsanitize=thread -fno-sanitize-recover=all`; test preset sets `TSAN_OPTIONS=halt_on_error=1` |
-| `metal` (nightly, optional) | `macos-latest` | `scripts/ci/metal.sh`, run by `macos-sanitizers.yml`: the `release-metal` preset and its device tests; fails if every one was skipped |
 | `linux-asan`, `linux-tsan` | Linux only: the flags of `asan` and `tsan`; `linux-asan` also looks for leaks (`detect_leaks=1`), and `linux-tsan` links the shared sanitizer runtime (`-shared-libsan`) |
 | `x86_64-rosetta` | macOS, `CMAKE_OSX_ARCHITECTURES=x86_64`; test preset sets `ROSETTA_ADVERTISE_AVX=1` so Rosetta reports AVX/AVX2 in CPUID |
 | `openmp` | macOS release with `UINFER_OPENMP=ON`; requires Homebrew libomp (or `-DUINFER_LIBOMP_ROOT`) and fails with a clear message when it is absent |
@@ -165,6 +164,7 @@ calls a script under `scripts/ci/` that can also be run by hand:
 | `python` | `ubuntu-latest` | `scripts/ci/python.sh`: `uv sync --project python --frozen` then `pytest python/tests -q` (no model downloads) |
 | `lint` | `ubuntu-latest` | `scripts/ci/lint.sh`: clang-format 23.1.3 from the locked dev group on every tracked C/C++ file, `gen_thresholds.py --check`, `check_no_foreign_kernels.sh --source-only`, and `uinfer-report --check` once there is a README |
 | `required` | `ubuntu-latest` | fails unless all seven jobs above succeeded, so a skipped or cancelled job cannot pass for a green one |
+| `metal` (nightly, optional) | `macos-latest` | `scripts/ci/metal.sh`, run by `macos-sanitizers.yml`: the `release-metal` preset and its device tests; fails if every one was skipped |
 
 `model-parity.yml` is deliberately not required. It runs every night and by hand on `macos-latest`:
 it builds the release preset, fetches and verifies the pinned models (cached by the hash of
