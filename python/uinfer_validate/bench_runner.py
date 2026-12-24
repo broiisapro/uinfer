@@ -63,6 +63,10 @@ cores (``threads_e`` above 0) never count towards a gate.
 with every layer on the GPU (``--llama-bench`` must be the Metal build of
 ``scripts/build_llamacpp.sh --metal``) and PyTorch bf16 on MPS. It has no gates.
 
+``--suite spec`` measures speculative decoding; see ``bench_spec.py``. ``--model``
+is the target and ``--draft`` the draft model (default: ``Qwen2.5-0.5B-Instruct``
+next to it).
+
 ``--phase 3`` instead adds int4/neon from ``--int4-model`` (default
 ``model-int4.uinfer`` in the model directory, written by ``uinfer-gptq``) and::
 
@@ -91,7 +95,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from uinfer_validate import bench_llamacpp
+from uinfer_validate import bench_llamacpp, bench_spec
 from uinfer_validate.parity import INT4_MODEL_NAME
 from uinfer_validate.thresholds import (
     GATE2_INT8_VS_LLAMACPP_Q8_PCT,
@@ -114,6 +118,7 @@ SUITES = {
     "full": {"threads": [1, 4, 10], "repetitions": 5, "gap_seconds": 10},
     "quick": {"threads": [4], "repetitions": 1, "gap_seconds": 0},
     "metal": {"threads": [4], "repetitions": 5, "gap_seconds": 10},
+    "spec": {"threads": [bench_spec.THREADS], "repetitions": 5, "gap_seconds": 0},
 }
 
 UINFER_VARIANTS = (("f32", "neon"), ("int8", "neon"), ("f32", "accelerate"))
@@ -433,7 +438,7 @@ def pytorch_records(
 def find_record(
     records: list[dict], quant: str, backend: str, threads: int, schedule: str | None = None
 ) -> dict | None:
-    """The first matching μInfer record.
+    """The first matching μInfer record, never one of the speculative suite.
 
     ``threads`` is the total. Without ``schedule`` only records without
     efficiency-core threads match; with it, only mixed-core records that used it.
@@ -443,6 +448,7 @@ def find_record(
         if (
             mix == schedule
             and record["engine"] == "uinfer"
+            and not bench_spec.is_spec(record)
             and record["variant"] == quant
             and record["backend"] == backend
             and record["threads"] == threads
@@ -642,6 +648,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--check-gates", action="store_true", help="evaluate the gates and exit 1 on failure")
     parser.add_argument("--phase", type=int, choices=(1, 2, 3), default=1, help="rows to run and gates to check (default: %(default)s)")
+    parser.add_argument("--draft", type=Path, default=None, help="draft model for --suite spec (default: %s next to --model)" % bench_spec.DRAFT_NAME)
     parser.add_argument("--pp128-baseline", type=Path, default=None, help="Phase 1 results JSONL for the pp128 speedup gate")
     parser.add_argument("--int4-model", type=Path, default=None, help="GPTQ .uinfer file for --phase 3 (default: model-int4.uinfer in --model)")
     parser.add_argument("--bandwidth", type=Path, default=None, help="bandwidth microbenchmark JSON for the roofline gate")
@@ -665,7 +672,13 @@ def main(argv: list[str] | None = None) -> int:
     if unknown:
         print(f"uinfer-bench: unknown engine(s) {unknown}", file=sys.stderr)
         return 2
-    metal = args.suite == "metal"
+    metal, spec = args.suite == "metal", args.suite == "spec"
+    if spec and (engines != ["uinfer"] or args.phase != 1):
+        print("uinfer-bench: --suite spec has only the uinfer engine and no phases", file=sys.stderr)
+        return 2
+    if args.draft is not None and not spec:
+        print("uinfer-bench: --draft needs --suite spec", file=sys.stderr)
+        return 2
     if metal and (args.check_gates or args.phase != 1):
         print("uinfer-bench: --suite metal has no gates and no phases", file=sys.stderr)
         return 2
@@ -679,6 +692,11 @@ def main(argv: list[str] | None = None) -> int:
     int4_model = args.int4_model or args.model / INT4_MODEL_NAME
     if args.phase == 3 and "uinfer" in engines and not int4_model.is_file():
         print(f"uinfer-bench: no int4 model at {int4_model}; run uinfer-gptq first", file=sys.stderr)
+        return 2
+
+    draft = args.draft or args.model.parent / bench_spec.DRAFT_NAME
+    if spec and not draft.is_dir():
+        print(f"uinfer-bench: draft model directory not found: {draft}", file=sys.stderr)
         return 2
 
     # Read before the run: a bad path should not cost a benchmark.
@@ -706,7 +724,11 @@ def main(argv: list[str] | None = None) -> int:
         for index, engine in enumerate(engines):
             if index > 0 and gap > 0:
                 time.sleep(gap)
-            if engine == "uinfer":
+            if spec:
+                records += bench_spec.run(args.engine, args.model, draft, suite["repetitions"])
+                for record in records:
+                    validate_record(record)
+            elif engine == "uinfer":
                 records += uinfer_records(
                     args.engine, args.model, suite["threads"], suite["repetitions"], args.phase,
                     int4_model, metal,
@@ -734,7 +756,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"RESULTS {destination} ({len(records)} records)")
 
     if args.check_gates:
-        ok, lines = evaluate_gates(records)
+        ok, lines = bench_spec.evaluate_gate(records) if spec else evaluate_gates(records)
         if args.phase == 2:
             phase2_ok, phase2_lines = evaluate_phase2_gates(records, baseline, bandwidth, args.model)
             ok = ok and phase2_ok
