@@ -314,6 +314,12 @@ void RefRmsNormQuantQ8(const float* x, const float* w, float eps, int n, int8_t*
   }
   // The normalized values are computed twice instead of being stored, so that
   // no kernel allocates memory.
+  if (std::all_of(x, x + n, [](float value) { return value == 0.0f; })) {
+    // With eps == 0 the factor would be infinite, and 0 times infinity is NaN.
+    *scale = 0.0f;
+    std::fill_n(q, n, int8_t{0});
+    return;
+  }
   const float factor = RmsNormFactor(x, n, eps);
   QuantizeValues(n, q, scale, [&](int i) { return x[i] * factor * w[i]; });
 }
