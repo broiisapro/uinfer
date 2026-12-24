@@ -23,6 +23,8 @@ Python (`python/`) is used only to produce goldens beforehand and to evaluate du
 | `src/kernels/neon/` | `uinfer_kernels_neon` | NEON kernels (arm64 only) |
 | `src/kernels/accelerate/` | `uinfer_kernels_accelerate` | `cblas_sgemv/sgemm`, vDSP/vForce (Apple only, f32 only) |
 | `src/kernels/avx2/` | `uinfer_kernels_avx2` | AVX2+FMA kernels (x86_64 only, compiled with `-mavx2 -mfma`) |
+| `src/kernels/sme/` | `uinfer_kernels_sme` | Experimental f32 GEMM for the SME matrix unit (only with `UINFER_SME`) |
+| `src/kernels/metal/` | `uinfer_kernels_metal` | `MetalForward`, the GPU kernels and their shader source (only with `UINFER_METAL`) |
 | `src/quant/` | `uinfer_quant` | int8 quantization per row or per group of 32, 64 or 128 columns, int4 rounding (`quantize_rows_q4_rtn`), bf16 matrices |
 | `src/model/` | `uinfer_model` | `Weights` loading/mapping, `KVCache`, RoPE tables, `Qwen2Model::forward` |
 | `src/runtime/` | `uinfer_runtime` | `ThreadPool`, `Rng`, `Sampler`, generation loop, ChatML template, `CpuInfo` |
@@ -102,13 +104,22 @@ Positions are 0-based everywhere (KV cache, RoPE table, `forward`'s `pos0`). Log
 
 `KernelTable` is a struct of function pointers; each backend exports one `const KernelTable&` and fills
 only its own table. `kernels_for(Backend)` returns `nullptr` for a backend that is not compiled in or not
-supported at runtime (AVX2 requires CPUID AVX2+FMA; Accelerate only on Apple). `sme` and `metal` are also
-valid names, for backends whose sources do not exist yet, so `kernels_for` returns `nullptr` for them. `Backend::Auto` resolves to
+supported at runtime (AVX2 requires CPUID AVX2+FMA; Accelerate only on Apple). `Backend::Auto` resolves to
 `neon` on arm64, `avx2` on x86_64 with AVX2+FMA, else `ref`. A backend may leave an entry `nullptr` only
 where the contract says so: the f32 entries are required, those for other weight formats are not.
-`accelerate` has f32 only (`--quant int8 --backend accelerate` is an error), `neon` has everything except
-int4, and `ref` and `avx2` fill every entry. `neon` checks the CPU at run time and uses the int8 and bf16
-dot product and matrix instructions (SDOT, SMMLA, BFDOT, BFMMLA) only where they exist. The `neon` and `avx2` libraries never call Accelerate, BLAS or ggml; a CI check inspects their
+`accelerate` has f32 only (`--quant int8 --backend accelerate` is an error); `ref`, `neon` and
+`avx2` fill every entry. `neon` checks the CPU at run time and uses the int8 and bf16 dot product and matrix
+instructions (SDOT, SMMLA, BFDOT, BFMMLA) only where they exist.
+
+Two more backends are off by default, and no CI job builds them:
+
+- `sme` (`-DUINFER_SME=ON`, arm64 with SME) has an experimental f32 GEMM on the matrix unit. Its other f32
+  and int8 entries call the NEON kernels, and the newer formats are missing.
+- Metal (`-DUINFER_METAL=ON` or the preset `release-metal`, Apple only) has no `KernelTable`, so `kernels_for`
+  returns `nullptr` for it. `MetalForward` in `metal.h` runs the whole model on the GPU for one sequence, in
+  f32, bf16 or per-row int8. Only its tests use it so far; the command line does not.
+
+The `neon` and `avx2` libraries never call Accelerate, BLAS or ggml; a CI check inspects their
 symbol tables.
 
 Every backend's kernels are tested against `ref` on randomized shapes including sizes that are not
@@ -149,7 +160,7 @@ Real-model checks (`uinfer-parity --check logits,greedy,ppl,int8`) talk to the e
 ### 9. Build, presets and CI
 
 CMake ≥ 3.28 + Ninja + `CMakePresets.json`. Presets (configure, build and test share names): `debug`,
-`release`, `release-metal` (sets `UINFER_METAL`; no Metal sources yet), `asan` (ASan+UBSan), `tsan`, `x86_64-rosetta` (`CMAKE_OSX_ARCHITECTURES=x86_64`, AVX2 backend,
+`release`, `release-metal` (sets `UINFER_METAL`), `asan` (ASan+UBSan), `tsan`, `x86_64-rosetta` (`CMAKE_OSX_ARCHITECTURES=x86_64`, AVX2 backend,
 tests run under Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` so CPUID reports AVX/AVX2), `linux-arm64`, `linux-x64`, `linux-asan`, `linux-tsan`, `openmp`. Dependencies come from `FetchContent`
 pinned to tag + commit SHA, with a SHA256 of each downloaded archive, in `cmake/Dependencies.cmake`
 (GoogleTest, Google Benchmark, nlohmann/json, utf8proc, and metal-cpp when `UINFER_METAL` is on); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedantic`, plus `-Werror` in every
@@ -182,10 +193,11 @@ Summary:
 - `tokenizer.h` — `Tokenizer`, `Tokenizer::StreamDecoder`.
 - `rng.h` / `sampler.h` — `Rng` (xoshiro256** seeded by SplitMix64), `SamplerConfig`, `Sampler`.
 - `cpu_info.h` — `CpuInfo` (brand, features, P/E core counts).
+- `metal.h` — `metal_available()`, `MetalForward`; without `UINFER_METAL` the first is false and the second throws.
 - Declared ahead of their implementation: `paged_kv.h` (`BlockTable`, `PagedKVPool`), `scheduler.h`
   (`GenRequest`, `Scheduler`), `serve.h` (`ServeOptions`, `serve`), `speculative.h` (`SpecOptions`, `SpecStats`,
-  `speculative_generate`) and `metal.h` (`MetalForward`; `metal_available()` is always false for now). The
-  forward variants in `model.h` for paged caches, batches and hidden states belong to this group too.
+  `speculative_generate`). The forward variants in `model.h` for paged caches, batches and hidden states
+  belong to this group too.
 
 Interface changes go through a dedicated interface PR before any dependent work.
 
