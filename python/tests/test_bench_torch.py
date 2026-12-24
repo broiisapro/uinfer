@@ -46,3 +46,37 @@ def test_module_import_does_not_pull_in_torch():
         "assert bench_torch.summarize([1.0])['median'] == 1.0"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_every_timed_run_generates_the_full_length(tmp_path, monkeypatch):
+    """A model that wants to stop must not shorten a run: the speed divides by tg."""
+    import json
+    import shutil
+    from pathlib import Path
+
+    import torch
+    from transformers.models.qwen2.modeling_qwen2 import Qwen2ForCausalLM
+
+    fixture = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "tiny-qwen2"
+    for name in ("config.json", "model.safetensors"):
+        shutil.copy(fixture / name, tmp_path / name)
+    ids = [5, 90, 17, 300]
+    model = Qwen2ForCausalLM.from_pretrained(tmp_path, dtype=torch.float32)
+    greedy = model.generate(torch.tensor([ids]), do_sample=False, max_new_tokens=3)[0, len(ids):].tolist()
+    # The end token of this model is one it generates within three tokens.
+    (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": greedy[1]}), encoding="utf-8")
+
+    lengths = []
+    generate = Qwen2ForCausalLM.generate
+
+    def recording(self, input_ids, **options):
+        output = generate(self, input_ids, **options)
+        lengths.append((options["max_new_tokens"], output.shape[1] - input_ids.shape[1]))
+        return output
+
+    monkeypatch.setattr(Qwen2ForCausalLM, "generate", recording)
+    monkeypatch.setattr(bench_torch, "prompt_ids", lambda model_dir, length: ids[:length])
+    record = bench_torch.benchmark_variant(tmp_path, "cpu-f32", pp=4, tg=8, repetitions=2, threads=1)
+    assert lengths == [(1, 1), (9, 9), (1, 1), (9, 9), (1, 1)]
+    assert record["pp_tps"]["median"] > 0
+    assert (record["pp"], record["tg"], record["threads"]) == (4, 8, 1)
