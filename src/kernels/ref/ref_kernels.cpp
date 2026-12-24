@@ -5,7 +5,6 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
-#include <vector>
 
 #include "../backends.h"
 
@@ -95,17 +94,22 @@ void RefGemmQ8(const float* x, const QMatrix8& w, const float* bias, float* y, i
   });
 }
 
-void RefRmsNorm(const float* x, const float* w, float* y, int n, float eps) {
-  if (n < 1) {
-    throw Error("rmsnorm: n must be >= 1, got " + std::to_string(n));
-  }
+// The factor every element is multiplied by: 1 / sqrt(mean(x^2) + eps).
+float RmsNormFactor(const float* x, int n, float eps) {
   double sum_squares = 0.0;
   for (int i = 0; i < n; ++i) {
     sum_squares += static_cast<double>(x[i]) * static_cast<double>(x[i]);
   }
-  const float scale = static_cast<float>(1.0 / std::sqrt(sum_squares / n + eps));
+  return static_cast<float>(1.0 / std::sqrt(sum_squares / n + eps));
+}
+
+void RefRmsNorm(const float* x, const float* w, float* y, int n, float eps) {
+  if (n < 1) {
+    throw Error("rmsnorm: n must be >= 1, got " + std::to_string(n));
+  }
+  const float factor = RmsNormFactor(x, n, eps);
   for (int i = 0; i < n; ++i) {
-    y[i] = x[i] * scale * w[i];
+    y[i] = x[i] * factor * w[i];
   }
 }
 
@@ -209,13 +213,12 @@ void AccumulateRows(const float* x, int rows, int cols, const float* bias, float
   });
 }
 
-void RefQuantizeActQ8(const float* x, int n, int8_t* q, float* scale) {
-  if (n < 0) {
-    throw Error("quantize_act_q8: n must be >= 0, got " + std::to_string(n));
-  }
+// Symmetric int8 with one scale for the n values `value(0)` to `value(n - 1)`.
+template <class Value>
+void QuantizeValues(int n, int8_t* q, float* scale, const Value& value) {
   float max_abs = 0.0f;
   for (int i = 0; i < n; ++i) {
-    max_abs = std::max(max_abs, std::fabs(x[i]));
+    max_abs = std::max(max_abs, std::fabs(value(i)));
   }
   const float s = max_abs / 127.0f;
   *scale = s;
@@ -223,8 +226,15 @@ void RefQuantizeActQ8(const float* x, int n, int8_t* q, float* scale) {
     // std::round rounds half away from zero. A subnormal scale is itself
     // rounded, so the quotient can leave the range and has to be clamped.
     q[i] = s == 0.0f ? int8_t{0}
-                     : static_cast<int8_t>(std::clamp(std::round(x[i] / s), -127.0f, 127.0f));
+                     : static_cast<int8_t>(std::clamp(std::round(value(i) / s), -127.0f, 127.0f));
   }
+}
+
+void RefQuantizeActQ8(const float* x, int n, int8_t* q, float* scale) {
+  if (n < 0) {
+    throw Error("quantize_act_q8: n must be >= 0, got " + std::to_string(n));
+  }
+  QuantizeValues(n, q, scale, [&](int i) { return x[i]; });
 }
 
 void RefGemmQ8Dot(const int8_t* xq, const float* x_scales, const QMatrix8& w, const float* bias,
@@ -302,9 +312,10 @@ void RefRmsNormQuantQ8(const float* x, const float* w, float eps, int n, int8_t*
   if (n < 1) {
     throw Error("rmsnorm_quant_q8: n must be >= 1, got " + std::to_string(n));
   }
-  std::vector<float> normalized(static_cast<size_t>(n));
-  RefRmsNorm(x, w, normalized.data(), n, eps);
-  RefQuantizeActQ8(normalized.data(), n, q, scale);
+  // The normalized values are computed twice instead of being stored, so that
+  // no kernel allocates memory.
+  const float factor = RmsNormFactor(x, n, eps);
+  QuantizeValues(n, q, scale, [&](int i) { return x[i] * factor * w[i]; });
 }
 
 }  // namespace
