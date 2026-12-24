@@ -14,6 +14,9 @@ namespace {
 
 constexpr int64_t kRowGrain = 16;
 
+// From this many tokens on, the tiled GEMM pays for packing its operands.
+constexpr int kTiledMinTokens = 8;
+
 // Horizontal sum of four independent float32x4 accumulators. The summation
 // order is fixed, so the result does not depend on the thread count.
 inline float HorizontalSum(float32x4_t a, float32x4_t b, float32x4_t c, float32x4_t d) {
@@ -53,13 +56,23 @@ void NeonGemvF32(const float* w, const float* x, const float* bias, float* y, in
   });
 }
 
-// Y[N,M] = X[N,K] W[M,K]^T + bias[M]. Each weight row is register-reused
-// across a block of four tokens (16 float32x4 accumulators: 4 tokens x 4
-// K-planes); rows are partitioned with grain 16, so each weight row is loaded
-// once per four tokens and each output element is reduced by one thread.
-// Cache-blocked tiling beyond this is Phase 2 (FR-2.4).
+// Y[N,M] = X[N,K] W[M,K]^T + bias[M]. The two implementations add in different
+// orders, but the choice depends only on `n`, never on the thread count.
 void NeonGemmF32(const float* x, const float* w, const float* bias, float* y, int n, int m, int k,
                  ThreadPool& pool) {
+  if (n >= kTiledMinTokens) {
+    NeonGemmF32Tiled(x, w, bias, y, n, m, k, pool);
+  } else {
+    NeonGemmF32RowDot(x, w, bias, y, n, m, k, pool);
+  }
+}
+
+// Nothing is packed: each weight row is register-reused across a block of four
+// tokens (16 float32x4 accumulators: 4 tokens x 4 K-planes). Rows are
+// partitioned with grain 16, so each weight row is loaded once per four tokens
+// and each output element is reduced by one thread.
+void NeonGemmF32RowDot(const float* x, const float* w, const float* bias, float* y, int n, int m,
+                       int k, ThreadPool& pool) {
   pool.parallel_for(0, m, kRowGrain, [&](int64_t begin, int64_t end) {
     for (int64_t r = begin; r < end; ++r) {
       const float* row = w + r * k;

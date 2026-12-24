@@ -112,7 +112,7 @@ def test_golden_hidden_shape_and_dtype():
 def test_golden_ids_prompts_and_offsets():
     golden = load_golden_ids()
     assert golden["model_revision"] == "tiny-seed1234"
-    assert golden["torch"] == torch.__version__
+    assert golden["torch"] == torch.__version__.split("+", 1)[0]
     assert golden["transformers"] == transformers.__version__
     assert isinstance(golden["hidden_states_last_is_post_norm"], bool)
 

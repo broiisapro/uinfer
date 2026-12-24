@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -13,20 +14,63 @@
 #include <vector>
 
 #if defined(__APPLE__)
+#include <pthread/qos.h>
 #include <sys/sysctl.h>
+#endif
+
+#if defined(UINFER_HAVE_OPENMP)
+#include <omp.h>
 #endif
 
 #include <uinfer/error.h>
 
+#include "chunk_queue.h"
+
 namespace uinfer {
 namespace {
 
-int ValidateThreadCount(int n_threads) {
-  if (n_threads < 1) {
-    throw Error("ThreadPool: n_threads must be >= 1, got " + std::to_string(n_threads));
+using detail::Chunk;
+using detail::ChunkQueue;
+using detail::Partition;
+
+ThreadPoolOptions Validate(const ThreadPoolOptions& options) {
+  if (options.threads < 1) {
+    throw Error("ThreadPool: n_threads must be >= 1, got " + std::to_string(options.threads));
   }
-  return n_threads;
+  if (options.efficiency_threads < 0) {
+    throw Error("ThreadPool: efficiency_threads must be >= 0, got " +
+                std::to_string(options.efficiency_threads));
+  }
+  if (options.efficiency_threads > std::numeric_limits<int>::max() - options.threads) {
+    throw Error("ThreadPool: too many threads");
+  }
+  return options;
 }
+
+int TotalThreads(const ThreadPoolOptions& options) {
+  return options.threads + options.efficiency_threads;
+}
+
+// How many chunks one parallel_for may be split into.
+int64_t MaxChunks(const ThreadPoolOptions& options) {
+  const int64_t threads = TotalThreads(options);
+  if (options.schedule == Schedule::Static) {
+    return threads;
+  }
+  return std::min(threads * ThreadPool::kDynamicChunksPerThread, ChunkQueue::kMaxChunks);
+}
+
+#if !defined(UINFER_HAVE_OPENMP)
+// Asks the system to treat the calling thread as background-like work. macOS
+// offers no way to pin a thread to a core; at this class it prefers efficiency
+// cores, without the clock limit of QOS_CLASS_BACKGROUND. Elsewhere the thread
+// stays an ordinary one. A refusal only affects speed, so it is ignored.
+void PreferEfficiencyCores() {
+#if defined(__APPLE__)
+  (void)pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+}
+#endif
 
 #if !defined(UINFER_HAVE_OPENMP)
 // Bounded spin hint used by the std::thread workers before they park.
@@ -40,55 +84,6 @@ void CpuPause() {
 #endif
 }
 #endif
-
-struct Chunk {
-  int64_t begin = 0;
-  int64_t end = 0;
-};
-
-// Deterministic static partition of [begin, end) into at most n_threads
-// contiguous chunks. Every chunk starts at begin + k*grain; only the last
-// chunk may end off a grain boundary. The partition depends only on
-// (begin, end, grain, n_threads), never on timing.
-class Partition {
- public:
-  Partition() = default;
-
-  Partition(int64_t begin, int64_t end, int64_t grain, int n_threads) {
-    const int64_t total = end - begin;
-    if (total <= 0) {
-      return;
-    }
-    const int64_t full_units = total / grain;
-    const int64_t remainder = total % grain;
-    const int64_t units = full_units + (remainder > 0 ? 1 : 0);
-    count_ = std::min<int64_t>(static_cast<int64_t>(n_threads), units);
-    base_ = full_units / count_;
-    extra_ = full_units % count_;
-    begin_ = begin;
-    end_ = end;
-    grain_ = grain;
-  }
-
-  int64_t count() const { return count_; }
-
-  Chunk chunk(int64_t index) const {
-    const int64_t first_unit = index * base_ + std::min(index, extra_);
-    const int64_t units = base_ + (index < extra_ ? 1 : 0);
-    Chunk result;
-    result.begin = begin_ + first_unit * grain_;
-    result.end = (index + 1 == count_) ? end_ : result.begin + units * grain_;
-    return result;
-  }
-
- private:
-  int64_t count_ = 0;
-  int64_t base_ = 0;
-  int64_t extra_ = 0;
-  int64_t begin_ = 0;
-  int64_t end_ = 0;
-  int64_t grain_ = 0;
-};
 
 // Set while a thread executes a chunk, so nested parallel_for calls run
 // serially on that thread.
@@ -131,7 +126,51 @@ void RunSerially(const Partition& partition, FunctionRef<void(int64_t, int64_t)>
 #if defined(UINFER_HAVE_OPENMP)
 
 struct ThreadPool::Impl {
-  explicit Impl(int workers) : n_threads(workers) {}
+  explicit Impl(const ThreadPoolOptions& pool_options)
+      : options(pool_options), n_threads(TotalThreads(pool_options)) {}
+
+  // OpenMP owns the threads, and shares them between pools, so the scheduling
+  // class of the efficiency threads is left alone here.
+  void ParallelFor(const Partition& partition, FunctionRef<void(int64_t, int64_t)> fn) {
+    std::exception_ptr exception;
+    std::mutex exception_mutex;
+    const auto run = [&](int64_t index) {
+      const Chunk chunk = partition.chunk(index);
+      try {
+        fn(chunk.begin, chunk.end);
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(exception_mutex);
+        if (!exception) {
+          exception = std::current_exception();
+        }
+      }
+    };
+    if (options.schedule == Schedule::Static) {
+#pragma omp parallel for schedule(static, 1) num_threads(n_threads)
+      for (int64_t index = 0; index < partition.count(); ++index) {
+        InsidePoolGuard guard;
+        run(index);
+      }
+    } else {
+      std::atomic<int64_t> next{1};
+#pragma omp parallel num_threads(n_threads)
+      {
+        InsidePoolGuard guard;
+        if (omp_get_thread_num() == 0) {
+          run(0);
+        }
+        for (int64_t index = next.fetch_add(1); index < partition.count();
+             index = next.fetch_add(1)) {
+          run(index);
+        }
+      }
+    }
+    if (exception) {
+      std::rethrow_exception(exception);
+    }
+  }
+
+  ThreadPoolOptions options;
   int n_threads;
 };
 
@@ -141,11 +180,17 @@ struct ThreadPool::Impl {
 constexpr int kSpinIterations = 1024;
 
 struct ThreadPool::Impl {
-  explicit Impl(int workers) : n_threads(workers) {
+  explicit Impl(const ThreadPoolOptions& pool_options)
+      : options(pool_options), n_threads(TotalThreads(pool_options)) {
     workers_.reserve(static_cast<size_t>(n_threads - 1));
     try {
       for (int i = 1; i < n_threads; ++i) {
-        workers_.emplace_back([this, i] { WorkerLoop(i); });
+        workers_.emplace_back([this, i] {
+          if (i >= options.threads) {
+            PreferEfficiencyCores();
+          }
+          WorkerLoop(i);
+        });
       }
     } catch (...) {
       {
@@ -173,41 +218,28 @@ struct ThreadPool::Impl {
     }
   }
 
-  void ParallelFor(int64_t begin, int64_t end, int64_t grain,
-                   FunctionRef<void(int64_t, int64_t)> fn) {
-    if (t_inside_pool || n_threads == 1) {
-      RunSerially(Partition(begin, end, grain, n_threads), fn);
-      return;
-    }
-    const Partition partition(begin, end, grain, n_threads);
-    if (partition.count() == 1) {
-      RunSerially(partition, fn);
-      return;
-    }
-    const int64_t workers_needed = partition.count() - 1;
+  void ParallelFor(const Partition& partition, FunctionRef<void(int64_t, int64_t)> fn) {
+    uint64_t generation = 0;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       partition_ = partition;
       fn_.emplace(fn);
       completed_ = 0;
       exception_ = nullptr;
-      generation_.fetch_add(1, std::memory_order_release);
+      generation = generation_.load(std::memory_order_relaxed) + 1;
+      if (options.schedule == Schedule::Dynamic) {
+        queue_.Open(static_cast<uint32_t>(generation), 1, static_cast<uint32_t>(partition.count()));
+      }
+      generation_.store(generation, std::memory_order_release);
     }
     cv_work_.notify_all();
 
     InsidePoolGuard guard;
-    const Chunk chunk = partition.chunk(0);
-    try {
-      fn(chunk.begin, chunk.end);
-    } catch (...) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (!exception_) {
-        exception_ = std::current_exception();
-      }
-    }
+    const int64_t done = RunChunks(partition, fn, generation, 0);
 
     std::unique_lock<std::mutex> lock(mutex_);
-    cv_done_.wait(lock, [&] { return completed_ >= workers_needed; });
+    completed_ += done;
+    cv_done_.wait(lock, [&] { return completed_ == partition.count(); });
     if (exception_) {
       std::rethrow_exception(exception_);
     }
@@ -222,10 +254,10 @@ struct ThreadPool::Impl {
         generation = generation_.load(std::memory_order_acquire);
       }
 
-      // Take this generation's chunk (or the decision to skip it) while
-      // holding the mutex, so a late worker can never read a partition or
-      // callback that a newer call has already replaced.
-      Chunk chunk;
+      // Copy this generation's job while holding the mutex, so a late worker
+      // can never read a partition or callback that a newer call has already
+      // replaced.
+      Partition partition;
       std::optional<FunctionRef<void(int64_t, int64_t)> > fn;
       {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -238,37 +270,70 @@ struct ThreadPool::Impl {
           }
         }
         last_generation = generation_.load(std::memory_order_acquire);
-        if (index < partition_.count()) {
-          chunk = partition_.chunk(index);
-          fn = fn_;
-        }
+        partition = partition_;
+        fn = fn_;
       }
 
-      if (fn) {
-        InsidePoolGuard guard;
-        try {
-          (*fn)(chunk.begin, chunk.end);
-        } catch (...) {
-          std::lock_guard<std::mutex> lock(mutex_);
-          if (!exception_) {
-            exception_ = std::current_exception();
-          }
-        }
+      InsidePoolGuard guard;
+      const int64_t done = RunChunks(partition, *fn, last_generation, index);
+      if (done > 0) {
+        bool finished = false;
         {
           std::lock_guard<std::mutex> lock(mutex_);
-          ++completed_;
+          completed_ += done;
+          finished = completed_ == partition_.count();
         }
-        cv_done_.notify_all();
+        if (finished) {
+          cv_done_.notify_all();
+        }
       }
     }
   }
 
+  // Runs this thread's share of one job and returns the number of chunks run.
+  // Until that number is added to completed_, the job's parallel_for cannot
+  // return, so `fn` stays valid for every chunk taken here. A worker that is
+  // too late to take one never calls `fn`.
+  int64_t RunChunks(const Partition& partition, FunctionRef<void(int64_t, int64_t)> fn,
+                    uint64_t generation, int64_t thread_index) {
+    if (options.schedule == Schedule::Static) {
+      if (thread_index >= partition.count()) {
+        return 0;
+      }
+      RunChunk(partition.chunk(thread_index), fn);
+      return 1;
+    }
+    int64_t done = 0;
+    if (thread_index == 0) {
+      RunChunk(partition.chunk(0), fn);
+      ++done;
+    }
+    while (const std::optional<uint32_t> index = queue_.Take(static_cast<uint32_t>(generation))) {
+      RunChunk(partition.chunk(*index), fn);
+      ++done;
+    }
+    return done;
+  }
+
+  void RunChunk(const Chunk& chunk, FunctionRef<void(int64_t, int64_t)> fn) {
+    try {
+      fn(chunk.begin, chunk.end);
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!exception_) {
+        exception_ = std::current_exception();
+      }
+    }
+  }
+
+  ThreadPoolOptions options;
   int n_threads;
   std::vector<std::thread> workers_;
   std::mutex mutex_;
   std::condition_variable cv_work_;
   std::condition_variable cv_done_;
   std::atomic<uint64_t> generation_{0};
+  ChunkQueue queue_;
   Partition partition_;
   std::optional<FunctionRef<void(int64_t, int64_t)> > fn_;
   int64_t completed_ = 0;
@@ -278,12 +343,18 @@ struct ThreadPool::Impl {
 
 #endif  // UINFER_HAVE_OPENMP
 
-ThreadPool::ThreadPool(int n_threads)
-    : impl_(std::make_unique<Impl>(ValidateThreadCount(n_threads))) {}
+ThreadPool::ThreadPool(int n_threads) : ThreadPool(ThreadPoolOptions{.threads = n_threads}) {}
+
+ThreadPool::ThreadPool(const ThreadPoolOptions& options)
+    : impl_(std::make_unique<Impl>(Validate(options))) {}
 
 ThreadPool::~ThreadPool() = default;
 
 int ThreadPool::size() const { return impl_->n_threads; }
+
+int ThreadPool::efficiency_threads() const { return impl_->options.efficiency_threads; }
+
+Schedule ThreadPool::schedule() const { return impl_->options.schedule; }
 
 void ThreadPool::parallel_for(int64_t begin, int64_t end, int64_t grain,
                               FunctionRef<void(int64_t, int64_t)> fn) {
@@ -297,33 +368,12 @@ void ThreadPool::parallel_for(int64_t begin, int64_t end, int64_t grain,
   if (begin == end) {
     return;
   }
-#if defined(UINFER_HAVE_OPENMP)
-  const Partition partition(begin, end, grain, impl_->n_threads);
-  if (t_inside_pool || partition.count() == 1) {
+  const Partition partition(begin, end, grain, MaxChunks(impl_->options));
+  if (t_inside_pool || impl_->n_threads == 1 || partition.count() == 1) {
     RunSerially(partition, fn);
     return;
   }
-  std::exception_ptr exception;
-  std::mutex exception_mutex;
-#pragma omp parallel for schedule(static, 1) num_threads(impl_->n_threads)
-  for (int64_t index = 0; index < partition.count(); ++index) {
-    InsidePoolGuard guard;
-    const Chunk chunk = partition.chunk(index);
-    try {
-      fn(chunk.begin, chunk.end);
-    } catch (...) {
-      std::lock_guard<std::mutex> lock(exception_mutex);
-      if (!exception) {
-        exception = std::current_exception();
-      }
-    }
-  }
-  if (exception) {
-    std::rethrow_exception(exception);
-  }
-#else
-  impl_->ParallelFor(begin, end, grain, fn);
-#endif
+  impl_->ParallelFor(partition, fn);
 }
 
 int ThreadPool::default_threads() {

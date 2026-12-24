@@ -18,6 +18,7 @@ void PrintMainHelp() {
       "  bench        measure prefill and decode throughput\n"
       "  dump-logits  write final-position or per-position logits to .npy\n"
       "  ppl          perplexity over a text file\n"
+      "  convert      write a model as one .uinfer file that loads faster\n"
       "  info         CPU features, backends and version\n"
       "\n"
       "Run 'uinfer <command> --help' for the options of one command.\n"
@@ -64,6 +65,9 @@ int main(int argc, char** argv) {
     }
     if (command == "chat") {
       return uinfer::cli::RunChat(rest);
+    }
+    if (command == "convert") {
+      return uinfer::cli::RunConvert(rest);
     }
     if (command == "bench") {
       return uinfer::cli::RunBench(rest);
