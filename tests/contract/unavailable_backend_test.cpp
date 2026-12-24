@@ -25,6 +25,9 @@ TEST(Contract, KernelsForUnavailableIsNull) {
 #if !UINFER_HAVE_AVX2
   EXPECT_EQ(uinfer::kernels_for(uinfer::Backend::Avx2), nullptr);
 #endif
+#if !UINFER_HAVE_SME
+  EXPECT_EQ(uinfer::kernels_for(uinfer::Backend::Sme), nullptr);
+#endif
 
   // A compiled-in backend whose f32 entries are incomplete reports nullptr;
   // a complete one is returned exactly, never aliasing another table.
@@ -56,9 +59,18 @@ TEST(Contract, KernelsForUnavailableIsNull) {
   }
 #endif
 
+#if UINFER_HAVE_SME
+  EXPECT_STREQ(uinfer::sme_kernels().name, "sme");
+  if (!HasAllF32Entries(uinfer::sme_kernels())) {
+    EXPECT_EQ(uinfer::kernels_for(uinfer::Backend::Sme), nullptr);
+  } else if (uinfer::kernels_for(uinfer::Backend::Sme) != nullptr) {
+    EXPECT_EQ(uinfer::kernels_for(uinfer::Backend::Sme), &uinfer::sme_kernels());
+  }
+#endif
+
   // No hardware/vendor backend ever aliases the ref table, available or not.
-  for (const uinfer::Backend backend :
-       {uinfer::Backend::Neon, uinfer::Backend::Accelerate, uinfer::Backend::Avx2}) {
+  for (const uinfer::Backend backend : {uinfer::Backend::Neon, uinfer::Backend::Accelerate,
+                                        uinfer::Backend::Avx2, uinfer::Backend::Sme}) {
     EXPECT_NE(uinfer::kernels_for(backend), uinfer::kernels_for(uinfer::Backend::Ref));
   }
 }
