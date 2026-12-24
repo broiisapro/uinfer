@@ -14,8 +14,9 @@ This is the producer side of FR-3.1. The numbers match the engine's int4 matrix:
 The seven linears of every decoder layer are calibrated on random windows of the
 WikiText-2 train split, which ``scripts/fetch_model.sh --with wikitext-train``
 downloads. The test split, on which perplexity is measured, is refused. The
-embedding is also the LM head of the tied Qwen2.5 models, and is calibrated as
-that, on the final hidden states. Norms and biases stay float32.
+embedding, which is also the LM head of the tied Qwen2.5 models, is kept in int8
+with one scale per row, rounded like the engine's int8 matrices. In int4, even
+calibrated, it was enough to miss the limit. Norms and biases stay float32.
 
 The result is a ``.uinfer`` file (``include/uinfer/format.h``) that the engine
 loads without conversion. Usage errors and missing files exit with status 2
@@ -55,6 +56,8 @@ GROUP_SIZES = (32, 64, 128)
 CODE_MIN = -8
 CODE_MAX = 7
 PERCDAMP = 0.01
+# Passes over scales and codes after GPTQ. It stops earlier if nothing changes.
+REFINE_ROUNDS = 4
 # Scales tried per group, as fractions of max|w| / 7. The largest comes first
 # and wins a tie.
 SCALE_FRACTIONS = tuple(1.0 - 0.02 * step for step in range(31))
@@ -96,6 +99,18 @@ class Q4Matrix:
         rows, cols = self.codes.shape
         blocks = self.codes.reshape(rows, -1, self.group).float()
         return (blocks * self.scales.float().unsqueeze(-1)).reshape(rows, cols)
+
+
+@dataclass(frozen=True)
+class Q8Matrix:
+    """An int8 matrix with one scale per row: ``W[r, j] ~ codes[r, j] * scales[r]``."""
+
+    codes: torch.Tensor  # int8 [rows, cols]
+    scales: torch.Tensor  # float32 [rows]
+
+    def dequantize(self) -> torch.Tensor:
+        """The float32 weights the engine computes with."""
+        return self.codes.float() * self.scales.unsqueeze(-1)
 
 
 def round_half_away(values: torch.Tensor) -> torch.Tensor:
@@ -153,6 +168,16 @@ def quantize_rtn(weight: torch.Tensor, group: int) -> Q4Matrix:
     scales = _group_scale(blocks)
     codes = _encode(blocks, scales).to(torch.int8).reshape(rows, cols)
     return Q4Matrix(codes, scales, group)
+
+
+def quantize_q8(weight: torch.Tensor) -> Q8Matrix:
+    """Round every row of ``[out, in]`` to int8 as ``src/quant/int8.cpp`` does."""
+    w = weight.detach().cpu().float()
+    if not torch.isfinite(w).all():
+        raise ValueError("weight has non-finite values")
+    scales = w.abs().amax(dim=1) / 127.0
+    ratio = w / scales.masked_fill(scales == 0, 1.0).unsqueeze(-1)
+    return Q8Matrix(round_half_away(ratio).clamp_(-127, 127).to(torch.int8), scales)
 
 
 def search_scales(weight: torch.Tensor, group: int, importance: torch.Tensor) -> torch.Tensor:
@@ -298,6 +323,104 @@ def quantize_gptq(
     return Q4Matrix(codes, scales, group)
 
 
+def refine(
+    weight: torch.Tensor,
+    hessian: torch.Tensor,
+    matrix: Q4Matrix,
+    percdamp: float = PERCDAMP,
+    rounds: int = REFINE_ROUNDS,
+) -> Q4Matrix:
+    """Improve a GPTQ result by fitting its scales and codes to each other.
+
+    GPTQ sets every scale before it knows the codes, and rounds a column without
+    knowing the errors of the columns after it. Each round here first solves for
+    the scales that are best for the codes as they are, then goes through the
+    columns once more, the most important first, and moves every code to its best
+    value given all the others. Both steps lower the same error GPTQ lowers,
+    ``(w - q) (H + damp I) (w - q)^T`` of each row; a fitted scale that is worse
+    after rounding to float16 is not taken. The arguments are not modified.
+    """
+    group = matrix.group
+    _check_weight(weight, group)
+    rows, cols = weight.shape
+    importance = hessian.diagonal().cpu()
+    order = torch.argsort(importance, descending=True, stable=True)
+    # Everything below is in this order; group_of says where a column's scale is.
+    group_of = order // group
+    h = _cpu_double_copy(hessian)[order][:, order]
+    h.diagonal().add_(percdamp * importance.double().mean().item())
+    w = _cpu_double_copy(weight)
+    w[:, importance == 0] = 0.0
+    w = w[:, order]
+    codes = matrix.codes[:, order].double()
+    scales = matrix.scales.clone()
+
+    for _ in range(rounds):
+        scales = _fit_scales(w, h, codes, scales, group_of)
+        steps = scales.double()[:, group_of]
+        q = codes * steps
+        gradient = (w - q) @ h
+        changed = False
+        for start in range(0, cols, group):
+            end = min(start + group, cols)
+            moves = torch.zeros(rows, end - start, dtype=torch.float64)
+            for j in range(start, end):
+                step = steps[:, j]
+                zero = step == 0
+                target = (q[:, j] + gradient[:, j] / h[j, j]) / step.masked_fill(zero, 1.0)
+                code = round_half_away(target).clamp_(CODE_MIN, CODE_MAX).masked_fill_(zero, 0.0)
+                move = (code - codes[:, j]) * step
+                codes[:, j] = code
+                q[:, j] += move
+                gradient[:, start:end] -= torch.outer(move, h[j, start:end])
+                moves[:, j - start] = move
+            changed = changed or bool(moves.any())
+            # The other columns need these moves only when their turn comes.
+            gradient[:, :start] -= moves @ h[start:end, :start]
+            gradient[:, end:] -= moves @ h[start:end, end:]
+        if not changed:
+            break
+
+    result = torch.empty(rows, cols, dtype=torch.int8)
+    result[:, order] = codes.to(torch.int8)
+    return Q4Matrix(result, scales, group)
+
+
+def _fit_scales(
+    w: torch.Tensor,
+    h: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    group_of: torch.Tensor,
+) -> torch.Tensor:
+    """The least-squares scales of every row for fixed codes, where they help."""
+    rows, groups = scales.shape
+    # q = sum over groups g of s_g c_g, so the best s solves A s = b with
+    # A[g, k] = c_g H c_k^T and b[g] = c_g H w^T.
+    a = torch.empty(rows, groups, groups, dtype=torch.float64)
+    b = torch.empty(rows, groups, dtype=torch.float64)
+    for g in range(groups):
+        columns = group_of == g
+        product = codes[:, columns] @ h[columns]
+        b[:, g] = (product * w).sum(dim=1)
+        a[:, g] = torch.zeros(rows, groups, dtype=torch.float64).index_add_(
+            1, group_of, product * codes
+        )
+    # A group without any code has no say; its scale stays.
+    empty = a.diagonal(dim1=1, dim2=2) == 0
+    a.diagonal(dim1=1, dim2=2).masked_fill_(empty, 1.0)
+    fitted = torch.linalg.solve(a, b.unsqueeze(-1)).squeeze(-1).to(torch.float16)
+    usable = torch.isfinite(fitted) & (fitted > 0) & ~empty
+    fitted = torch.where(usable, fitted, scales)
+
+    def error(candidate: torch.Tensor) -> torch.Tensor:
+        delta = w - codes * candidate.double()[:, group_of]
+        return ((delta @ h) * delta).sum(dim=1)
+
+    better = error(fitted) < error(scales)
+    return torch.where(better.unsqueeze(-1), fitted, scales)
+
+
 def pack_int4(codes: torch.Tensor) -> torch.Tensor:
     """Pack int8 codes ``[rows, cols]`` into uint8 ``[rows, cols / 2]``.
 
@@ -401,7 +524,7 @@ def sample_sequences(
 class QuantizedModel:
     """What :func:`quantize_model` produced, under Hugging Face tensor names."""
 
-    matrices: dict[str, Q4Matrix]
+    matrices: dict[str, Q4Matrix | Q8Matrix]
     # Per linear layer, output_rms() of the GPTQ matrix and of plain rounding.
     errors: dict[str, tuple[float, float]]
 
@@ -478,11 +601,10 @@ def quantize_model(
     layer's Hessians exist at any time. The forward passes run on the model's
     device, the quantization itself in float64 on the CPU.
 
-    The embedding, which is also the LM head when the two are tied, is calibrated
-    as the head, on the final hidden states of the unquantized model. This happens
-    first, because the engine looks tokens up in the quantized matrix, and so
-    every layer is calibrated behind it. A model with a separate head gets
-    ``lm_head.weight`` quantized instead, the one matrix the engine keeps.
+    The embedding, which is also the LM head when the two are tied, is rounded to
+    int8. This happens first, because the engine looks tokens up in the quantized
+    matrix, and so every layer is calibrated behind it. A model with a separate
+    head gets ``lm_head.weight`` rounded instead, the one matrix the engine keeps.
     """
     config = model.config
     if len(set(config.layer_types)) != 1:
@@ -492,10 +614,12 @@ def quantize_model(
     embedding_name = "model.embed_tokens.weight" if tied else "lm_head.weight"
     embedding = model.model.embed_tokens.weight if tied else model.lm_head.weight
     batches = list(calibration_ids.to(embedding.device).split(batch_size))
-    matrices, errors = {}, {}
+    matrices, errors = {embedding_name: quantize_q8(embedding)}, {}
+    embedding.copy_(matrices[embedding_name].dequantize())
 
     def quantize(name: str, weight: torch.Tensor, hessian: torch.Tensor) -> None:
         matrix = quantize_gptq(weight, hessian, group, percdamp)
+        matrix = refine(weight, hessian, matrix, percdamp)
         pair = (
             output_rms(weight, matrix, hessian),
             output_rms(weight, quantize_rtn(weight, group), hessian),
@@ -504,12 +628,6 @@ def quantize_model(
         weight.copy_(matrix.dequantize())
         if log is not None:
             log(f"{name}: output rms {pair[0]:.6g} (round-to-nearest {pair[1]:.6g})")
-
-    seen = HessianAccumulator(config.hidden_size, embedding.device)
-    for batch in batches:
-        seen.add(model.model(batch, use_cache=False).last_hidden_state)
-    quantize(embedding_name, embedding, seen.hessian())
-    del seen
 
     hidden_states, keywords = _first_layer_inputs(model, batches)
     for index, layer in enumerate(model.model.layers):
@@ -526,8 +644,10 @@ def quantize_model(
     return QuantizedModel(matrices, errors)
 
 
-def file_tensors(model, matrices: Mapping[str, Q4Matrix]) -> dict[str, Q4Matrix | torch.Tensor]:
-    """Every tensor the engine needs: int4 matrices, float32 norms and biases.
+def file_tensors(
+    model, matrices: Mapping[str, Q4Matrix | Q8Matrix]
+) -> dict[str, Q4Matrix | Q8Matrix | torch.Tensor]:
+    """Every tensor the engine needs: the matrices, float32 norms and biases.
 
     The engine keeps one matrix for the token vectors and the LM head, so either
     the embedding or a separate head is left out; ``matrices`` has the other one.
@@ -544,7 +664,7 @@ def _align(offset: int) -> int:
     return -(-offset // UINFER_ALIGNMENT) * UINFER_ALIGNMENT
 
 
-def _tensor_entries(tensors: Mapping[str, Q4Matrix | torch.Tensor]) -> list[dict]:
+def _tensor_entries(tensors: Mapping[str, Q4Matrix | Q8Matrix | torch.Tensor]) -> list[dict]:
     """The header's tensor table, with every block placed after the one before."""
     entries = []
     end = 0
@@ -553,11 +673,15 @@ def _tensor_entries(tensors: Mapping[str, Q4Matrix | torch.Tensor]) -> list[dict
             rows, cols = tensor.codes.shape
             kind, shape, group = "q4_group", [rows, cols], tensor.group
             data_bytes, scale_bytes = rows * (cols // 2), 2 * rows * (cols // group)
+        elif isinstance(tensor, Q8Matrix):
+            rows, cols = tensor.codes.shape
+            kind, shape, group = "q8_row", [rows, cols], 0
+            data_bytes, scale_bytes = rows * cols, 4 * rows
         elif tensor.dtype == torch.float32:
             kind, shape, group = "f32", list(tensor.shape), 0
             data_bytes, scale_bytes = 4 * tensor.numel(), 0
         else:
-            raise ValueError(f"{name} must be float32 or int4, got {tensor.dtype}")
+            raise ValueError(f"{name} must be float32, int8 or int4, got {tensor.dtype}")
         data_offset = _align(end)
         end = data_offset + data_bytes
         scale_offset = 0
@@ -580,9 +704,9 @@ def _tensor_entries(tensors: Mapping[str, Q4Matrix | torch.Tensor]) -> list[dict
 
 
 def write_uinfer(
-    out: Path, config: Mapping, quant: str, tensors: Mapping[str, Q4Matrix | torch.Tensor]
+    out: Path, config: Mapping, quant: str, tensors: Mapping[str, Q4Matrix | Q8Matrix | torch.Tensor]
 ) -> None:
-    """Write int4 matrices and float32 tensors as a version 1 ``.uinfer`` file.
+    """Write int4 and int8 matrices and float32 tensors as a version 1 ``.uinfer`` file.
 
     ``config`` is the model's ``config.json``; only the keys the engine requires
     are kept. Tensors are packed and written one at a time, so at most one is
@@ -621,6 +745,9 @@ def write_uinfer(
                 if isinstance(tensor, Q4Matrix):
                     write_block(pack_int4(tensor.codes).numpy())
                     write_block(tensor.scales.numpy().astype("<f2", copy=False))
+                elif isinstance(tensor, Q8Matrix):
+                    write_block(tensor.codes.numpy())
+                    write_block(tensor.scales.numpy().astype("<f4", copy=False))
                 else:
                     write_block(tensor.detach().cpu().numpy().astype("<f4", copy=False))
         temporary.replace(out)
