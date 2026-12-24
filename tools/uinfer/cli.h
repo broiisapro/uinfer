@@ -97,6 +97,10 @@ std::filesystem::path TokenizerFile(const ModelOptions& options);
 /// Loads TokenizerFile().
 Tokenizer LoadTokenizer(const ModelOptions& options);
 
+/// Throws Error when `path` is a file that is neither empty nor a .npy file, so
+/// that a dump cannot replace something of another kind, such as the weights.
+void RequireNpyTarget(const std::filesystem::path& path);
+
 /// "static" or "dynamic", matching the CLI values and the benchmark record.
 const char* ScheduleName(Schedule schedule);
 

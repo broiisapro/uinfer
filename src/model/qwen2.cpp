@@ -517,7 +517,7 @@ void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, 
   EmbedTokens(state, tokens);
   RunSequence(state, n, pos0, KvView(cache), hidden_states);
   ComputeLogits(state, all_logits, logits);
-  cache.set_size(cache.size() + n);
+  cache.set_size(pos0 + n);
 }
 
 namespace {
@@ -526,7 +526,7 @@ namespace {
 void RunHidden(ForwardState& state, int n, int pos0, KVCache& cache, std::span<float> hidden) {
   RunSequence(state, n, pos0, KvView(cache), nullptr);
   std::copy(state.xn.begin(), state.xn.end(), hidden.begin());
-  cache.set_size(cache.size() + n);
+  cache.set_size(pos0 + n);
 }
 
 void ValidateHiddenCall(const ForwardState& state, int n, int pos0, const KVCache& cache,

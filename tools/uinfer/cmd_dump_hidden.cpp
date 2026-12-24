@@ -65,6 +65,13 @@ int RunDumpHidden(std::span<const std::string> arguments) {
     embeddings = read_npy_f32(*embeddings_file);
   }
 
+  RequireNpyTarget(output);
+  std::error_code ignored;
+  if (embeddings_file.has_value() &&
+      std::filesystem::equivalent(*embeddings_file, output, ignored)) {
+    throw Error("'--out' names the same file as '--embeddings'");
+  }
+
   LoadOptions load = ToLoadOptions(options);
   load.tensor_prefix = command_line.Find("tensor-prefix").value_or("");
   const std::unique_ptr<Qwen2Model> model = Qwen2Model::load(options.model, load);

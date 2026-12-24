@@ -20,6 +20,7 @@
 
 #include <uinfer/kernels.h>
 #include <uinfer/kv_cache.h>
+#include <uinfer/metal.h>
 #include <uinfer/model.h>
 #include <uinfer/npy.h>
 
@@ -554,6 +555,67 @@ TEST(Cli, DumpHiddenRunsOneDecoderAfterTheOther) {
   EXPECT_EQ(run(command + ids + " --embeddings " + first + " --out " + whole), 2);
   EXPECT_EQ(run(command + " --tensor-prefix model.none." + ids + " --out " + whole), 1);
   EXPECT_NE(ReadAll(dir.path() / "stderr").find("model.none."), std::string::npos);
+}
+
+TEST(Cli, DumpsReplaceOnlyNpyFiles) {
+  const TempDir dir;
+  const std::filesystem::path model = MakeTinyModelDir(dir, true);
+  const std::string command = " --model " + model.string() + " --ids 1,2 --backend ref --out ";
+  const auto run = [&](const std::string& arguments) {
+    return RunWithOutput(arguments, dir.path() / "stdout", dir.path() / "stderr");
+  };
+  for (const std::string name : {"dump-logits", "dump-hidden"}) {
+    for (const std::string victim : {"model.safetensors", "config.json"}) {
+      const std::string before = ReadAll(model / victim);
+      EXPECT_EQ(run(name + command + (model / victim).string()), 1) << name << " " << victim;
+      EXPECT_NE(ReadAll(dir.path() / "stderr").find("is not replaced"), std::string::npos);
+      EXPECT_TRUE(ReadAll(model / victim) == before) << name << " " << victim;
+    }
+    const std::filesystem::path out = dir.path() / (name + ".npy");
+    std::ofstream{out};  // An empty file, as a program that wants a free name makes.
+    EXPECT_EQ(run(name + command + out.string()), 0) << ReadAll(dir.path() / "stderr");
+    EXPECT_EQ(run(name + command + out.string()), 0) << ReadAll(dir.path() / "stderr");
+  }
+
+  const std::filesystem::path hidden = dir.path() / "hidden";
+  std::filesystem::create_directory(hidden);
+  std::ofstream(hidden / "hidden_01.npy") << "notes";
+  const std::filesystem::path logits = dir.path() / "new.npy";
+  EXPECT_EQ(run("dump-logits" + command + logits.string() + " --hidden " + hidden.string()), 1);
+  EXPECT_EQ(ReadAll(hidden / "hidden_01.npy"), "notes");
+  EXPECT_FALSE(std::filesystem::exists(logits));
+
+  const std::string states = (dir.path() / "dump-hidden.npy").string();
+  EXPECT_EQ(run("dump-hidden --model " + model.string() + " --backend ref --embeddings " + states +
+                " --out " + states),
+            1);
+}
+
+TEST(Cli, DumpLogitsRunsOnMetalOrSaysWhyNot) {
+  const TempDir dir;
+  const std::string command =
+      "dump-logits --model " + TinyFixtureDir().string() + " --ids 5,80,13 --all --out ";
+  const auto run = [&](const std::string& arguments) {
+    return RunWithOutput(command + arguments, dir.path() / "stdout", dir.path() / "stderr");
+  };
+  const std::string ref = (dir.path() / "ref.npy").string();
+  const std::string metal = (dir.path() / "metal.npy").string();
+  EXPECT_EQ(run(metal + " --backend metal --hidden " + dir.path().string()), 2);
+  const int code = run(metal + " --backend metal");
+  if (!uinfer::metal_available()) {
+    EXPECT_EQ(code, 1);
+    EXPECT_NE(ReadAll(dir.path() / "stderr").find("metal backend unavailable: "),
+              std::string::npos);
+    return;
+  }
+  ASSERT_EQ(code, 0) << ReadAll(dir.path() / "stderr");
+  ASSERT_EQ(run(ref + " --backend ref"), 0) << ReadAll(dir.path() / "stderr");
+  const uinfer::NpyF32 expected = uinfer::read_npy_f32(ref);
+  const uinfer::NpyF32 actual = uinfer::read_npy_f32(metal);
+  ASSERT_EQ(actual.shape, expected.shape);
+  for (size_t i = 0; i < expected.data.size(); ++i) {
+    ASSERT_NEAR(actual.data[i], expected.data[i], 1e-3) << i;
+  }
 }
 
 TEST(Cli, ConvertedFileStopsWhereItsModelFolderStops) {

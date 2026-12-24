@@ -4,6 +4,8 @@
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
+#include <string_view>
 #include <system_error>
 
 #include <uinfer/error.h>
@@ -255,6 +257,20 @@ LoadOptions ToLoadOptions(const ModelOptions& options) {
 
 std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options) {
   return Qwen2Model::load(options.model, ToLoadOptions(options));
+}
+
+void RequireNpyTarget(const std::filesystem::path& path) {
+  std::error_code ignored;
+  if (!std::filesystem::is_regular_file(path, ignored) ||
+      std::filesystem::file_size(path, ignored) == 0) {
+    return;
+  }
+  constexpr std::string_view kMagic = "\x93NUMPY";
+  char start[kMagic.size()] = {};
+  std::ifstream input(path, std::ios::binary);
+  if (!input.read(start, sizeof(start)) || std::string_view(start, sizeof(start)) != kMagic) {
+    throw Error("'" + path.string() + "' exists and is not a .npy file, so it is not replaced");
+  }
 }
 
 std::filesystem::path TokenizerFile(const ModelOptions& options) {
