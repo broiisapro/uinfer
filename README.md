@@ -49,7 +49,7 @@ ctest --preset release
 
 On Linux, install `clang`, `cmake` 3.28 or newer and `ninja`, and use the preset `linux-x64` or `linux-arm64` in place of `release`. The program is then in `build/<preset>/bin/`.
 
-The other commands are `run`, `bench`, `ppl`, `dump-logits` and `info`; each one explains itself with `--help`.
+The other commands are `run`, `bench`, `ppl`, `dump-logits`, `convert` and `info`; each one explains itself with `--help`. `convert` writes a model as one `.uinfer` file, which loads without converting the weights again.
 
 To repeat the PyTorch comparison:
 
