@@ -23,6 +23,7 @@ the kernels' own format). It also adds the measurements that show how close deco
 | #116 | int8 weights with one scale per 32, 64 or 128 columns |
 | #117, #132 | Scalar reference for the ten kernel entries, and the shared tests for every backend |
 | #118 | NEON int8 dot product, grouped int8, bf16 and fused norm kernels |
+| #120 | Experimental f32 GEMM on the SME matrix unit, off by default |
 | #122 | Memory bandwidth test and one microbenchmark row per kernel entry |
 | #123 | AVX2 versions of the ten kernel entries |
 | #125 | Reader and writer for `.uinfer` files |
@@ -31,6 +32,7 @@ the kernels' own format). It also adds the measurements that show how close deco
 | #142 | Tests that run every NEON code path by name |
 | #144 | `uinfer convert` replaces nothing but `.uinfer` files |
 | #145 | NEON packs the tokens once under the dynamic schedule |
+| #146 | int4 kernels for NEON, and int8 decoding without widening the weights |
 
 ## How it works
 
@@ -91,6 +93,27 @@ than it saves. Blocks of 256 columns and 48 rows keep the working set in the cac
 
 It is used from 16 tokens and 128 rows on; smaller products keep the old loop. The panels sit in a buffer
 that the calling thread keeps, so nothing is allocated after the first call of a size.
+
+### Decoding on NEON without widening the weights (#146)
+
+A single token needs each weight once, so the cost per weight counts. Turning int8 weights into f32 takes 14
+instructions for 16 weights. Instead, `neon_split_gemv.h` writes the activations as a 30-bit fixed-point
+number, split into four int8 digits. SDOT multiplies each digit with the stored weights, 4 instructions for
+16 weights. The digit sums are exact; only the last few f32 operations of a row round.
+
+The same digits serve int8, grouped int8 and int4, for one token and for a few at once (up to 32 with int8,
+16 with int4). A token gets the same bits whether it runs alone or beside others. Longer prompts go through
+the f32 tiles. The kernel widens the weights as before when the CPU has no SDOT, a row has more than 8,192
+columns, or `x` is not finite or has one element that dwarfs the rest.
+
+Each chunk of a single-token product covers at least 131,072 weights, because waking a thread takes longer
+than a smaller product.
+
+### Experimental SME kernel (#120)
+
+`-DUINFER_SME=ON` adds a backend `sme` with an f32 GEMM on the matrix unit, for prompts. Its results equal
+those of the tiled NEON GEMM bit for bit. Its other f32 and int8 entries call the NEON kernels. No CI job
+builds it, so it was tested only on an M5.
 
 ### Threads (#113)
 
@@ -184,12 +207,11 @@ low, which would make the share look better than it is.
   error that names what is supported.
 - Efficiency cores are a preference, not a guarantee: macOS decides where a thread runs.
 - With the OpenMP build, the scheduling class of the extra threads is left alone.
+- The `sme` backend is experimental: no CI job builds or tests it.
 - The AVX2 kernels don't use F16C, AVX-512 or VNNI, even where the processor has them.
 
 <!--
 To add, once each is on main (nothing below is described above as if it existed):
 - Every format through the model, fused projections (joined q/k/v and gate/up).
-- NEON int8 decoding with integer digits; minimum of 131072 weights per chunk.
-- #120 experimental SME backend, or a note that it was dropped.
 - Results: the idle benchmark, the three gate lines, the bandwidth chart, INT8DOT and BF16 parity lines, load time.
 -->
