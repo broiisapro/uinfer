@@ -25,6 +25,12 @@ struct ForwardState;
 /// `config.max_pos`.
 std::shared_ptr<ForwardState> BuildForwardState(Weights weights, const LoadOptions& options);
 
+/// Checks everything about a forward call that does not depend on where the keys
+/// and values are stored. Throws Error before anything is written.
+void ValidateForwardCall(const ModelConfig& config, std::span<const int32_t> tokens, int pos0,
+                         int max_seq, const ModelConfig& cache_config, size_t logits_size,
+                         bool all_logits);
+
 /// Runs the forward pass described by FR-1.8 over `tokens[0..n-1]` at
 /// positions [pos0, pos0+n). When `hidden_states` is not null it is resized
 /// and filled with `[n_layers + 1][n][hidden]` in the Hugging Face

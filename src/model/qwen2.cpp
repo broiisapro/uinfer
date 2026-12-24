@@ -14,6 +14,7 @@
 #include <uinfer/error.h>
 
 #include "kv_view.h"
+#include "metal_session.h"
 #include "qwen2_internal.h"
 #include "rope_table.h"
 #include "weight_format.h"
@@ -170,19 +171,24 @@ struct ForwardState {
   ForwardState& operator=(const ForwardState&) = delete;
 };
 
+// Checks the weights and stores them as `quant`.
+void PrepareWeights(Weights& weights, LoadOptions::Quant quant) {
+  ValidateWeights(weights);
+  if (weights.quant == LoadOptions::Quant::F32) {
+    ConvertWeights(weights, quant);
+  } else if (SameStorage(weights.quant, quant)) {
+    weights.quant = quant;
+  } else {
+    throw Error(std::string("Qwen2Model: ") + quant_name(weights.quant) +
+                " weights cannot be used as " + quant_name(quant));
+  }
+}
+
 std::shared_ptr<ForwardState> BuildForwardState(Weights weights, const LoadOptions& options) {
   ValidateLoadOptions(options);
   const KernelTable* kernels = RequireKernels(options.backend);
   RequireQuant(*kernels, options.quant);
-  ValidateWeights(weights);
-  if (weights.quant == LoadOptions::Quant::F32) {
-    ConvertWeights(weights, options.quant);
-  } else if (SameStorage(weights.quant, options.quant)) {
-    weights.quant = options.quant;
-  } else {
-    throw Error(std::string("Qwen2Model: ") + quant_name(weights.quant) +
-                " weights cannot be used as " + quant_name(options.quant));
-  }
+  PrepareWeights(weights, options.quant);
   const ThreadPoolOptions threads = {
       .threads = options.threads == 0 ? ThreadPool::default_threads() : options.threads,
       .efficiency_threads = options.efficiency_threads,
@@ -191,10 +197,6 @@ std::shared_ptr<ForwardState> BuildForwardState(Weights weights, const LoadOptio
   return std::make_shared<ForwardState>(std::move(weights), kernels, threads);
 }
 
-namespace {
-
-// Checks everything about a call that does not depend on where the keys and
-// values are stored, before anything is written.
 void ValidateForwardCall(const ModelConfig& config, std::span<const int32_t> tokens, int pos0,
                          int max_seq, const ModelConfig& cache_config, size_t logits_size,
                          bool all_logits) {
@@ -229,6 +231,8 @@ void ValidateForwardCall(const ModelConfig& config, std::span<const int32_t> tok
     }
   }
 }
+
+namespace {
 
 // The forward pass over validated input. Row i is tokens[i] at places[i]; rows of
 // one sequence come in order of position. Reads and writes keys and values only
@@ -511,8 +515,19 @@ ThreadPool& ForwardStatePool(ForwardState& state) { return state.pool; }
 
 }  // namespace detail
 
+// Exactly one member is set.
 struct Qwen2Model::Impl {
   std::shared_ptr<detail::ForwardState> state;
+  std::unique_ptr<detail::MetalSession> metal;
+
+  // The state of a processor backend, for what the graphics backend can't do.
+  detail::ForwardState& require_state(const char* what) const {
+    if (state == nullptr) {
+      throw Error(std::string("Qwen2Model::") + what +
+                  " is not supported on the metal backend, which keeps one sequence");
+    }
+    return *state;
+  }
 };
 
 Qwen2Model::Qwen2Model(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -522,37 +537,57 @@ std::unique_ptr<Qwen2Model> Qwen2Model::load(const std::filesystem::path& dir,
                                              const LoadOptions& options) {
   detail::ValidateLoadOptions(options);
   detail::RequireSource(dir, options.quant);
-  detail::RequireQuant(*detail::RequireKernels(options.backend), options.quant);
+  if (options.backend == Backend::Metal) {
+    detail::RequireMetal();
+  } else {
+    detail::RequireQuant(*detail::RequireKernels(options.backend), options.quant);
+  }
   return from_weights(detail::LoadWeights(dir, options.quant), options);
 }
 
 std::unique_ptr<Qwen2Model> Qwen2Model::from_weights(Weights weights, const LoadOptions& options) {
   auto impl = std::make_unique<Impl>();
-  impl->state = detail::BuildForwardState(std::move(weights), options);
+  if (options.backend == Backend::Metal) {
+    detail::ValidateLoadOptions(options);
+    detail::RequireMetal();
+    detail::PrepareWeights(weights, options.quant);
+    impl->metal = std::make_unique<detail::MetalSession>(weights, options.max_seq);
+  } else {
+    impl->state = detail::BuildForwardState(std::move(weights), options);
+  }
   return std::unique_ptr<Qwen2Model>(new Qwen2Model(std::move(impl)));
 }
 
-const ModelConfig& Qwen2Model::config() const { return detail::ForwardStateConfig(*impl_->state); }
-
-const KernelTable& Qwen2Model::kernels() const {
-  return detail::ForwardStateKernels(*impl_->state);
+const ModelConfig& Qwen2Model::config() const {
+  return impl_->metal ? impl_->metal->config() : detail::ForwardStateConfig(*impl_->state);
 }
 
-ThreadPool& Qwen2Model::pool() { return detail::ForwardStatePool(*impl_->state); }
+const KernelTable& Qwen2Model::kernels() const {
+  return impl_->metal ? impl_->metal->kernels() : detail::ForwardStateKernels(*impl_->state);
+}
+
+ThreadPool& Qwen2Model::pool() {
+  return impl_->metal ? impl_->metal->pool() : detail::ForwardStatePool(*impl_->state);
+}
 
 void Qwen2Model::forward(std::span<const int32_t> tokens, int pos0, KVCache& cache,
                          std::span<float> logits, bool all_logits) {
+  if (impl_->metal) {
+    impl_->metal->forward(tokens, pos0, cache, logits, all_logits);
+    return;
+  }
   detail::RunForward(*impl_->state, tokens, pos0, cache, logits, all_logits, nullptr);
 }
 
 void Qwen2Model::forward_paged(std::span<const int32_t> tokens, int pos0, PagedKVPool& pool,
                                BlockTable& table, std::span<float> logits, bool all_logits) {
-  detail::RunForwardPaged(*impl_->state, tokens, pos0, pool, table, logits, all_logits);
+  detail::RunForwardPaged(impl_->require_state("forward_paged"), tokens, pos0, pool, table, logits,
+                          all_logits);
 }
 
 void Qwen2Model::forward_batch(std::span<const BatchItem> items, PagedKVPool& pool,
                                std::span<float> logits) {
-  detail::RunForwardBatch(*impl_->state, items, pool, logits);
+  detail::RunForwardBatch(impl_->require_state("forward_batch"), items, pool, logits);
 }
 
 }  // namespace uinfer

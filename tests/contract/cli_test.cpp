@@ -508,6 +508,20 @@ TEST(Cli, RunTakesTheTokenizerFromItsOwnFolder) {
       << ReadAll(without.path() / "stderr");
 }
 
+#if !UINFER_HAVE_METAL
+TEST(Cli, MetalSaysThatThisBuildHasNone) {
+  const TempDir dir;
+  for (const std::string quant : {"f32", "int8"}) {
+    EXPECT_EQ(RunWithOutput("run --model " + TinyFixtureDir().string() +
+                                " --ids 1,2 -n 1 --print-ids --backend metal --quant " + quant,
+                            dir.path() / "stdout", dir.path() / "stderr"),
+              1);
+    EXPECT_NE(ReadAll(dir.path() / "stderr").find("metal backend unavailable: "), std::string::npos)
+        << ReadAll(dir.path() / "stderr");
+  }
+}
+#endif
+
 TEST(Cli, RunPrintIdsAndSummaryLine) {
   const TempDir dir;
   const Prompt prompt = FirstPrompt();
