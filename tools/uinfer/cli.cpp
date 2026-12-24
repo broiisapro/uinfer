@@ -176,7 +176,7 @@ ModelOptions ParseModelOptions(const CommandLine& command_line, bool require_mod
     options.quant = detail::ReadUinferQuant(options.model);
   }
   if (options.quant != LoadOptions::Quant::F32 && options.backend == Backend::Accelerate) {
-    const std::string subject = command_line.Has("quant")
+    const std::string subject = command_line.Find("quant").has_value()
                                     ? std::string("--quant ") + quant_name(options.quant) + " is"
                                     : "'" + options.model.string() + "' holds " +
                                           quant_name(options.quant) + " weights, which are";

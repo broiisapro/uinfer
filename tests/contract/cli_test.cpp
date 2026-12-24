@@ -856,6 +856,61 @@ TEST(Cli, ConvertWritesAFileOrSaysWhyNot) {
   EXPECT_NE(ReadAll(dir.path() / "err").find("already a .uinfer file"), std::string::npos);
 }
 
+TEST(Cli, ConvertReplacesOnlyUinferFiles) {
+  const TempDir dir;
+  const std::filesystem::path model = MakeTinyModelDir(dir, true);
+  const auto convert = [&](const std::filesystem::path& out) {
+    return RunWithOutput(
+        "convert --model " + model.string() + " --quant int8 --out " + out.string(),
+        dir.path() / "out", dir.path() / "err");
+  };
+  const std::filesystem::path weights = model / "model.safetensors";
+  const std::filesystem::path link = dir.path() / "link.uinfer";
+  std::filesystem::create_symlink(weights, link);
+  const std::string original = ReadAll(weights);
+  for (const std::filesystem::path& out :
+       {weights, link, model / "config.json", model / "tokenizer.json", model}) {
+    const std::string before = ReadAll(out);
+    EXPECT_EQ(convert(out), 1) << out;
+    EXPECT_NE(ReadAll(dir.path() / "err").find("is not replaced"), std::string::npos)
+        << ReadAll(dir.path() / "err");
+    EXPECT_TRUE(ReadAll(out) == before) << out;
+  }
+  EXPECT_TRUE(ReadAll(weights) == original);
+
+  const std::filesystem::path file = dir.path() / "tiny.uinfer";
+  EXPECT_EQ(convert(file), 0) << ReadAll(dir.path() / "err");
+  EXPECT_EQ(convert(file), 0) << ReadAll(dir.path() / "err");
+}
+
+TEST(Cli, ModelAndTokenizerProblemsAreNamed) {
+  const TempDir dir;
+  const std::filesystem::path model = MakeTinyModelDir(dir, false);
+  const auto error_of = [&](const std::string& arguments, int code) {
+    EXPECT_EQ(RunWithOutput("run --ids 1 -n 2 --print-ids " + arguments, dir.path() / "out",
+                            dir.path() / "err"),
+              code)
+        << arguments;
+    return ReadAll(dir.path() / "err");
+  };
+  // The option is at fault, not the folder.
+  const std::string accelerate =
+      error_of("--model " + model.string() + " --quant int8 --backend accelerate", 2);
+  EXPECT_NE(accelerate.find("--quant int8 is not supported"), std::string::npos) << accelerate;
+  EXPECT_EQ(accelerate.find("holds"), std::string::npos) << accelerate;
+
+  const std::string missing = (dir.path() / "typo.uinfer").string();
+  for (const std::string quant : {"", " --quant int4", " --quant int8"}) {
+    const std::string error = error_of("--model " + missing + quant + " --backend ref", 1);
+    EXPECT_NE(error.find("typo.uinfer' does not exist"), std::string::npos) << error;
+  }
+
+  // Not needed to print ids, but it was asked for.
+  const std::string tokenizer =
+      error_of("--model " + model.string() + " --backend ref --tokenizer " + missing, 1);
+  EXPECT_NE(tokenizer.find("typo.uinfer"), std::string::npos) << tokenizer;
+}
+
 TEST(Cli, UinferFileProblemsAreNamed) {
   const TempDir dir;
   const std::filesystem::path file = dir.path() / "model.uinfer";

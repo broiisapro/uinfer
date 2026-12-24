@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <deque>
+#include <exception>
 #include <map>
 #include <span>
 #include <string>
@@ -58,7 +59,40 @@ struct Scheduler::Impl {
     sequence.finished = true;
   }
 
+  // Drops the positions of a pass whose token was never sampled.
+  void rewind(Sequence& sequence) {
+    const int size =
+        sequence.output.empty()
+            ? 0
+            : static_cast<int>(sequence.request.prompt.size() + sequence.output.size() - 1);
+    const size_t blocks =
+        (static_cast<size_t>(size) + pool.block_tokens() - 1) / pool.block_tokens();
+    while (sequence.table.blocks.size() > blocks) {
+      pool.free_block(sequence.table.blocks.back());
+      sequence.table.blocks.pop_back();
+    }
+    sequence.table.size = size;
+  }
+
+  // Passes the newest token on. A callback that throws must not keep the other
+  // requests from their tokens, so the first exception is only noted here.
+  void deliver(uint64_t id, std::exception_ptr& failure) {
+    const Sequence& sequence = find(id);
+    const int32_t token = sequence.output.back();
+    if (!on_token || is_stop(sequence, token)) {
+      return;
+    }
+    try {
+      on_token(id, token);
+    } catch (...) {
+      if (failure == nullptr) {
+        failure = std::current_exception();
+      }
+    }
+  }
+
   // Samples the sequence's next token and finishes it when that was the last.
+  // Only the sampling can throw: submit() reserved the output.
   void add_token(Sequence& sequence, std::span<const float> row) {
     const int32_t token = sequence.sampler.sample(row);
     sequence.output.push_back(token);
@@ -85,6 +119,12 @@ Scheduler::Scheduler(Qwen2Model& model, PagedKVPool& pool, int max_batch)
       ours.head_dim != theirs.head_dim) {
     throw Error("Scheduler: the KV pool does not match the model");
   }
+  if (pool.free_blocks() != pool.total_blocks()) {
+    throw Error("Scheduler: " + std::to_string(pool.total_blocks() - pool.free_blocks()) +
+                " blocks of the KV pool are already in use");
+  }
+  // Each running sequence holds at least one block.
+  impl_->running.reserve(static_cast<size_t>(std::min(max_batch, pool.total_blocks())));
 }
 
 Scheduler::~Scheduler() {
@@ -129,61 +169,91 @@ std::optional<uint64_t> Scheduler::submit(GenRequest request) {
 
   const uint64_t id = impl_->next_id++;
   const SamplerConfig sampler = request.sampler;
-  impl_->sequences.emplace(
-      id, Sequence{std::move(request), Sampler(sampler), blocks, BlockTable{}, {}, false});
-  impl_->reserved_blocks += blocks;
+  std::vector<int32_t> output;
+  output.reserve(static_cast<size_t>(request.max_new_tokens));
   impl_->waiting.push_back(id);
+  try {
+    impl_->sequences.emplace(id, Sequence{std::move(request), Sampler(sampler), blocks,
+                                          BlockTable{}, std::move(output), false});
+  } catch (...) {
+    impl_->waiting.pop_back();
+    throw;
+  }
+  impl_->reserved_blocks += blocks;
   return id;
 }
 
+// An exception leaves every request where it was before the pass that failed, so
+// calling step() again goes on from there. Memory for the bookkeeping is
+// therefore reserved before a pass, and nothing after sample() can throw.
 int Scheduler::step() {
   Impl& s = *impl_;
   const size_t row = static_cast<size_t>(s.vocab());
-  std::vector<uint64_t> produced;
-
-  // One token for every sequence already in the batch, in one pass. These come
-  // first so that a long new prompt does not hold them up.
   const size_t places = static_cast<size_t>(s.max_batch) - s.running.size();
+  int produced = 0;
+  std::exception_ptr failure;  // The first one. Thrown when the state is in order.
+
+  // One token for every sequence already in the batch, in one pass. They are
+  // delivered before the new prompts run, which can take much longer.
   if (!s.running.empty()) {
-    std::vector<BatchItem> items;
-    for (const uint64_t id : s.running) {
-      Sequence& sequence = s.find(id);
-      items.push_back({sequence.output.back(), sequence.table.size, &sequence.table});
+    size_t done = 0;
+    try {
+      std::vector<BatchItem> items;
+      items.reserve(s.running.size());
+      for (const uint64_t id : s.running) {
+        Sequence& sequence = s.find(id);
+        items.push_back({sequence.output.back(), sequence.table.size, &sequence.table});
+      }
+      s.logits.resize(items.size() * row);
+      s.model.forward_batch(items, s.pool, s.logits);
+      for (; done < s.running.size(); ++done) {
+        s.add_token(s.find(s.running[done]),
+                    std::span<const float>(s.logits).subspan(done * row, row));
+      }
+    } catch (...) {
+      failure = std::current_exception();
+      for (size_t i = done; i < s.running.size(); ++i) {
+        s.rewind(s.find(s.running[i]));
+      }
     }
-    s.logits.resize(items.size() * row);
-    s.model.forward_batch(items, s.pool, s.logits);
-    for (size_t i = 0; i < s.running.size(); ++i) {
-      s.add_token(s.find(s.running[i]), std::span<const float>(s.logits).subspan(i * row, row));
+    const bool failed = failure != nullptr;
+    for (size_t i = 0; i < done; ++i) {
+      s.deliver(s.running[i], failure);
     }
-    produced = s.running;
+    produced = static_cast<int>(done);
+    std::erase_if(s.running, [&](uint64_t id) { return s.find(id).finished; });
+    if (failed) {
+      std::rethrow_exception(failure);
+    }
   }
 
   // New sequences take the places that were free, in the order they came.
   for (size_t place = 0; place < places && !s.waiting.empty(); ++place) {
     const uint64_t id = s.waiting.front();
     Sequence& sequence = s.find(id);
-    s.logits.resize(row);
-    s.model.forward_paged(sequence.request.prompt, 0, s.pool, sequence.table, s.logits);
-    s.waiting.pop_front();
-    s.running.push_back(id);
-    s.add_token(sequence, s.logits);
-    produced.push_back(id);
-  }
-
-  std::erase_if(s.running, [&](uint64_t id) { return s.find(id).finished; });
-
-  // Last, when every sequence is complete for this step: a callback that throws
-  // leaves the scheduler usable.
-  if (s.on_token) {
-    for (const uint64_t id : produced) {
-      const Sequence& sequence = s.find(id);
-      const int32_t token = sequence.output.back();
-      if (!Impl::is_stop(sequence, token)) {
-        s.on_token(id, token);
+    try {
+      s.logits.resize(row);
+      s.model.forward_paged(sequence.request.prompt, 0, s.pool, sequence.table, s.logits);
+      s.add_token(sequence, s.logits);
+    } catch (...) {
+      s.rewind(sequence);
+      if (failure == nullptr) {
+        failure = std::current_exception();
       }
+      break;
     }
+    s.waiting.pop_front();
+    if (!sequence.finished) {
+      s.running.push_back(id);
+    }
+    ++produced;
+    s.deliver(id, failure);
   }
-  return static_cast<int>(produced.size());
+
+  if (failure != nullptr) {
+    std::rethrow_exception(failure);
+  }
+  return produced;
 }
 
 bool Scheduler::idle() const { return impl_->waiting.empty() && impl_->running.empty(); }
