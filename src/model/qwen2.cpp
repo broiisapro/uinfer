@@ -250,12 +250,18 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens,
   const int qkv_dim = q_dim + 2 * kv_dim;
   const int64_t n64 = n;
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-  // Rows do not depend on each other between the matrices, so they are shared
-  // out to the threads. Everything a row needs is done in as few rounds as
-  // possible, because every round wakes the threads.
+  // Waking the threads takes about 10 us, longer than the small steps between the
+  // matrices need for a whole batch. Those stay on this thread.
   const auto for_rows = [&](auto&& work) {
-    if (n == 1) {
-      work(0);
+    for (int i = 0; i < n; ++i) {
+      work(i);
+    }
+  };
+  // For the activation, the one step that is worth sharing out.
+  const auto for_shared_rows = [&](auto&& work) {
+    constexpr int kMinSharedRows = 8;
+    if (n < kMinSharedRows) {
+      for_rows(work);
       return;
     }
     state.pool.parallel_for(0, n, 1, [&](int64_t begin, int64_t end) {
@@ -378,16 +384,14 @@ void RunLayers(ForwardState& state, std::span<const int32_t> tokens,
     multiply(linears.gate_up, input, nullptr, state.gate_up.data());
 
     input = reserve(state.act.data(), intermediate);
-    for_rows([&](int i) {
+    for_shared_rows([&](int i) {
       const float* gate = state.gate_up.data() + static_cast<int64_t>(i) * 2 * intermediate;
       kernels.silu_mul(gate, gate + intermediate,
                        state.act.data() + static_cast<int64_t>(i) * intermediate, intermediate);
       prepare_row(state.act.data(), i, intermediate);
     });
     multiply(linears.down, input, nullptr, state.mlp.data());
-    for (int i = 0; i < n; ++i) {
-      add_to_x(state.mlp, i);
-    }
+    for_rows([&](int i) { add_to_x(state.mlp, i); });
 
     if (hidden_states != nullptr && layer < config.n_layers - 1) {
       hidden_states->insert(hidden_states->end(), state.x.begin(), state.x.end());
