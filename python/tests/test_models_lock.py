@@ -60,6 +60,18 @@ EXPECTED = {
         "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e",
         11343,
     ),
+    ("microsoft/VibeVoice-Realtime-0.5B", "6bce5f06044837fe6d2c5d7a71a84f0416bd57e4", "model.safetensors"): (
+        "7758b150b8139deb48ac1ff6f181f745c8fedd5511232fd974b3eb217d83b514",
+        2035332888,
+    ),
+    ("microsoft/VibeVoice-Realtime-0.5B", "6bce5f06044837fe6d2c5d7a71a84f0416bd57e4", "config.json"): (
+        "caee2691e790b04054bbe14a753b40149fa7c0c16fadb58d9adf5412343dcf57",
+        2117,
+    ),
+    ("microsoft/VibeVoice-Realtime-0.5B", "6bce5f06044837fe6d2c5d7a71a84f0416bd57e4", "README.md"): (
+        "c409631105ca563f0b34e439494ab395dc8ded6bf55d26d5b87e155dd698c8dc",
+        10160,
+    ),
     ("Salesforce/wikitext", "b08601e04326c79dfdd32d625aee71d232d685c3", "wikitext-2-raw-v1/test-00000-of-00001.parquet"): (
         "5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91",
         732610,
