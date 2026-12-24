@@ -45,6 +45,12 @@ struct LoadOptions {
   /// loads only from a `.uinfer` file, because they cannot be computed from the
   /// weights alone; Int4Rtn rounds to the nearest code at load time with
   /// quantize_rows_q4_rtn.
+  ///
+  /// The embedding of Int4 and Int4Rtn may be int8 instead (Q8Matrix, group 0).
+  /// It is then looked up and multiplied as in Int8, with gemv_q8 and gemm_q8 on
+  /// f32 activations, so the backend needs those kernels too. A `.uinfer` file
+  /// says which of the two it holds; Int4Rtn loaded from safetensors always
+  /// quantizes the embedding to int8, with quantize_rows_q8.
   enum class Quant { F32, Int8, Int8Dot, Int8G32, Int8G64, Int8G128, Bf16, Int4, Int4Rtn };
   Quant quant = Quant::F32;
   /// Worker threads; 0 means ThreadPool::default_threads().
@@ -141,17 +147,19 @@ struct LayerWeights {
 
 /// All weights of one Qwen2 model plus its config.
 ///
-/// Embedding / LM head: a row-major `[vocab, hidden]` matrix, stored like the
-/// linears in exactly one of `embed` (f32), `q_embed` (int8), `q4_embed` (int4)
-/// and `bf_embed` (bf16). When `config.tied_embeddings` is true the LM head
+/// Embedding / LM head: a row-major `[vocab, hidden]` matrix in exactly one of
+/// `embed` (f32), `q_embed` (int8), `q4_embed` (int4) and `bf_embed` (bf16). It
+/// is stored like the linears, except that int4 linears may come with either
+/// `q4_embed` or `q_embed`. When `config.tied_embeddings` is true the LM head
 /// reuses it, otherwise the loader maps the separate lm_head tensor into it.
 /// The embedding lookup copies (f32) or converts to f32 (the others) exactly
 /// one row.
 ///
 /// `quant` names the format; LoadOptions::Quant lists which members it fills.
 /// `is_q8` is true when the linears and the embedding are in the `q_*` members
-/// (every int8 format). `final_norm` is the last RMSNorm weight `[hidden]`,
-/// always f32; empty means that the model has no final norm.
+/// (every int8 format); it stays false for int4 linears, also with `q_embed`.
+/// `final_norm` is the last RMSNorm weight `[hidden]`, always f32; empty means
+/// that the model has no final norm.
 ///
 /// `has_output_layer` is false for a decoder loaded with
 /// LoadOptions::tensor_prefix. The embedding members then hold the input
