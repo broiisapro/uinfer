@@ -307,6 +307,23 @@ def compare_summary(committed: dict, fresh: dict) -> list[str]:
     return differences
 
 
+def keep_hidden_records(committed: dict, fresh: dict) -> None:
+    """Carry the committed hidden-state records over to a run without ``--hidden``.
+
+    Only for prompts whose logits came out the same from the same weights.
+    """
+    if committed["model"]["weights_sha256"] != fresh["model"]["weights_sha256"]:
+        return
+    known = {prompt["name"]: prompt for prompt in committed["prompts"]}
+    for prompt in fresh["prompts"]:
+        old = known.get(prompt["name"], {})
+        if "hidden" in old and "hidden" not in prompt and old["logits"] == prompt["logits"]:
+            # In the committed order, so that nothing in the file moves.
+            merged = {key: prompt.get(key, value) for key, value in old.items()}
+            prompt.clear()
+            prompt.update(merged)
+
+
 def check_goldens_on_disk(dest: Path, committed: dict) -> list[str]:
     """Compare the local ``.npy`` goldens with the sha256s in the committed summary."""
     differences: list[str] = []
@@ -404,6 +421,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"golden_logits: committed summary matches ({SUMMARY_PATH.name})")
         return 0
 
+    if SUMMARY_PATH.is_file():
+        keep_hidden_records(json.loads(SUMMARY_PATH.read_text(encoding="utf-8")), summary)
     SUMMARY_PATH.write_text(
         json.dumps(summary, indent=2, sort_keys=False) + "\n", encoding="utf-8"
     )
