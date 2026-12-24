@@ -254,12 +254,16 @@ std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options) {
   return Qwen2Model::load(options.model, ToLoadOptions(options));
 }
 
-Tokenizer LoadTokenizer(const ModelOptions& options) {
+std::filesystem::path TokenizerFile(const ModelOptions& options) {
   std::filesystem::path folder = options.tokenizer;
   if (folder.empty()) {
     folder = detail::IsUinferFile(options.model) ? options.model.parent_path() : options.model;
   }
-  const std::filesystem::path file = folder / "tokenizer.json";
+  return folder / "tokenizer.json";
+}
+
+Tokenizer LoadTokenizer(const ModelOptions& options) {
+  const std::filesystem::path file = TokenizerFile(options);
   if (options.tokenizer.empty() && detail::IsUinferFile(options.model) &&
       !std::filesystem::exists(file)) {
     throw Error("no tokenizer.json next to '" + options.model.string() +

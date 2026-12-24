@@ -86,13 +86,13 @@ int RunRun(std::span<const std::string> arguments) {
   const bool print_ids = command_line.Has("print-ids");
 
   std::unique_ptr<Qwen2Model> model = LoadModel(options);
-  const bool has_tokenizer = std::filesystem::is_regular_file(options.model / "tokenizer.json");
+  const bool has_tokenizer = std::filesystem::is_regular_file(TokenizerFile(options));
   std::optional<Tokenizer> tokenizer;
   std::vector<int32_t> ids;
   if (prompt_text.has_value()) {
     if (!has_tokenizer) {
-      throw Error("model directory '" + options.model.string() +
-                  "' has no tokenizer.json for --prompt");
+      throw Error("--prompt needs a tokenizer, but there is no '" +
+                  TokenizerFile(options).string() + "'; see --tokenizer");
     }
     tokenizer.emplace(LoadTokenizer(options));
     ids = tokenizer->encode(*prompt_text);
@@ -102,8 +102,8 @@ int RunRun(std::span<const std::string> arguments) {
       // The tokenizer supplies the EOS id even when only ids are printed.
       tokenizer.emplace(LoadTokenizer(options));
     } else if (!print_ids) {
-      throw Error("model directory '" + options.model.string() +
-                  "' has no tokenizer.json to decode the generated ids");
+      throw Error("decoding the generated ids needs a tokenizer, but there is no '" +
+                  TokenizerFile(options).string() + "'; see --tokenizer and --print-ids");
     }
   }
 
