@@ -176,8 +176,11 @@ ModelOptions ParseModelOptions(const CommandLine& command_line, bool require_mod
     options.quant = detail::ReadUinferQuant(options.model);
   }
   if (options.quant != LoadOptions::Quant::F32 && options.backend == Backend::Accelerate) {
-    throw UsageError(std::string("--quant ") + quant_name(options.quant) +
-                     " is not supported by the accelerate backend (it runs f32 only)");
+    const std::string subject = command_line.Has("quant")
+                                    ? std::string("--quant ") + quant_name(options.quant) + " is"
+                                    : "'" + options.model.string() + "' holds " +
+                                          quant_name(options.quant) + " weights, which are";
+    throw UsageError(subject + " not supported by the accelerate backend (it runs f32 only)");
   }
   if (const std::optional<std::string> threads = command_line.Find("threads")) {
     options.threads = ParseInt(*threads, "--threads");

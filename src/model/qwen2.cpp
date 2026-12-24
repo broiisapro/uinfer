@@ -80,7 +80,7 @@ void ValidateWeights(Weights& weights) {
     throw Error(std::string("Qwen2Model: is_q8 does not match the weight format ") +
                 quant_name(weights.quant));
   }
-  CheckSlot(EmbeddingSlot(weights), weights.quant);
+  CheckSlot(EmbeddingSlot(weights), EmbeddingQuant(weights));
   ExpectElements(weights.final_norm, hidden, "model.norm.weight");
   if (static_cast<int64_t>(weights.layers.size()) != config.n_layers) {
     throw Error("Qwen2Model: expected " + std::to_string(config.n_layers) + " layers, got " +
@@ -139,7 +139,7 @@ struct ForwardState {
         rope(weights.config.max_pos, weights.config.head_dim, weights.config.rope_theta),
         config(weights.config) {
     scores.resize(static_cast<size_t>(config.n_heads) * config.max_pos);
-    embed = MakeLinear(EmbeddingSlot(weights), weights.quant);
+    embed = MakeLinear(EmbeddingSlot(weights), EmbeddingQuant(weights));
     linears.resize(static_cast<size_t>(config.n_layers));
     for (int layer = 0; layer < config.n_layers; ++layer) {
       const std::vector<MatrixSlot> slots = LayerSlots(weights, layer);
@@ -179,6 +179,7 @@ std::shared_ptr<ForwardState> BuildForwardState(Weights weights, const LoadOptio
     throw Error(std::string("Qwen2Model: ") + quant_name(weights.quant) +
                 " weights cannot be used as " + quant_name(options.quant));
   }
+  RequireQuant(*kernels, EmbeddingQuant(weights));  // An int8 embedding needs its own kernels.
   const ThreadPoolOptions threads = {
       .threads = options.threads == 0 ? ThreadPool::default_threads() : options.threads,
       .efficiency_threads = options.efficiency_threads,
