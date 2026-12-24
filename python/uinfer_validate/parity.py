@@ -348,8 +348,18 @@ def evaluate_ppl(uinfer_ppl: float, n_scored: int, hf_record: dict) -> tuple[boo
     return ok, lines
 
 
+def ppl_ratio(ppl_f32: float, ppl: float) -> float:
+    """``ppl / ppl_f32``, or NaN unless both are possible perplexities.
+
+    A perplexity is finite and positive; anything else must not produce a small
+    ratio that passes.
+    """
+    valid = all(math.isfinite(value) and value > 0 for value in (ppl_f32, ppl))
+    return ppl / ppl_f32 if valid else math.nan
+
+
 def evaluate_int8(ppl_f32: float, ppl_int8: float, top1_vs_f32: float | None) -> tuple[bool, list[str]]:
-    ratio = ppl_int8 / ppl_f32
+    ratio = ppl_ratio(ppl_f32, ppl_int8)
     ok = ratio <= INT8_PPL_RATIO and top1_vs_f32 is not None and top1_vs_f32 >= INT8_TOP1_VS_F32_PCT
     status = "PASS" if ok else "FAIL"
     lines = [
@@ -362,10 +372,7 @@ def evaluate_int8(ppl_f32: float, ppl_int8: float, top1_vs_f32: float | None) ->
 
 
 def evaluate_int8dot(ppl_f32: float, ppl_dot: float) -> tuple[bool, list[str]]:
-    # A perplexity is finite and positive; anything else must not produce a
-    # small ratio that passes.
-    valid = all(math.isfinite(value) and value > 0 for value in (ppl_f32, ppl_dot))
-    ratio = ppl_dot / ppl_f32 if valid else math.nan
+    ratio = ppl_ratio(ppl_f32, ppl_dot)
     ok = ratio <= INT8DOT_PPL_RATIO
     status = "PASS" if ok else "FAIL"
     return ok, [
@@ -672,6 +679,9 @@ def main(argv: list[str] | None = None) -> int:
     prompts = load_json(PROMPTS_PATH)["prompts"]
     dest = goldens_dir(args.model, summary, args.goldens_dir)
     backends = resolve_backends(args.engine, args.backends)
+    if not backends:
+        print("uinfer-parity: no backend to check", file=sys.stderr)
+        return 2
 
     ok = True
     ppl_f32: float | None = None
