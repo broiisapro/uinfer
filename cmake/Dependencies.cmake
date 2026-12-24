@@ -26,6 +26,12 @@ set(UINFER_UTF8PROC_COMMIT "79cdd5ab40c79afa559f689ffc13b76812dee1ac")
 set(UINFER_UTF8PROC_URL "https://github.com/JuliaStrings/utf8proc/archive/${UINFER_UTF8PROC_COMMIT}.tar.gz")
 set(UINFER_UTF8PROC_SHA256 "e8fadfcd531d65525cbef157b866c5408e2e3f0d7c0f3aefb0bce01a7a08e35d")
 
+# cpp-httplib v0.72.0 (MIT; only the HTTP server library links it)
+set(UINFER_HTTPLIB_TAG "v0.72.0")
+set(UINFER_HTTPLIB_COMMIT "573302761d94ac186b892938e112fec4e337f6da")
+set(UINFER_HTTPLIB_URL "https://github.com/yhirose/cpp-httplib/archive/${UINFER_HTTPLIB_COMMIT}.tar.gz")
+set(UINFER_HTTPLIB_SHA256 "3e3045d98cdd4885c5fb36172ab73041a78ab80dd8d712df29b218d59ee48db0")
+
 # Optional shared download/extract cache: $UINFER_FETCHCONTENT_DIR/<preset name>.
 # Every preset sets UINFER_PRESET_NAME; manual configurations fall back to "manual".
 set(UINFER_PRESET_NAME "manual" CACHE STRING
@@ -57,6 +63,10 @@ FetchContent_Declare(utf8proc
   URL "${UINFER_UTF8PROC_URL}"
   URL_HASH "SHA256=${UINFER_UTF8PROC_SHA256}")
 
+FetchContent_Declare(httplib
+  URL "${UINFER_HTTPLIB_URL}"
+  URL_HASH "SHA256=${UINFER_HTTPLIB_SHA256}")
+
 # Third-party tests and install rules stay disabled.
 set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
@@ -68,6 +78,14 @@ set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
 set(JSON_Install OFF CACHE BOOL "" FORCE)
 set(UTF8PROC_INSTALL OFF CACHE BOOL "" FORCE)
 set(UTF8PROC_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_INSTALL OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_TEST OFF CACHE BOOL "" FORCE)
+# Plain HTTP only: nothing on the build machine may change what gets linked.
+set(HTTPLIB_USE_OPENSSL_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_USE_ZLIB_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_USE_ZSTD_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_USE_NON_BLOCKING_GETADDRINFO OFF CACHE BOOL "" FORCE)
 
 FetchContent_MakeAvailable(nlohmann_json utf8proc)
 
@@ -76,4 +94,7 @@ if(UINFER_BUILD_TESTS)
 endif()
 if(UINFER_BUILD_BENCH)
   FetchContent_MakeAvailable(googlebenchmark)
+endif()
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../src/serve/CMakeLists.txt")
+  FetchContent_MakeAvailable(httplib)
 endif()
