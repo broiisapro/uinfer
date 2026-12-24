@@ -114,8 +114,11 @@ backends). `ref` is itself validated against NumPy-produced goldens.
 `ThreadPool(n)` is persistent (n includes the calling thread; workers spin briefly then park on a
 condition variable). `parallel_for(begin, end, grain, fn)` splits `[begin, end)` into at most n contiguous
 chunks whose sizes (except possibly the last) are multiples of `grain`; the partition depends only on
-(range, grain, n), never on timing. (`threadpool.h` also declares a shared chunk queue and efficiency-core
-workers; the pool does not implement them yet.) The `ref`, `neon` and `avx2` GEMV/GEMM pass `grain = 16` rows so no two threads write the same
+(range, grain, n), never on timing. That is the default, `Schedule::Static`. `Schedule::Dynamic` cuts up to
+four chunks per thread, by the same rule, and lets a thread that finishes early take the next one: which
+thread runs a chunk then depends on timing, the chunks and the results do not. `--threads-e N` adds workers at
+a lower scheduling class, which macOS places mainly on efficiency cores, and turns on `Dynamic` unless
+`--schedule` says otherwise. The `ref`, `neon` and `avx2` GEMV/GEMM pass `grain = 16` rows so no two threads write the same
 64-byte cache line of the output; decode attention splits the query heads (`grain = 1`). Reductions are
 never split across threads in Phase 1, so with these backends a given thread count + binary produces
 bit-identical logits run to run (`Determinism.SameOutputTwice` requires bit equality for `ref` and
