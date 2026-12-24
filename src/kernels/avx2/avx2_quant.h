@@ -14,4 +14,9 @@ namespace uinfer {
 void Avx2QuantizeActQ8(const float* x, int n, int8_t* q, float* scale);
 void Avx2RmsNormQuantQ8(const float* x, const float* w, float eps, int n, int8_t* q, float* scale);
 
+void Avx2GemvQ8Dot(const QMatrix8& w, const int8_t* xq, float x_scale, const float* bias, float* y,
+                   ThreadPool& pool);
+void Avx2GemmQ8Dot(const int8_t* xq, const float* x_scales, const QMatrix8& w, const float* bias,
+                   float* y, int n, ThreadPool& pool);
+
 }  // namespace uinfer

@@ -406,6 +406,8 @@ const KernelTable& avx2_kernels() {
       .dot = Dot,
       .axpy = Axpy,
       .quantize_act_q8 = Avx2QuantizeActQ8,
+      .gemv_q8_dot = Avx2GemvQ8Dot,
+      .gemm_q8_dot = Avx2GemmQ8Dot,
       .rmsnorm_quant_q8 = Avx2RmsNormQuantQ8,
   };
   return table;
