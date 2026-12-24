@@ -48,10 +48,15 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
     },
     {
-      "name": "asan",
-      "displayName": "macOS ASan + UBSan",
-      "description": "AddressSanitizer and UndefinedBehaviorSanitizer, non-recovering",
-      "inherits": "macos-base",
+      "name": "release-metal",
+      "displayName": "macOS Release with Metal",
+      "description": "The release preset plus the Metal backend",
+      "inherits": "release",
+      "cacheVariables": { "UINFER_METAL": "ON" }
+    },
+    {
+      "name": "asan-flags",
+      "hidden": true,
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer",
@@ -60,16 +65,39 @@
       }
     },
     {
-      "name": "tsan",
-      "displayName": "macOS ThreadSanitizer",
-      "description": "ThreadSanitizer, non-recovering",
-      "inherits": "macos-base",
+      "name": "asan",
+      "displayName": "macOS ASan + UBSan",
+      "description": "AddressSanitizer and UndefinedBehaviorSanitizer, non-recovering",
+      "inherits": [ "macos-base", "asan-flags" ]
+    },
+    {
+      "name": "linux-asan",
+      "displayName": "Linux ASan + UBSan",
+      "description": "Linux-only: AddressSanitizer and UndefinedBehaviorSanitizer, non-recovering",
+      "inherits": [ "linux-base", "asan-flags" ]
+    },
+    {
+      "name": "tsan-flags",
+      "hidden": true,
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_C_FLAGS": "-fsanitize=thread -fno-sanitize-recover=all -fno-omit-frame-pointer",
         "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-sanitize-recover=all -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread"
       }
+    },
+    {
+      "name": "tsan",
+      "displayName": "macOS ThreadSanitizer",
+      "description": "ThreadSanitizer, non-recovering",
+      "inherits": [ "macos-base", "tsan-flags" ]
+    },
+    {
+      "name": "linux-tsan",
+      "displayName": "Linux ThreadSanitizer",
+      "description": "Linux-only: ThreadSanitizer, non-recovering",
+      "inherits": [ "linux-base", "tsan-flags" ],
+      "cacheVariables": { "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread -shared-libsan" }
     },
     {
       "name": "x86_64-rosetta",
@@ -109,8 +137,11 @@
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
+    { "name": "release-metal", "configurePreset": "release-metal" },
     { "name": "asan", "configurePreset": "asan" },
+    { "name": "linux-asan", "configurePreset": "linux-asan" },
     { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "linux-tsan", "configurePreset": "linux-tsan" },
     { "name": "x86_64-rosetta", "configurePreset": "x86_64-rosetta" },
     { "name": "openmp", "configurePreset": "openmp" },
     { "name": "linux-arm64", "configurePreset": "linux-arm64" },
@@ -136,6 +167,12 @@
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" }
     },
     {
+      "name": "release-metal",
+      "inherits": "test-base",
+      "configurePreset": "release-metal",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" }
+    },
+    {
       "name": "asan",
       "inherits": "test-base",
       "configurePreset": "asan",
@@ -150,6 +187,25 @@
       "inherits": "test-base",
       "configurePreset": "tsan",
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" },
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1"
+      }
+    },
+    {
+      "name": "linux-asan",
+      "inherits": "test-base",
+      "configurePreset": "linux-asan",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1",
+        "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"
+      }
+    },
+    {
+      "name": "linux-tsan",
+      "inherits": "test-base",
+      "configurePreset": "linux-tsan",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
       "environment": {
         "TSAN_OPTIONS": "halt_on_error=1"
       }

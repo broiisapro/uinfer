@@ -7,6 +7,8 @@ int main(int argc, char** argv) {
   // --benchmark_filter see the full set.
   uinfer::bench::RegisterGemvBenchmarks();
   uinfer::bench::RegisterGemmBenchmarks();
+  uinfer::bench::RegisterQuantBenchmarks();
+  uinfer::bench::RegisterBandwidthBenchmarks();
   benchmark::Initialize(&argc, argv);
   if (benchmark::ReportUnrecognizedArguments(argc, argv)) {
     return 1;

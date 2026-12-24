@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -40,9 +41,15 @@ void PrintBenchHelp() {
       "  --tg N           generated tokens per repetition (default: 128)\n"
       "  --reps R         measured repetitions (default: 5)\n"
       "  --json           print one benchmark record instead of the table\n"
-      "  --backend B      ref, neon, accelerate, avx2 or auto (default: auto)\n"
-      "  --quant Q        f32 or int8 (default: f32)\n"
+      "  --backend B      ref, neon, accelerate, avx2, sme, metal or auto\n"
+      "                   (default: auto)\n"
+      "  --quant Q        weight format: f32, int8, int8-dot, int8-g32, int8-g64,\n"
+      "                   int8-g128, bf16, int4 or int4-rtn (default: f32, or what\n"
+      "                   a .uinfer file holds); see 'uinfer info'\n"
       "  --threads K      worker threads, 0 = performance cores (default: 0)\n"
+      "  --threads-e N    extra threads for efficiency cores (default: 0)\n"
+      "  --schedule S     static or dynamic (default: dynamic with --threads-e,\n"
+      "                   else static); never changes any result\n"
       "  --max-seq L      KV cache capacity in positions (default: 2048)\n");
 }
 
@@ -118,9 +125,10 @@ std::string CompilerDescription() {
 }  // namespace
 
 int RunBench(std::span<const std::string> arguments) {
-  const CommandLine command_line(
-      arguments, {"model", "pp", "tg", "reps", "backend", "quant", "threads", "max-seq"},
-      {"json", "help"});
+  const CommandLine command_line(arguments,
+                                 {"model", "pp", "tg", "reps", "backend", "quant", "threads",
+                                  "threads-e", "schedule", "max-seq"},
+                                 {"json", "help"});
   if (command_line.Has("help")) {
     PrintBenchHelp();
     return 0;
@@ -136,7 +144,11 @@ int RunBench(std::span<const std::string> arguments) {
                        : 5;
   const bool json = command_line.Has("json");
 
+  const auto load_start = std::chrono::steady_clock::now();
   std::unique_ptr<Qwen2Model> model = LoadModel(options);
+  const double load_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start)
+          .count();
   const int vocab = model->config().vocab;
   std::vector<int32_t> prompt_ids(static_cast<size_t>(pp));
   for (int index = 0; index < pp; ++index) {
@@ -179,9 +191,12 @@ int RunBench(std::span<const std::string> arguments) {
     nlohmann::json record;
     record["schema"] = 1;
     record["engine"] = "uinfer";
-    record["variant"] = QuantName(options.quant);
+    record["variant"] = quant_name(options.quant);
     record["backend"] = backend;
     record["threads"] = threads;
+    record["threads_e"] = model->pool().efficiency_threads();
+    record["schedule"] = ScheduleName(model->pool().schedule());
+    record["load_ms"] = load_ms;
     record["pp"] = pp;
     record["tg"] = tg;
     record["pp_tps"] = {
@@ -204,8 +219,11 @@ int RunBench(std::span<const std::string> arguments) {
     return 0;
   }
 
-  std::printf("uinfer bench backend=%s quant=%s threads=%d pp=%d tg=%d reps=%d\n", backend.c_str(),
-              QuantName(options.quant), threads, pp, tg, reps);
+  std::printf(
+      "uinfer bench backend=%s quant=%s threads=%d (%d efficiency, %s) pp=%d tg=%d reps=%d\n",
+      backend.c_str(), quant_name(options.quant), threads, model->pool().efficiency_threads(),
+      ScheduleName(model->pool().schedule()), pp, tg, reps);
+  std::printf("load ms: %.1f\n", load_ms);
   std::printf("pp tok/s: median=%.2f min=%.2f max=%.2f\n", pp_stats.median, pp_stats.minimum,
               pp_stats.maximum);
   std::printf("tg tok/s: median=%.2f min=%.2f max=%.2f (first generated token excluded)\n",
