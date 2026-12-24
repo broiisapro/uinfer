@@ -14,6 +14,17 @@
 namespace uinfer::cli {
 namespace {
 
+// The formats that can be computed from f32 weights.
+std::string Choices() {
+  std::string text;
+  for (const LoadOptions::Quant quant : detail::AllQuants()) {
+    if (quant != LoadOptions::Quant::Int4) {
+      text += (text.empty() ? "" : ", ") + std::string(quant_name(quant));
+    }
+  }
+  return text;
+}
+
 void PrintConvertHelp() {
   std::printf(
       "Usage: uinfer convert --model DIR --quant Q --out FILE\n"
@@ -25,10 +36,10 @@ void PrintConvertHelp() {
       "Options:\n"
       "  --model DIR      model folder\n"
       "  --quant Q        %s\n"
-      "                   (int4 files come from uinfer-gptq)\n"
+      "                   (int4 is not available here: uinfer-gptq makes those files)\n"
       "  --out FILE       file to write; an older .uinfer file is replaced when\n"
       "                   writing succeeds, any other file is an error\n",
-      QuantChoices().c_str());
+      Choices().c_str());
 }
 
 }  // namespace
