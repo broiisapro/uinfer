@@ -761,7 +761,7 @@ TEST(Cli, ServePrintsItsAddressAndEndsWithZeroOnASignal) {
   }
 }
 
-TEST(Cli, ServeReportsAnAddressItCannotBind) {
+TEST(Cli, ServeWarnsAboutAPublicAddressAndReportsAFailedBind) {
   const TempDir dir;
   const std::string model = MakeTinyModelDir(dir, true).string();
   // 192.0.2.0/24 is reserved for documentation; no machine has such an address.
@@ -770,6 +770,7 @@ TEST(Cli, ServeReportsAnAddressItCannotBind) {
             1);
   EXPECT_NE(ReadAll(dir.path() / "err").find("cannot listen on http://192.0.2.1:0"),
             std::string::npos);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("there is no authentication"), std::string::npos);
   EXPECT_EQ(ReadAll(dir.path() / "out"), "");
 }
 

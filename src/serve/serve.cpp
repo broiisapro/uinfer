@@ -97,16 +97,16 @@ int serve(const ServeOptions& options, Qwen2Model& model, const Tokenizer& token
           std::string model_id) {
   const StopSignals signals;
   serving::ChatServer server(options, model, tokenizer, std::move(model_id));
-  if (!server.bind()) {
-    std::fprintf(stderr, "uinfer serve: cannot listen on %s\n",
-                 serving::ServerUrl(options.host, options.port).c_str());
-    return 1;
-  }
   if (!serving::IsLoopback(options.host)) {
     std::fprintf(stderr,
                  "uinfer serve: warning: %s can be reached from other machines, and there is no "
                  "authentication\n",
                  options.host.c_str());
+  }
+  if (!server.bind()) {
+    std::fprintf(stderr, "uinfer serve: cannot listen on %s\n",
+                 serving::ServerUrl(options.host, options.port).c_str());
+    return 1;
   }
   server.start(&StopSignals::fail);
   std::printf("uinfer serve: listening on %s\n",
