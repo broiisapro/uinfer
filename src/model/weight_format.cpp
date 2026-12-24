@@ -38,9 +38,10 @@ bool HasKernels(const KernelTable& table, Quant quant) {
       return table.gemv_q8g != nullptr && table.gemm_q8g != nullptr;
     case Quant::Bf16:
       return table.gemv_bf16 != nullptr && table.gemm_bf16 != nullptr;
-    case Quant::Int4:
-    case Quant::Int4Rtn:
+    case Quant::Int4:  // Its embedding may need more; see EmbeddingQuant().
       return table.gemv_q4 != nullptr && table.gemm_q4 != nullptr;
+    case Quant::Int4Rtn:  // With an int8 embedding.
+      return HasKernels(table, Quant::Int4) && HasKernels(table, Quant::Int8);
   }
   return false;
 }
