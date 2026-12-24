@@ -10,7 +10,8 @@
 namespace uinfer {
 namespace {
 
-// Tiled f32 GEMM: Y[N,M] = X[N,K] W[M,K]^T + bias.
+// Tiled f32 GEMM: Y[N,M] = X[N,K] W[M,K]^T + bias. Weights in another format
+// are widened to f32 one packed panel at a time and use the same tiles.
 //
 // The register tile is 8 tokens x 12 weight rows. Its 24 accumulators plus
 // three weight vectors and two token vectors use 29 of the 32 vector
@@ -164,10 +165,11 @@ constexpr TileFn kTiles[kTokens + 1] = {nullptr,     TileNx12<1>, TileNx12<2>,
                                         TileNx12<3>, TileNx12<4>, TileNx12<5>,
                                         TileNx12<6>, TileNx12<7>, Tile8x12};
 
-}  // namespace
+// Packs weight rows [row, row + rows) and terms [col, col + depth) for a tile.
+using PackPanelFn = FunctionRef<void(int64_t row, int rows, int col, int depth, float* out)>;
 
-void NeonGemmF32Tiled(const float* x, const float* w, const float* bias, float* y, int n, int m,
-                      int k, ThreadPool& pool) {
+void TiledGemm(const float* x, const float* bias, float* y, int n, int m, int k,
+               PackPanelFn pack_panel, ThreadPool& pool) {
   pool.parallel_for(0, m, kRowGrain, [&](int64_t begin, int64_t end) {
     const int depth_max = std::min(k, kDepth);
     const int tokens_max = std::min(n, kTokenBlock);
@@ -193,7 +195,7 @@ void NeonGemmF32Tiled(const float* x, const float* w, const float* bias, float* 
         }
         for (int64_t r = begin; r < end; r += kRows) {
           const int rows = static_cast<int>(std::min<int64_t>(end - r, kRows));
-          PackRows(w + r * k + j, k, rows, depth, packed_w);
+          pack_panel(r, rows, j, depth, packed_w);
           for (int i = 0; i < block_tokens; i += kTokens) {
             const int tokens = std::min(block_tokens - i, kTokens);
             const TileFn tile = kTiles[tokens];
@@ -224,6 +226,33 @@ void NeonGemmF32Tiled(const float* x, const float* w, const float* bias, float* 
       }
     }
   });
+}
+
+}  // namespace
+
+void NeonGemmF32Tiled(const float* x, const float* w, const float* bias, float* y, int n, int m,
+                      int k, ThreadPool& pool) {
+  TiledGemm(
+      x, bias, y, n, m, k,
+      [&](int64_t row, int rows, int col, int depth, float* out) {
+        PackRows(w + row * k + col, k, rows, depth, out);
+      },
+      pool);
+}
+
+void NeonGemmWidened(const float* x, const float* bias, float* y, int n, int m, int k,
+                     FunctionRef<void(int64_t row, int col, int count, float* out)> widen,
+                     ThreadPool& pool) {
+  TiledGemm(
+      x, bias, y, n, m, k,
+      [&](int64_t row, int rows, int col, int depth, float* out) {
+        float wide[kRows * kDepth];
+        for (int r = 0; r < rows; ++r) {
+          widen(row + r, col, depth, wide + static_cast<int64_t>(r) * kDepth);
+        }
+        PackRows(wide, kDepth, rows, depth, out);
+      },
+      pool);
 }
 
 }  // namespace uinfer
