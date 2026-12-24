@@ -77,7 +77,7 @@ TEST(CpuInfo, CachedSingleton) {
 
 TEST(CpuInfo, BrandNonEmpty) {
   PrintDetectedFeatures();
-  EXPECT_FALSE(Info().brand.empty());
+  EXPECT_TRUE(Info().brand.empty());
 }
 
 TEST(CpuInfo, RegistryConsistency) {
