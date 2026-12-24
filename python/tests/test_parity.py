@@ -509,3 +509,95 @@ def test_another_model_has_no_perplexity_reference(workspace, capsys, monkeypatc
     add_other_model(workspace, monkeypatch)
     assert run_parity(workspace, checks="logits,ppl") == 2
     assert "ppl" in capsys.readouterr().err
+
+
+def fake_engine(path: Path, body: str) -> Path:
+    path.write_text(f"#!{sys.executable}\nimport sys\n{body}\n", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+@pytest.mark.parametrize(
+    "check,line",
+    [
+        ("logits", "PARITY FAIL backend=ref dtype=f32 error=engine"),
+        ("greedy", "GREEDY FAIL prompts=3 tokens=32 error=engine"),
+        ("ppl", "PPL FAIL uinfer=<error>"),
+        ("int8", "INT8 FAIL f32 ppl unavailable"),
+        ("int8-dot", "INT8DOT FAIL f32 ppl unavailable"),
+        ("bf16", "BF16 FAIL backend=ref error=engine"),
+    ],
+)
+@pytest.mark.parametrize("body", ["sys.exit(3)", "print('no numbers here')"])
+def test_every_check_fails_when_the_engine_is_broken(workspace, capsys, check, line, body):
+    workspace.engine = fake_engine(workspace.root / "broken", body)
+    assert run_parity(workspace, checks=check) == 1
+    output = capsys.readouterr().out
+    # Without an output file the logits checks report the output, not the engine.
+    assert line in output.replace("error=output", "error=engine")
+    assert "PASS" not in output
+
+
+def test_int8_run_that_breaks_after_f32_fails(workspace, capsys):
+    body = """
+if "int8" in sys.argv:
+    sys.exit("out of memory")
+print('{"ppl": 20.2867, "n_scored": 8176}')
+"""
+    workspace.engine = fake_engine(workspace.root / "half", body)
+    assert run_parity(workspace, checks="int8") == 1
+    assert "INT8 FAIL ppl_f32=20.2867 ppl_int8=<error> ratio=<error> engine (exit 1: out of memory)" in capsys.readouterr().out
+
+
+def test_ppl_over_the_wrong_number_of_tokens_fails():
+    reference = {"value": 20.0, "n_scored": 8176}
+    assert parity.evaluate_ppl(20.0, 8176, reference)[0]
+    ok, lines = parity.evaluate_ppl(20.0, 8175, reference)
+    assert not ok
+    assert lines[0].startswith("PPL FAIL")
+    assert lines[1] == "PPL DETAIL n_scored=8175 expected=8176"
+
+
+@pytest.mark.parametrize(
+    "ppl_f32,ppl_int8",
+    [(20.0, 0.0), (20.0, -1.0), (float("inf"), 20.0), (0.0, 20.0), (20.0, float("nan")), (float("nan"), 20.0)],
+)
+def test_int8_needs_real_perplexities(ppl_f32, ppl_int8):
+    ok, lines = parity.evaluate_int8(ppl_f32, ppl_int8, 100.0)
+    assert not ok
+    assert lines[0].startswith("INT8 FAIL")
+
+
+def test_int8_without_top1_fails():
+    ok, lines = parity.evaluate_int8(20.0, 20.0, None)
+    assert not ok
+    assert "no top1_vs_f32" in lines[1]
+
+
+def test_int8_needs_a_backend_that_can_run_it(workspace, capsys):
+    assert run_parity(workspace, checks="int8", backends="accelerate") == 1
+    assert capsys.readouterr().out.startswith("INT8 FAIL no int8-capable backend")
+
+
+@pytest.mark.parametrize("backends", [",", "", "auto"])
+def test_no_backend_is_an_error(workspace, capsys, backends):
+    workspace.engine = fake_engine(workspace.root / "none", """print('{"backends": []}')""")
+    assert run_parity(workspace, checks="logits", backends=backends) == 2
+    assert "no backend" in capsys.readouterr().err
+
+
+def test_engine_that_hangs_or_cannot_start_is_an_engine_error(tmp_path):
+    slow = fake_engine(tmp_path / "slow", "import time; time.sleep(30)")
+    with pytest.raises(parity.EngineError, match="timed out after"):
+        parity.run_engine(slow, [], timeout=0.2)
+    text = tmp_path / "text"
+    text.write_text("not a program", encoding="utf-8")
+    with pytest.raises(parity.EngineError, match="cannot run"):
+        parity.run_engine(text, [])
+
+
+def test_arrays_of_another_shape_are_refused():
+    with pytest.raises(parity.EngineError, match="hidden shape"):
+        parity.hidden_report(np.zeros((2, 3, 4)), np.zeros((2, 3, 5)))
+    with pytest.raises(parity.EngineError, match="logits shape"):
+        parity.logits_report(np.zeros((3, 4)), np.zeros((1, 4)))
