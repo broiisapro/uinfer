@@ -29,6 +29,10 @@ void ValidateLoadOptions(const LoadOptions& options) {
   if (options.threads < 0) {
     throw Error("Qwen2Model: threads must be >= 0, got " + std::to_string(options.threads));
   }
+  if (options.efficiency_threads < 0) {
+    throw Error("Qwen2Model: efficiency_threads must be >= 0, got " +
+                std::to_string(options.efficiency_threads));
+  }
   if (options.max_seq < 1) {
     throw Error("Qwen2Model: max_seq must be >= 1, got " + std::to_string(options.max_seq));
   }
@@ -189,10 +193,10 @@ struct ForwardState {
   std::vector<float> mlp;
   std::vector<float> scores;
 
-  ForwardState(Weights model_weights, const KernelTable* table, int threads)
+  ForwardState(Weights model_weights, const KernelTable* table, const ThreadPoolOptions& threads)
       : weights(std::move(model_weights)),
         kernels(table),
-        pool(threads == 0 ? ThreadPool::default_threads() : threads),
+        pool(threads),
         rope(weights.config.max_pos, weights.config.head_dim, weights.config.rope_theta),
         config(weights.config) {
     scores.resize(static_cast<size_t>(config.n_heads) * config.max_pos);
@@ -211,7 +215,12 @@ std::shared_ptr<ForwardState> BuildForwardState(Weights weights, const LoadOptio
     throw Error("Qwen2Model: q8 weights require LoadOptions::Quant::Int8");
   }
   ValidateWeights(weights);
-  return std::make_shared<ForwardState>(std::move(weights), kernels, options.threads);
+  const ThreadPoolOptions threads = {
+      .threads = options.threads == 0 ? ThreadPool::default_threads() : options.threads,
+      .efficiency_threads = options.efficiency_threads,
+      .schedule = options.schedule,
+  };
+  return std::make_shared<ForwardState>(std::move(weights), kernels, threads);
 }
 
 void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, KVCache& cache,
