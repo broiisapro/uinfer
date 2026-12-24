@@ -203,3 +203,16 @@ def test_script_runs_from_the_command_line():
     result = subprocess.run([sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True)
     assert result.returncode == 0
     assert "docs/img/roofline.png" in result.stdout.replace("\n", "").replace(" ", "")
+
+
+def test_the_best_pass_is_the_roof(tmp_path):
+    # Other programs slow the average down, and a low roof makes the gate easy.
+    # A real row of uinfer_micro_bench on a busy machine:
+    entry = bench_entry("bandwidth/read/t4/real_time", 49325402478.8, **{"GB/s": 49.3, "best_GB/s": 94.8})
+    assert roofline.read_bandwidth(write_bandwidth(tmp_path, entry)) == {4: pytest.approx(94.8e9)}
+
+
+@pytest.mark.parametrize("best", [0.0, float("nan"), "fast"])
+def test_a_bad_best_pass_is_not_replaced_by_the_average(tmp_path, best):
+    entry = bench_entry("bandwidth/read/t4/real_time", 5e10, **{"best_GB/s": best})
+    assert math.isnan(roofline.read_bandwidth(write_bandwidth(tmp_path, entry))[4])

@@ -64,6 +64,18 @@ def threads_in_name(name: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def read_rate(entry: dict):
+    """Bytes/s of a benchmark row: its fastest pass if it says so, else its average.
+
+    Other programs only ever slow a pass down, and a roof that is too low makes
+    the decode fraction look better than it is.
+    """
+    if "best_GB/s" not in entry:
+        return entry.get("bytes_per_second")
+    best = entry["best_GB/s"]
+    return best * 1e9 if isinstance(best, (int, float)) else None
+
+
 def read_bandwidth(path: Path) -> dict[int, float]:
     """Read bandwidth in bytes/s per thread count, from Google Benchmark JSON.
 
@@ -82,9 +94,9 @@ def read_bandwidth(path: Path) -> dict[int, float]:
         if "bandwidth" not in name.lower() or entry.get("error_occurred"):
             continue
         if entry.get("run_type") != "aggregate":
-            iterations.setdefault(name, []).append(entry.get("bytes_per_second"))
+            iterations.setdefault(name, []).append(read_rate(entry))
         elif entry.get("aggregate_name") == "median":
-            medians[name] = [entry.get("bytes_per_second")]
+            medians[name] = [read_rate(entry)]
 
     roofs: dict[int, list[float]] = {}
     for name, values in {**iterations, **medians}.items():

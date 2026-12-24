@@ -1,13 +1,38 @@
 #include <uinfer/model.h>
 
+#include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include <uinfer/error.h>
+
+static_assert(
+    std::is_same_v<decltype(&uinfer::Qwen2Model::forward_paged),
+                   void (uinfer::Qwen2Model::*)(std::span<const int32_t>, int, uinfer::PagedKVPool&,
+                                                uinfer::BlockTable&, std::span<float>, bool)>);
+static_assert(std::is_same_v<decltype(&uinfer::Qwen2Model::forward_batch),
+                             void (uinfer::Qwen2Model::*)(std::span<const uinfer::BatchItem>,
+                                                          uinfer::PagedKVPool&, std::span<float>)>);
+
+static_assert(std::is_same_v<decltype(&uinfer::Qwen2Model::forward_hidden),
+                             void (uinfer::Qwen2Model::*)(std::span<const int32_t>, int,
+                                                          uinfer::KVCache&, std::span<float>)>);
+static_assert(std::is_same_v<decltype(&uinfer::Qwen2Model::forward_embeddings),
+                             void (uinfer::Qwen2Model::*)(std::span<const float>, int,
+                                                          uinfer::KVCache&, std::span<float>)>);
+
+TEST(Contract, BatchItemDefaults) {
+  const uinfer::BatchItem item;
+  EXPECT_EQ(item.token, 0);
+  EXPECT_EQ(item.pos, 0);
+  EXPECT_EQ(item.table, nullptr);
+}
 
 TEST(Contract, Model) {
   const uinfer::LoadOptions options;
@@ -17,9 +42,11 @@ TEST(Contract, Model) {
   EXPECT_EQ(options.efficiency_threads, 0);
   EXPECT_EQ(options.schedule, uinfer::Schedule::Static);
   EXPECT_EQ(options.max_seq, 2048);
+  EXPECT_TRUE(options.tensor_prefix.empty());
 
   const uinfer::Weights weights;
   EXPECT_FALSE(weights.is_q8);
+  EXPECT_TRUE(weights.has_output_layer);
   EXPECT_EQ(weights.quant, uinfer::LoadOptions::Quant::F32);
   EXPECT_TRUE(weights.q4_embed.q.empty());
   EXPECT_TRUE(weights.bf_embed.w.empty());
