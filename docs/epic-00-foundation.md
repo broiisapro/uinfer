@@ -173,8 +173,9 @@ it builds the release preset, fetches and verifies the pinned models (cached by 
 
 ### Local verification
 
-Commands and summarized results on the merged main state (everything also passes in the CI jobs
-listed above):
+Commands and summarized results on the main state of that time (a later run lists more tests). The
+`openmp` preset needs `brew install libomp`. `macos-sanitizers.yml` repeats `debug`, `openmp` and
+`x86_64-rosetta` on `macos-latest` every night, since no pull request uses them:
 
 ```
 cmake --preset release        && cmake --build --preset release        && ctest --preset release        # 19/19 passed
@@ -239,7 +240,7 @@ own subdirectory. The Phase 1 runs consume the following:
 | Tokenizer | `Tokenizer`, `Tokenizer::StreamDecoder` in `src/tokenizer/` | `src/tokenizer/*`, `tests/tokenizer/*`, `python/uinfer_validate/tokenizer_golden.py`, `tests/fixtures/tokenizer/*`, `tests/fixtures/qwen2.5-tokenizer/*` |
 | Reference kernels + model | `src/kernels/ref/*`, `Weights`, `KVCache`, RoPE tables, `Qwen2Model::forward` | `src/kernels/ref/*`, `src/model/*`, `tests/model/*`, `tests/kernels/ref_test.cpp` |
 | NEON + Accelerate kernels | `neon_kernels()`, `accelerate_kernels()` in `src/kernels/neon/`, `src/kernels/accelerate/` | those directories, `tests/kernels/backend_param_test.cpp` |
-| AVX2 kernels + Rosetta | `avx2_kernels()` in `src/kernels/avx2/`, x86 part of `CpuInfo` | `src/kernels/avx2/*`, `cmake/x86_64.cmake`, `tests/kernels/*` (x86 cases) |
+| AVX2 kernels + Rosetta | `avx2_kernels()` in `src/kernels/avx2/`, x86 part of `CpuInfo` | `src/kernels/avx2/*`, the preset `x86_64-rosetta`, `tests/kernels/*` (x86 cases) |
 | Runtime | `ThreadPool` (full pool), `Sampler`, `Rng` wiring in `src/runtime/` | `src/runtime/{threadpool,sampler,rng}.cpp`, `tests/runtime/*` |
 | Validation + benchmark harness (Python) | `uinfer-parity`, `uinfer-bench`, `uinfer-report` in `python/uinfer_validate/` | `python/uinfer_validate/{golden_logits,parity,ppl_ref,bench_*,report,trace_top}.py`, `python/tests/*`, `scripts/build_llamacpp.sh`, `bench/llamacpp.lock` |
 | Int8 quantization | `quantize_rows_q8`, the int8 load path (`Weights::quantize_q8`), `gemv_q8`/`gemm_q8` entries | `src/quant/*`, `tests/quant/*`, new `q8_*.cpp` files under `src/kernels/{ref,neon,avx2}/` |
