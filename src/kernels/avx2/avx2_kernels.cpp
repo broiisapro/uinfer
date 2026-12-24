@@ -9,6 +9,7 @@
 #include <immintrin.h>
 
 #include "../backends.h"
+#include "avx2_quant.h"
 
 namespace uinfer {
 namespace {
@@ -404,6 +405,16 @@ const KernelTable& avx2_kernels() {
       .silu_mul = SiluMul,
       .dot = Dot,
       .axpy = Axpy,
+      .quantize_act_q8 = Avx2QuantizeActQ8,
+      .gemv_q8_dot = Avx2GemvQ8Dot,
+      .gemm_q8_dot = Avx2GemmQ8Dot,
+      .gemv_q8g = Avx2GemvQ8G,
+      .gemm_q8g = Avx2GemmQ8G,
+      .gemv_bf16 = Avx2GemvBF16,
+      .gemm_bf16 = Avx2GemmBF16,
+      .gemv_q4 = Avx2GemvQ4,
+      .gemm_q4 = Avx2GemmQ4,
+      .rmsnorm_quant_q8 = Avx2RmsNormQuantQ8,
   };
   return table;
 }
