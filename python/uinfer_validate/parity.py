@@ -74,7 +74,9 @@ requested backend and prints, per backend::
     PARITY PASS backend=<b> dtype=f32 max_abs_diff=<x> top1=100.00%
     PARITY DETAIL backend=<b> mean_abs_diff=<x> kl_hf_uinfer=<x>
 
-or the same lines with ``FAIL``. The ``metal`` backend is held to
+or the same lines with ``FAIL``. The committed summary is of Qwen2.5-0.5B; any
+other model, told apart by its ``config.json``, is compared with the summary that
+``golden_logits.py`` left next to its goldens, and has no ppl check. The ``metal`` backend is held to
 ``METAL_MAX_ABS``, every other backend to ``PARITY_MAX_ABS_F32``. A NaN logit
 always fails. Greedy, PPL and INT8 run on the first
 requested backend (INT8 skips ``accelerate``, which has no int8 path) and
@@ -221,6 +223,24 @@ def goldens_dir(model: Path, summary: dict, override: Path | None = None) -> Pat
         return override
     config_sha = summary["model"]["config_sha256"]
     return model.parent / "goldens" / f"{model.name}@{config_sha}"
+
+
+def load_summary(model: Path, override: Path | None = None) -> tuple[dict, bool]:
+    """The golden summary of a model, and whether it is the committed one.
+
+    ``golden_logits.py`` keeps the summary of any other model next to its goldens.
+    """
+    committed = load_json(SUMMARY_PATH)
+    config = model / "config.json"
+    if not config.is_file():
+        return committed, True
+    digest = hashlib.sha256(config.read_bytes()).hexdigest()
+    if digest == committed["model"]["config_sha256"]:
+        return committed, True
+    path = goldens_dir(model, {"model": {"config_sha256": digest}}, override) / SUMMARY_PATH.name
+    if not path.is_file():
+        raise EngineError(f"no goldens for {model.name}: {path} is missing; run golden_logits.py first")
+    return load_json(path), False
 
 
 def load_json(path: Path) -> dict:
@@ -783,7 +803,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"uinfer-parity: engine not found: {args.engine}", file=sys.stderr)
         return 2
 
-    summary = load_json(SUMMARY_PATH)
+    try:
+        summary, committed = load_summary(args.model, args.goldens_dir)
+    except EngineError as error:
+        print(f"uinfer-parity: {error}", file=sys.stderr)
+        return 1
+    if "ppl" in args.check and not committed:
+        print(f"uinfer-parity: the ppl check has no reference for {args.model.name}", file=sys.stderr)
+        return 2
     prompts = load_json(PROMPTS_PATH)["prompts"]
     dest = goldens_dir(args.model, summary, args.goldens_dir)
     backends = resolve_backends(args.engine, args.backends)
