@@ -20,6 +20,7 @@ import torch
 GROUP_SIZES = (32, 64, 128)
 CODE_MIN = -8
 CODE_MAX = 7
+PERCDAMP = 0.01
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,114 @@ def quantize_rtn(weight: torch.Tensor, group: int) -> Q4Matrix:
     blocks = weight.detach().to("cpu", torch.float32).reshape(rows, cols // group, group)
     scales = _group_scale(blocks)
     codes = _encode(blocks, scales).to(torch.int8).reshape(rows, cols)
+    return Q4Matrix(codes, scales, group)
+
+
+class HessianAccumulator:
+    """Collects ``H = 2 X X^T / n`` over batches of one layer's inputs.
+
+    ``n`` counts token positions, so the result does not depend on how the
+    activations were cut into batches. The sum is float64 on the CPU and float32
+    on MPS, which has no float64.
+    """
+
+    def __init__(self, features: int, device: torch.device | str = "cpu") -> None:
+        dtype = torch.float32 if torch.device(device).type == "mps" else torch.float64
+        self._sum = torch.zeros(features, features, dtype=dtype, device=device)
+        self.count = 0
+
+    def add(self, activations: torch.Tensor) -> None:
+        """Add inputs of shape ``[..., features]``."""
+        features = self._sum.shape[0]
+        if activations.shape[-1] != features:
+            raise ValueError(
+                f"expected activations with {features} features, got shape "
+                f"{tuple(activations.shape)}"
+            )
+        x = activations.detach().reshape(-1, features).to(self._sum)
+        self._sum.addmm_(x.T, x)
+        self.count += x.shape[0]
+
+    def hessian(self) -> torch.Tensor:
+        """The averaged Hessian, float64 on the CPU."""
+        if self.count == 0:
+            raise ValueError("no activations were added")
+        if not torch.isfinite(self._sum).all():
+            raise ValueError("the activations gave a non-finite Hessian")
+        return self._sum.to("cpu").double() * (2.0 / self.count)
+
+
+def inverse_factor(hessian: torch.Tensor, percdamp: float = PERCDAMP) -> torch.Tensor:
+    """Upper-triangular ``U`` with ``U^T U = (H + damp I)^-1``, in float64.
+
+    ``damp`` is ``percdamp`` times the mean of the diagonal of ``H`` as given.
+    Row ``j`` of ``U`` holds what GPTQ needs after columns ``0..j-1`` are fixed:
+    ``U[j, j:] / U[j, j]`` is the correction of the later columns for one unit of
+    error in column ``j``. Dead columns are cut off from all others.
+    """
+    h = hessian.detach().to("cpu", torch.float64, copy=True)
+    diagonal = h.diagonal()
+    dead = diagonal == 0
+    damp = percdamp * diagonal.mean().item()
+    h[dead, :] = 0.0
+    h[:, dead] = 0.0
+    diagonal[dead] = 1.0
+    diagonal += damp
+    try:
+        inverse = torch.cholesky_inverse(torch.linalg.cholesky(h))
+        return torch.linalg.cholesky(inverse, upper=True)
+    except torch.linalg.LinAlgError as error:
+        raise ValueError(
+            f"the Hessian is not positive definite with percdamp={percdamp}"
+        ) from error
+
+
+def quantize_gptq(
+    weight: torch.Tensor, hessian: torch.Tensor, group: int, percdamp: float = PERCDAMP
+) -> Q4Matrix:
+    """Quantize ``weight [out, in]`` so that its outputs, not its entries, stay close.
+
+    ``hessian [in, in]`` is ``2 X X^T`` of the layer's inputs, up to a constant
+    factor, which cancels out. Columns are rounded from left to right, and each
+    column's rounding error is moved into the columns that are not fixed yet. A
+    group's scale is set when its first column is reached, from the weights as
+    corrected so far.
+
+    A column whose input was always zero (zero Hessian diagonal) has no effect on
+    the calibration outputs; its weights become 0, as in the original algorithm,
+    so they do not stretch their group's scale. The arguments are not modified.
+    """
+    _check_weight(weight, group)
+    rows, cols = weight.shape
+    if hessian.shape != (cols, cols):
+        raise ValueError(f"Hessian must have shape {(cols, cols)}, got {tuple(hessian.shape)}")
+    if not torch.isfinite(hessian).all():
+        raise ValueError("Hessian has non-finite values")
+    dead = (hessian.diagonal() == 0).cpu()
+    if dead.all():
+        raise ValueError("the Hessian has no active input: its diagonal is all zeros")
+
+    factor = inverse_factor(hessian, percdamp)
+    w = weight.detach().to("cpu", torch.float64, copy=True)
+    w[:, dead] = 0.0
+    codes = torch.zeros(rows, cols, dtype=torch.int8)
+    scales = torch.zeros(rows, cols // group, dtype=torch.float16)
+
+    for g in range(cols // group):
+        start, end = g * group, (g + 1) * group
+        scale = _group_scale(w[:, start:end].float())
+        scales[:, g] = scale
+        step = scale.double()
+        errors = torch.empty(rows, group, dtype=torch.float64)
+        for j in range(start, end):
+            code = _encode(w[:, j : j + 1].float(), scale).squeeze(1)
+            codes[:, j] = code.to(torch.int8)
+            error = (w[:, j] - code.double() * step) / factor[j, j]
+            w[:, j:end] -= torch.outer(error, factor[j, j:end])
+            errors[:, j - start] = error
+        # The columns after the group need all of its corrections, but not before
+        # their own group starts, so they are applied together.
+        w[:, end:] -= errors @ factor[start:end, end:]
     return Q4Matrix(codes, scales, group)
 
 

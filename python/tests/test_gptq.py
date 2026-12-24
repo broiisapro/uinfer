@@ -148,3 +148,183 @@ def test_packing_rejects_bad_codes():
         gptq.pack_int4(torch.zeros(2, 3, dtype=torch.int8))
     with pytest.raises(ValueError, match="-8"):
         gptq.pack_int4(torch.tensor([[8, 0]], dtype=torch.int8))
+
+
+# Hessian accumulation and GPTQ.
+
+
+def correlated_inputs(samples: int, width: int, seed: int) -> torch.Tensor:
+    """Inputs driven by a few shared directions of uneven strength, plus noise."""
+    rng = np.random.Generator(np.random.PCG64(1000 + seed))
+    factors = width // 4
+    strength = np.geomspace(3.0, 0.1, factors)
+    mixing = rng.normal(size=(factors, width)) * strength[:, None]
+    x = rng.normal(size=(samples, factors)) @ mixing + 0.1 * rng.normal(size=(samples, width))
+    return torch.from_numpy(x.astype(np.float32))
+
+
+def hessian_of(x: torch.Tensor) -> torch.Tensor:
+    x = x.double()
+    return 2.0 * x.T @ x / x.shape[0]
+
+
+def output_error(weight: torch.Tensor, result: gptq.Q4Matrix, x: torch.Tensor) -> float:
+    """||(W - Q) X|| in float64."""
+    delta = weight.double() - result.dequantize().double()
+    return torch.linalg.norm(delta @ x.double().T).item()
+
+
+def slow_gptq(weight: torch.Tensor, hessian: torch.Tensor, group: int) -> tuple:
+    """GPTQ from its definition: after each column, the best correction of the
+    remaining columns uses a fresh inverse of the remaining Hessian."""
+    w = weight.double().clone()
+    cols = w.shape[1]
+    h = hessian + 0.01 * hessian.diagonal().mean() * torch.eye(cols, dtype=torch.float64)
+    codes = torch.zeros(w.shape, dtype=torch.int8)
+    scales = torch.zeros(w.shape[0], cols // group, dtype=torch.float16)
+    for j in range(cols):
+        if j % group == 0:
+            largest = w[:, j : j + group].float().abs().amax(dim=1)
+            scales[:, j // group] = (largest / 7.0).half()
+        step = scales[:, j // group].float()
+        code = gptq.round_half_away(w[:, j].float() / step).clamp(-8, 7)
+        codes[:, j] = code.to(torch.int8)
+        inverse = torch.linalg.inv(h[j:, j:])
+        error = w[:, j] - code.double() * step.double()
+        w[:, j:] -= torch.outer(error / inverse[0, 0], inverse[0])
+    return codes, scales
+
+
+def test_gptq_matches_the_slow_definition():
+    weight = random_weight(6, 96, seed=3)
+    hessian = hessian_of(correlated_inputs(300, 96, seed=3))
+    result = gptq.quantize_gptq(weight, hessian, 32)
+    codes, scales = slow_gptq(weight, hessian, 32)
+    assert torch.equal(result.codes, codes)
+    assert torch.equal(result.scales, scales)
+    # The later groups take their scale from corrected weights, not the originals.
+    original = gptq.quantize_rtn(weight, 32).scales
+    assert torch.equal(result.scales[:, 0], original[:, 0])
+    assert not torch.equal(result.scales[:, 1:], original[:, 1:])
+
+
+@pytest.mark.parametrize("group", [32, 128])
+@pytest.mark.parametrize("seed", range(5))
+def test_gptq_beats_rtn_on_correlated_inputs(group, seed):
+    weight = random_weight(48, 256, seed=seed)
+    x = correlated_inputs(1024, 256, seed=seed)
+    calibrated = gptq.quantize_gptq(weight, hessian_of(x), group)
+    rounded = gptq.quantize_rtn(weight, group)
+    ratio = output_error(weight, calibrated, x) / output_error(weight, rounded, x)
+    print(f"group={group} seed={seed} gptq/rtn={ratio:.4f}")
+    assert ratio < 0.5
+
+
+@pytest.mark.parametrize("group", [32, 128])
+def test_identity_hessian_reduces_to_rtn(group):
+    weight = random_weight(16, 256, seed=4)
+    result = gptq.quantize_gptq(weight, torch.eye(256), group)
+    rounded = gptq.quantize_rtn(weight, group)
+    assert torch.equal(result.codes, rounded.codes)
+    assert torch.equal(result.scales, rounded.scales)
+
+
+def test_gptq_leaves_its_arguments_alone():
+    weight = random_weight(4, 64, seed=5)
+    hessian = hessian_of(correlated_inputs(128, 64, seed=5))
+    hessian[7, :] = hessian[:, 7] = 0.0
+    before = weight.clone(), hessian.clone()
+    gptq.quantize_gptq(weight, hessian, 32)
+    assert torch.equal(weight, before[0])
+    assert torch.equal(hessian, before[1])
+
+
+def test_damping_adds_one_percent_of_the_mean_diagonal():
+    hessian = torch.diag(torch.tensor([1.0, 3.0, 5.0, 7.0], dtype=torch.float64))
+    hessian[0, 1] = hessian[1, 0] = 0.5
+    factor = gptq.inverse_factor(hessian, percdamp=0.01)
+    expected = torch.linalg.inv(hessian + 0.04 * torch.eye(4, dtype=torch.float64))
+    assert torch.equal(factor, factor.triu())
+    torch.testing.assert_close(factor.T @ factor, expected, rtol=1e-12, atol=1e-15)
+
+
+def test_damping_makes_a_rank_deficient_hessian_usable():
+    # Fewer samples than columns: the Hessian has no inverse without damping.
+    weight = random_weight(8, 128, seed=6)
+    x = correlated_inputs(20, 128, seed=6)
+    result = gptq.quantize_gptq(weight, hessian_of(x), 32)
+    rounded = gptq.quantize_rtn(weight, 32)
+    assert output_error(weight, result, x) < output_error(weight, rounded, x)
+    # Exactly singular in floating point too, so the factorization must refuse.
+    with pytest.raises(ValueError, match="positive definite"):
+        gptq.quantize_gptq(weight, torch.ones(128, 128), 32, percdamp=0.0)
+
+
+def test_dead_columns_are_zeroed_and_do_not_disturb_the_rest():
+    dead = [0, 5, 40, 63]
+    alive = [j for j in range(64) if j not in dead]
+    x = correlated_inputs(256, 64, seed=7)
+    x[:, dead] = 0.0
+    weight = random_weight(8, 64, seed=7)
+    # A dead weight larger than all others must not stretch its group's scale.
+    weight[:, 5] = 100.0
+    result = gptq.quantize_gptq(weight, hessian_of(x), 32)
+    assert not result.codes[:, dead].any()
+    assert result.codes[:, alive].any(dim=0).all()
+
+    zeroed = weight.clone()
+    zeroed[:, dead] = 0.0
+    same = gptq.quantize_gptq(zeroed, hessian_of(x), 32)
+    assert torch.equal(result.codes, same.codes)
+    assert torch.equal(result.scales, same.scales)
+
+
+def test_all_dead_columns_are_an_error():
+    with pytest.raises(ValueError, match="no active input"):
+        gptq.quantize_gptq(random_weight(2, 32, seed=8), torch.zeros(32, 32), 32)
+
+
+def test_gptq_keeps_zero_groups_at_zero():
+    weight = random_weight(4, 96, seed=9)
+    weight[2] = 0.0
+    result = gptq.quantize_gptq(weight, hessian_of(correlated_inputs(200, 96, seed=9)), 32)
+    assert not result.codes[2].any()
+    assert not result.scales[2].any()
+    assert result.codes[1].any()
+    assert torch.isfinite(result.dequantize()).all()
+
+
+def test_gptq_rejects_bad_input():
+    weight = random_weight(2, 32, seed=10)
+    hessian = torch.eye(32)
+    broken = weight.clone()
+    broken[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="weight.*non-finite"):
+        gptq.quantize_gptq(broken, hessian, 32)
+    broken = hessian.clone()
+    broken[3, 3] = float("inf")
+    with pytest.raises(ValueError, match="Hessian.*non-finite"):
+        gptq.quantize_gptq(weight, broken, 32)
+    with pytest.raises(ValueError, match="Hessian.*shape"):
+        gptq.quantize_gptq(weight, torch.eye(64), 32)
+
+
+def test_accumulator_equals_the_one_shot_hessian():
+    x = correlated_inputs(230, 64, seed=11)
+    accumulator = gptq.HessianAccumulator(64)
+    accumulator.add(x[:1])
+    accumulator.add(x[1:30])
+    accumulator.add(x[30:].reshape(4, 50, 64))  # [batch, tokens, features]
+    assert accumulator.count == 230
+    torch.testing.assert_close(accumulator.hessian(), hessian_of(x), rtol=1e-12, atol=1e-12)
+
+
+def test_accumulator_rejects_unusable_data():
+    accumulator = gptq.HessianAccumulator(8)
+    with pytest.raises(ValueError, match="no activations"):
+        accumulator.hessian()
+    with pytest.raises(ValueError, match="8 features"):
+        accumulator.add(torch.zeros(3, 9))
+    accumulator.add(torch.full((1, 8), float("nan")))
+    with pytest.raises(ValueError, match="non-finite"):
+        accumulator.hessian()
