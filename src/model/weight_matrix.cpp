@@ -103,6 +103,15 @@ int ScaleGroup(Quant quant) {
   return 0;
 }
 
+Quant EmbeddingTarget(Quant quant) { return quant == Quant::Int4Rtn ? Quant::Int8 : quant; }
+
+Quant EmbeddingQuant(const Weights& weights) {
+  const bool int4 = weights.quant == Quant::Int4 || weights.quant == Quant::Int4Rtn;
+  // With both filled, the check for int4 finds the second one.
+  const bool int8_embedding = !weights.q_embed.q.empty() && weights.q4_embed.q.empty();
+  return int4 && int8_embedding ? Quant::Int8 : weights.quant;
+}
+
 bool IsInt8Storage(Quant quant) {
   return quant == Quant::Int8 || quant == Quant::Int8Dot || quant == Quant::Int8G32 ||
          quant == Quant::Int8G64 || quant == Quant::Int8G128;
@@ -207,19 +216,19 @@ void ConvertWeights(Weights& weights, Quant quant) {
     throw Error("Qwen2Model: expected " + std::to_string(weights.config.n_layers) +
                 " layers, got " + std::to_string(weights.layers.size()));
   }
-  const auto convert = [quant](const MatrixSlot& slot) {
+  const auto convert = [](const MatrixSlot& slot, Quant target) {
     CheckSlot(slot, Quant::F32);
-    if (quant == Quant::F32) {
+    if (target == Quant::F32) {
       return;
     }
-    PrepareSlot(slot, quant);
-    StoreRows(slot, quant, slot.f32->data(), 0, slot.rows);
+    PrepareSlot(slot, target);
+    StoreRows(slot, target, slot.f32->data(), 0, slot.rows);
     FreeNow(*slot.f32);
   };
-  convert(EmbeddingSlot(weights));
+  convert(EmbeddingSlot(weights), EmbeddingTarget(quant));
   for (int layer = 0; layer < weights.config.n_layers; ++layer) {
     for (const MatrixSlot& slot : LayerSlots(weights, layer)) {
-      convert(slot);
+      convert(slot, quant);
     }
   }
   weights.quant = quant;

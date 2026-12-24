@@ -20,6 +20,11 @@ When the records hold both engines, ``latest.md`` and the README block also stat
 the int8 decode speed as a percent of llama.cpp Q8_0, computed by the same
 function as the ``INFO`` line of ``uinfer-bench``.
 
+Records of the serving load generator (engine ``uinfer-serve``) are measured
+through HTTP by several clients at once, so they get a table of their own and
+stay out of the main table and the chart. Without other records no chart is
+written.
+
 Numbers are only ever read from the JSONL records; nothing is typed by hand.
 """
 
@@ -35,7 +40,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-from uinfer_validate.bench_runner import GATE_THREADS, percent_of_llamacpp  # noqa: E402
+from uinfer_validate.bench_runner import (  # noqa: E402
+    GATE_THREADS,
+    mix_label,
+    percent_of_llamacpp,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RESULTS_DIR = REPO_ROOT / "bench" / "results"
@@ -51,6 +60,13 @@ TABLE_HEADER = (
     "tg128 tok/s (median) | tg min | tg max |"
 )
 TABLE_RULE = "|---|---|---|---|---|---|---|---|"
+
+SERVE_ENGINE = "uinfer-serve"
+SERVE_HEADER = (
+    "| Concurrent requests | Total tok/s | First token p50 ms | First token p95 ms | "
+    "Between tokens p50 ms | Between tokens p95 ms |"
+)
+SERVE_RULE = "|---|---|---|---|---|---|"
 
 
 def newest_results(directory: Path) -> Path | None:
@@ -70,7 +86,8 @@ def load_records(path: Path) -> list[dict]:
 
 
 def machine_line(records: list[dict]) -> str:
-    machine = records[0].get("machine", {})
+    # A load generator that talks to another host records no machine.
+    machine = next((record["machine"] for record in records if record.get("machine")), {})
     cores = f"{machine.get('p_cores', 0)} P + {machine.get('e_cores', 0)} E cores"
     return (
         f"{machine.get('cpu', 'unknown CPU')}, {cores}, "
@@ -82,11 +99,36 @@ def render_table(records: list[dict]) -> str:
     lines = [TABLE_HEADER, TABLE_RULE]
     for record in records:
         lines.append(
-            f"| {record['engine']} | {record['variant']} | {record['backend']} | "
+            f"| {record['engine']} | {record['variant']}{mix_label(record)} | {record['backend']} | "
             f"{record['threads']} | {record['pp_tps']['median']:.1f} | "
             f"{record['tg_tps']['median']:.1f} | {record['tg_tps']['min']:.1f} | "
             f"{record['tg_tps']['max']:.1f} |"
         )
+    return "\n".join(lines)
+
+
+def split_serving(records: list[dict]) -> tuple[list[dict], list[dict]]:
+    """The records of the engines, and those of the serving load generator."""
+    engines = [record for record in records if record["engine"] != SERVE_ENGINE]
+    serving = [record for record in records if record["engine"] == SERVE_ENGINE]
+    return engines, serving
+
+
+def render_serving_table(records: list[dict]) -> str:
+    def cell(value: float | None) -> str:
+        return "n/a" if value is None else f"{value:.1f}"
+
+    lines = [SERVE_HEADER, SERVE_RULE]
+    for record in records:
+        first, between = record.get("ttft_ms") or {}, record.get("itl_ms") or {}
+        values = [
+            record.get("throughput_tps"),
+            first.get("p50"),
+            first.get("p95"),
+            between.get("p50"),
+            between.get("p95"),
+        ]
+        lines.append(f"| {record['concurrency']} | {' | '.join(map(cell, values))} |")
     return "\n".join(lines)
 
 
@@ -102,9 +144,14 @@ def llamacpp_line(records: list[dict]) -> str | None:
 
 
 def render_results(records: list[dict]) -> str:
-    """The table, followed by the llama.cpp comparison when there is one."""
-    line = llamacpp_line(records)
-    return render_table(records) + (f"\n\n{line}" if line else "")
+    """The tables that have rows, with the llama.cpp comparison when there is one."""
+    engines, serving = split_serving(records)
+    parts = [
+        render_table(engines) if engines else None,
+        llamacpp_line(engines),
+        render_serving_table(serving) if serving else None,
+    ]
+    return "\n\n".join(part for part in parts if part)
 
 
 def render_markdown(records: list[dict], source: Path) -> str:
@@ -138,7 +185,7 @@ def render_readme_block(records: list[dict], source: Path) -> str:
 def render_png(records: list[dict], path: Path) -> None:
     threads = GATE_THREADS if any(record["threads"] == GATE_THREADS for record in records) else records[0]["threads"]
     selected = [record for record in records if record["threads"] == threads]
-    labels = [f"{record['engine']}\n{record['variant']}" for record in selected]
+    labels = [f"{record['engine']}\n{record['variant']}{mix_label(record)}" for record in selected]
     positions = list(range(len(selected)))
 
     figure, axes = plt.subplots(1, 2, figsize=(10, 4.5))
@@ -236,8 +283,12 @@ def main(argv: list[str] | None = None) -> int:
 
     args.latest.parent.mkdir(parents=True, exist_ok=True)
     args.latest.write_text(render_markdown(records, source), encoding="utf-8")
-    render_png(records, args.png)
-    print(f"uinfer-report: wrote {args.latest} and {args.png}")
+    written = str(args.latest)
+    engines, _ = split_serving(records)
+    if engines:
+        render_png(engines, args.png)
+        written += f" and {args.png}"
+    print(f"uinfer-report: wrote {written}")
     if args.readme:
         rewrite_readme(args.readme_path, block)
         print(f"uinfer-report: updated the bench block in {args.readme_path}")
