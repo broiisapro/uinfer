@@ -114,8 +114,11 @@ backends). `ref` is itself validated against NumPy-produced goldens.
 `ThreadPool(n)` is persistent (n includes the calling thread; workers spin briefly then park on a
 condition variable). `parallel_for(begin, end, grain, fn)` splits `[begin, end)` into at most n contiguous
 chunks whose sizes (except possibly the last) are multiples of `grain`; the partition depends only on
-(range, grain, n), never on timing. (`threadpool.h` also declares a shared chunk queue and efficiency-core
-workers; the pool does not implement them yet.) The `ref`, `neon` and `avx2` GEMV/GEMM pass `grain = 16` rows so no two threads write the same
+(range, grain, n), never on timing. That is the default, `Schedule::Static`. `Schedule::Dynamic` cuts up to
+four chunks per thread, by the same rule, and lets a thread that finishes early take the next one: which
+thread runs a chunk then depends on timing, the chunks and the results do not. `--threads-e N` adds workers at
+a lower scheduling class, which macOS places mainly on efficiency cores, and turns on `Dynamic` unless
+`--schedule` says otherwise. The `ref`, `neon` and `avx2` GEMV/GEMM pass `grain = 16` rows so no two threads write the same
 64-byte cache line of the output; decode attention splits the query heads (`grain = 1`). Reductions are
 never split across threads in Phase 1, so with these backends a given thread count + binary produces
 bit-identical logits run to run (`Determinism.SameOutputTwice` requires bit equality for `ref` and
@@ -140,15 +143,16 @@ Real-model checks (`uinfer-parity --check logits,greedy,ppl,int8`) talk to the e
 
 CMake ≥ 3.28 + Ninja + `CMakePresets.json`. Presets (configure, build and test share names): `debug`,
 `release`, `release-metal` (sets `UINFER_METAL`; no Metal sources yet), `asan` (ASan+UBSan), `tsan`, `x86_64-rosetta` (`CMAKE_OSX_ARCHITECTURES=x86_64`, AVX2 backend,
-tests run under Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` so CPUID reports AVX/AVX2), `linux-arm64`, `linux-x64`, `openmp`. Dependencies come from `FetchContent`
+tests run under Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` so CPUID reports AVX/AVX2), `linux-arm64`, `linux-x64`, `linux-asan`, `linux-tsan`, `openmp`. Dependencies come from `FetchContent`
 pinned to tag + commit SHA, with a SHA256 of each downloaded archive, in `cmake/Dependencies.cmake`
 (GoogleTest, Google Benchmark, nlohmann/json, utf8proc, and metal-cpp when `UINFER_METAL` is on); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedantic`, plus `-Werror` in every
 preset (`cmake/Warnings.cmake` lists exceptions; there are none); formatting: `clang-format` from the pinned PyPI wheel.
 
 CI checks (required on `main`): `build-test`, `sanitizers`, `tsan`, `avx2-x86_64`, `linux-arm64`,
 `python`, `lint`, all on GitHub's hosted runners, and `required`, which is green only when the other
-seven succeeded. Benchmarks and real-model downloads never run in required CI; `model-parity` is a
-separate workflow that runs every night and by hand.
+seven succeeded. Benchmarks and real-model downloads never run in required CI; `model-parity`
+and `macos-sanitizers` are separate, optional workflows that run every night and by hand: the required
+sanitizer jobs run on arm64 Linux, and only macOS has Accelerate and the thread scheduling classes.
 
 ### 10. Interface contracts
 
