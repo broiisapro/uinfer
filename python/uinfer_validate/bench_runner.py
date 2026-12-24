@@ -321,6 +321,22 @@ def find_record(records: list[dict], quant: str, backend: str, threads: int) -> 
     return None
 
 
+def percent_of_llamacpp(records: list[dict]) -> float | None:
+    """int8/neon tg128 as a percent of llama.cpp Q8_0 at the gate thread count."""
+    int8 = find_record(records, "int8", "neon", GATE_THREADS)
+    if int8 is None:
+        return None
+    for record in records:
+        if (
+            record["engine"] == "llama.cpp"
+            and record["variant"] == "q8_0"
+            and record["threads"] == GATE_THREADS
+        ):
+            baseline = record["tg_tps"]["median"]
+            return int8["tg_tps"]["median"] / baseline * 100.0 if baseline else None
+    return None
+
+
 def evaluate_gates(records: list[dict]) -> tuple[bool, list[str]]:
     lines: list[str] = []
     ok = True
@@ -360,17 +376,8 @@ def evaluate_gates(records: list[dict]) -> tuple[bool, list[str]]:
     )
     gate("int8_over_f32", ratio, GATE_INT8_OVER_F32, "2.0", "{:.2f}")
 
-    llamacpp = None
-    for record in records:
-        if (
-            record["engine"] == "llama.cpp"
-            and record["variant"] == "q8_0"
-            and record["threads"] == GATE_THREADS
-        ):
-            llamacpp = record
-            break
-    if int8 and llamacpp and llamacpp["tg_tps"]["median"]:
-        percent = int8["tg_tps"]["median"] / llamacpp["tg_tps"]["median"] * 100.0
+    percent = percent_of_llamacpp(records)
+    if percent is not None:
         lines.append(f"INFO uinfer_int8 vs llama.cpp_q8_0 tg128 t4 = {percent:.1f}%")
     return ok, lines
 
