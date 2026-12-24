@@ -48,8 +48,10 @@ jobs:
             runner: macos-latest
             preset: release
             machine: arm64
+          # A Linux binary needs at least the glibc it was built with, so this
+          # is an older system on purpose: glibc 2.39 or newer runs the result.
           - platform: linux-x64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             preset: linux-x64
             machine: x86_64
     runs-on: ${{ matrix.runner }}
@@ -110,8 +112,9 @@ jobs:
         include:
           - platform: macos-arm64
             runner: macos-latest
+          # The oldest system the Linux build supports.
           - platform: linux-x64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
