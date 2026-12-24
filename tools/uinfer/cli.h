@@ -105,6 +105,7 @@ std::string ResolvedBackend(const Qwen2Model& model);
 
 int RunInfo(std::span<const std::string> arguments);
 int RunDumpLogits(std::span<const std::string> arguments);
+int RunDumpHidden(std::span<const std::string> arguments);
 int RunPpl(std::span<const std::string> arguments);
 int RunRun(std::span<const std::string> arguments);
 int RunChat(std::span<const std::string> arguments);

@@ -22,6 +22,7 @@
 #include <uinfer/model.h>
 #include <uinfer/npy.h>
 
+#include "../model/split_checkpoint.h"
 #include "../thresholds.h"
 
 #ifdef UINFER_BIN_DIR
@@ -521,6 +522,38 @@ TEST(Cli, MetalSaysThatThisBuildHasNone) {
   }
 }
 #endif
+
+TEST(Cli, DumpHiddenRunsOneDecoderAfterTheOther) {
+  const TempDir dir;
+  const std::filesystem::path split = dir.path() / "split";
+  uinfer::test::WriteSplitCheckpoint(TinyFixtureDir(), split);
+  const auto run = [&](const std::string& arguments) {
+    return RunWithOutput(arguments + " --backend ref --threads 1", dir.path() / "stdout",
+                         dir.path() / "stderr");
+  };
+  const std::string ids = " --ids 5,80,13,42,7";
+  const std::string first = (dir.path() / "first.npy").string();
+  const std::string second = (dir.path() / "second.npy").string();
+  const std::string whole = (dir.path() / "whole.npy").string();
+  const std::string command = "dump-hidden --model " + split.string();
+  ASSERT_EQ(
+      run(command + " --tensor-prefix " + uinfer::test::kFirstPrefix + ids + " --out " + first), 0)
+      << ReadAll(dir.path() / "stderr");
+  ASSERT_EQ(run(command + " --tensor-prefix " + uinfer::test::kSecondPrefix + " --embeddings " +
+                first + " --out " + second),
+            0)
+      << ReadAll(dir.path() / "stderr");
+  ASSERT_EQ(run("dump-hidden --model " + TinyFixtureDir().string() + ids + " --out " + whole), 0)
+      << ReadAll(dir.path() / "stderr");
+  const uinfer::NpyF32 chained = uinfer::read_npy_f32(second);
+  EXPECT_EQ(chained.shape, (std::vector<int64_t>{5, 64}));
+  EXPECT_EQ(chained.data, uinfer::read_npy_f32(whole).data);
+
+  EXPECT_EQ(run(command + " --out " + whole), 2);
+  EXPECT_EQ(run(command + ids + " --embeddings " + first + " --out " + whole), 2);
+  EXPECT_EQ(run(command + " --tensor-prefix model.none." + ids + " --out " + whole), 1);
+  EXPECT_NE(ReadAll(dir.path() / "stderr").find("model.none."), std::string::npos);
+}
 
 TEST(Cli, RunPrintIdsAndSummaryLine) {
   const TempDir dir;

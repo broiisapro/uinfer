@@ -55,9 +55,10 @@ void CheckSlot(const MatrixSlot& slot, LoadOptions::Quant quant);
 /// the f32 values of each. Throws Error for Int4, which cannot be computed.
 void ConvertWeights(Weights& weights, LoadOptions::Quant quant);
 
-/// Weights::from_safetensors for any format but Int4.
+/// Weights::from_safetensors for any format but Int4. `tensor_prefix` is
+/// LoadOptions::tensor_prefix.
 Weights WeightsFromSafetensors(const SafetensorsFile& file, const ModelConfig& config,
-                               LoadOptions::Quant quant);
+                               LoadOptions::Quant quant, const std::string& tensor_prefix = {});
 
 /// Storage for one matrix in any format.
 struct MatrixStorage {

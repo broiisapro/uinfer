@@ -17,6 +17,7 @@ void PrintMainHelp() {
       "  chat         ChatML conversation with multi-turn KV reuse\n"
       "  bench        measure prefill and decode throughput\n"
       "  dump-logits  write final-position or per-position logits to .npy\n"
+      "  dump-hidden  write the last hidden states to .npy\n"
       "  ppl          perplexity over a text file\n"
       "  convert      write a model as one .uinfer file that loads faster\n"
       "  info         CPU features, backends and version\n"
@@ -56,6 +57,9 @@ int main(int argc, char** argv) {
     }
     if (command == "dump-logits") {
       return uinfer::cli::RunDumpLogits(rest);
+    }
+    if (command == "dump-hidden") {
+      return uinfer::cli::RunDumpHidden(rest);
     }
     if (command == "ppl") {
       return uinfer::cli::RunPpl(rest);
