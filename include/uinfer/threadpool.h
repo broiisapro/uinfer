@@ -41,6 +41,26 @@ class FunctionRef<R(A...)> {
   R (*invoke_)(void*, A...) = nullptr;
 };
 
+/// How ThreadPool::parallel_for hands chunks to threads. It never changes what
+/// is computed: every element of the range is covered exactly once either way.
+enum class Schedule {
+  /// At most one chunk per thread, assigned in advance (the default).
+  Static,
+  /// Up to ThreadPool::kDynamicChunksPerThread chunks per thread in a shared
+  /// queue; a thread that finishes early takes the next one.
+  Dynamic,
+};
+
+/// Everything a ThreadPool can be configured with.
+struct ThreadPoolOptions {
+  /// Ordinary workers, including the calling thread (>= 1).
+  int threads = 1;
+  /// Extra workers started at a lower scheduling class, which macOS places
+  /// mainly on efficiency cores (>= 0; ordinary threads elsewhere).
+  int efficiency_threads = 0;
+  Schedule schedule = Schedule::Static;
+};
+
 /// Persistent worker pool with deterministic work partitioning.
 ///
 /// The default build starts `n_threads - 1` worker threads and runs the first
@@ -56,25 +76,42 @@ class ThreadPool {
   /// semantics). Throws Error if n_threads < 1.
   explicit ThreadPool(int n_threads);
 
+  /// Chunks per thread that Schedule::Dynamic aims for.
+  static constexpr int kDynamicChunksPerThread = 4;
+
+  /// Creates a pool of `options.threads + options.efficiency_threads` workers.
+  /// `ThreadPool(n)` is the same as `threads = n` with the other defaults.
+  /// Throws Error when a count is out of range.
+  explicit ThreadPool(const ThreadPoolOptions& options);
+
   /// Destroys the pool, waiting for any outstanding work.
   ~ThreadPool();
 
   ThreadPool(const ThreadPool&) = delete;
   ThreadPool& operator=(const ThreadPool&) = delete;
 
-  /// The requested worker count, as passed to the constructor.
+  /// The total worker count: threads + efficiency_threads.
   int size() const;
+
+  /// Workers of the lower scheduling class; included in size().
+  int efficiency_threads() const;
+
+  /// How chunks are handed out.
+  Schedule schedule() const;
 
   /// Runs `fn(begin_i, end_i)` over contiguous chunks of [begin, end).
   ///
   /// Contract: `begin <= end` and `grain >= 1` (Error otherwise). The range is
-  /// split into at most size() chunks; every chunk except a possible last one
-  /// has a size that is a multiple of `grain` (so 16-row chunks never write a
-  /// shared 64-byte cache line of an output); the partition depends only on
-  /// (begin, end, grain, size()), never on timing; the calling thread runs
-  /// chunk 0; parallel_for returns only after every chunk has finished, so the
-  /// referenced callback outlives the call; nested parallel_for calls run
-  /// serially on the caller. An empty range calls nothing.
+  /// split into at most size() chunks (Schedule::Static) or at most
+  /// size() * kDynamicChunksPerThread chunks (Schedule::Dynamic); every chunk
+  /// except a possible last one has a size that is a multiple of `grain` (so
+  /// 16-row chunks never write a shared 64-byte cache line of an output); the
+  /// partition depends only on (begin, end, grain, size(), schedule()), never
+  /// on timing; the calling thread runs chunk 0, and under Schedule::Dynamic
+  /// which thread runs any other chunk may vary; parallel_for returns only
+  /// after every chunk has finished, so the referenced callback outlives the
+  /// call; nested parallel_for calls run serially on the caller. An empty range
+  /// calls nothing.
   void parallel_for(int64_t begin, int64_t end, int64_t grain,
                     FunctionRef<void(int64_t, int64_t)> fn);
 

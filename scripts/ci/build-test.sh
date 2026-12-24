@@ -7,5 +7,6 @@ cd "$REPO_ROOT"
 
 cmake --preset release
 cmake --build --preset release
+build/release/bin/uinfer info
 ctest --preset release
 ./scripts/check_no_foreign_kernels.sh build/release

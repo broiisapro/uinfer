@@ -26,3 +26,14 @@ add_subdirectory(model)
 add_subdirectory(runtime)
 add_subdirectory(quant)
 add_subdirectory(contract)
+
+# Test folders of parts that may not be in the tree yet. tests/metal is built
+# only when the Metal backend is.
+foreach(folder serve spec)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${folder}/CMakeLists.txt")
+    add_subdirectory(${folder})
+  endif()
+endforeach()
+if(UINFER_HAVE_METAL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/metal/CMakeLists.txt")
+  add_subdirectory(metal)
+endif()
