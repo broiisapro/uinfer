@@ -191,8 +191,12 @@ TEST(Fused, RmsNormQuantMatchesUnfused) {
          {kernels, static_cast<const uinfer::KernelTable*>(&separate)}) {
       InputBuffer buffer;
       std::vector<float> xn(x.size());
-      const LinearInput input = uinfer::detail::PrepareNormalizedInput(
-          *table, Quant::Int8Dot, x.data(), norm.data(), kEps, kRows, cols, xn.data(), buffer);
+      const LinearInput input =
+          uinfer::detail::ReserveInput(Quant::Int8Dot, xn.data(), kRows, cols, buffer);
+      for (int row = 0; row < kRows; ++row) {
+        uinfer::detail::PrepareNormalizedRow(*table, Quant::Int8Dot, x.data(), norm.data(), kEps,
+                                             row, cols, xn.data(), buffer);
+      }
       outputs.emplace_back(static_cast<size_t>(kRows) * slot.rows);
       uinfer::detail::Multiply(*table, linear, input, nullptr, outputs.back().data(), kRows, pool);
       rounded.push_back(buffer.xq);
