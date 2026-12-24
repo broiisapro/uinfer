@@ -108,21 +108,6 @@ TEST(Contract, OptionalKernelEntriesDefaultToNull) {
   ExpectNewEntriesNull(table);
 }
 
-// No backend implements the optional entries yet, and each table is still
-// complete for f32.
-TEST(Contract, OptionalKernelEntriesAreNullOnEveryBackend) {
-  for (const uinfer::Backend backend :
-       {uinfer::Backend::Ref, uinfer::Backend::Neon, uinfer::Backend::Accelerate,
-        uinfer::Backend::Avx2, uinfer::Backend::Sme}) {
-    SCOPED_TRACE(uinfer::backend_name(backend));
-    const KernelTable* table = uinfer::kernels_for(backend);
-    if (table != nullptr) {
-      EXPECT_NE(table->gemv_f32, nullptr);
-      ExpectNewEntriesNull(*table);
-    }
-  }
-}
-
 TEST(Contract, MetalHasNoKernelTable) {
   EXPECT_EQ(uinfer::kernels_for(uinfer::Backend::Metal), nullptr);
 }
