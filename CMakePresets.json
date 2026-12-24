@@ -48,6 +48,13 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
     },
     {
+      "name": "release-metal",
+      "displayName": "macOS Release with Metal",
+      "description": "The release preset plus the Metal backend",
+      "inherits": "release",
+      "cacheVariables": { "UINFER_METAL": "ON" }
+    },
+    {
       "name": "asan",
       "displayName": "macOS ASan + UBSan",
       "description": "AddressSanitizer and UndefinedBehaviorSanitizer, non-recovering",
@@ -109,6 +116,7 @@
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
+    { "name": "release-metal", "configurePreset": "release-metal" },
     { "name": "asan", "configurePreset": "asan" },
     { "name": "tsan", "configurePreset": "tsan" },
     { "name": "x86_64-rosetta", "configurePreset": "x86_64-rosetta" },
@@ -133,6 +141,12 @@
       "name": "release",
       "inherits": "test-base",
       "configurePreset": "release",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" }
+    },
+    {
+      "name": "release-metal",
+      "inherits": "test-base",
+      "configurePreset": "release-metal",
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" }
     },
     {

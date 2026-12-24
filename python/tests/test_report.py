@@ -126,22 +126,95 @@ def test_check_passes_then_fails_when_stale(tmp_path, results_file, capsys):
     assert report.main([*args, "--check"]) == 1
 
 
-def test_check_without_markers_fails(tmp_path, results_file, capsys):
+def test_check_without_a_block_passes(tmp_path, results_file, capsys):
     readme = tmp_path / "README.md"
     readme.write_text("# no markers here\n", encoding="utf-8")
-    assert (
-        report.main(
-            [
-                "--results",
-                str(results_file),
-                "--readme-path",
-                str(readme),
-                "--check",
-            ]
-        )
-        == 1
+    assert report.main(["--results", str(results_file), "--readme-path", str(readme), "--check"]) == 0
+    assert "nothing to check" in capsys.readouterr().out
+    # The block and the first results arrive together, so neither is needed yet.
+    empty = str(tmp_path / "empty")
+    assert report.main(["--results-dir", empty, "--readme-path", str(readme), "--check"]) == 0
+
+
+def test_check_with_a_block_needs_results(tmp_path, capsys):
+    readme = tmp_path / "README.md"
+    readme.write_text("<!-- bench:start -->\n1.0\n<!-- bench:end -->\n", encoding="utf-8")
+    empty = str(tmp_path / "empty")
+    assert report.main(["--results-dir", empty, "--readme-path", str(readme), "--check"]) == 2
+    assert "no benchmark results" in capsys.readouterr().err
+
+
+def test_check_fails_when_the_readme_is_missing(tmp_path, results_file, capsys):
+    missing = str(tmp_path / "README.md")
+    assert report.main(["--results", str(results_file), "--readme-path", missing, "--check"]) == 1
+    assert "not found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<!-- bench:start -->\n1.0\n",
+        "1.0\n<!-- bench:end -->\n",
+        "<!-- bench:end -->\n1.0\n<!-- bench:start -->\n",
+        "<!-- bench:start -->\n1\n<!-- bench:end -->\n<!-- bench:start -->\n2\n<!-- bench:end -->\n",
+    ],
+    ids=["only-start", "only-end", "reversed", "two-blocks"],
+)
+def test_broken_markers_fail(tmp_path, results_file, capsys, text):
+    readme = tmp_path / "README.md"
+    readme.write_text(text, encoding="utf-8")
+    args = ["--results", str(results_file), "--readme-path", str(readme)]
+    assert report.main([*args, "--check"]) == 1
+    assert "exactly one" in capsys.readouterr().err
+    outputs = ["--latest", str(tmp_path / "latest.md"), "--png", str(tmp_path / "bench.png")]
+    with pytest.raises(SystemExit):
+        report.main([*args, *outputs, "--readme"])
+    assert readme.read_text(encoding="utf-8") == text
+
+
+def test_percent_of_llamacpp_is_in_the_block_and_checked(tmp_path, results_file, capsys):
+    readme = tmp_path / "README.md"
+    readme.write_text("<!-- bench:start -->\n<!-- bench:end -->\n", encoding="utf-8")
+    latest = tmp_path / "latest.md"
+    args = [
+        "--results",
+        str(results_file),
+        "--latest",
+        str(latest),
+        "--png",
+        str(tmp_path / "bench.png"),
+        "--readme-path",
+        str(readme),
+    ]
+    assert report.main([*args, "--readme"]) == 0
+    text = readme.read_text(encoding="utf-8")
+    # 80.0 tok/s for int8 against 60.0 tok/s for llama.cpp Q8_0.
+    assert "**133.3%** of llama.cpp Q8_0" in text
+    assert "**133.3%** of llama.cpp Q8_0" in latest.read_text(encoding="utf-8")
+    assert report.main([*args, "--check"]) == 0
+
+    for shown, edited in (("133.3%", "143.3%"), ("| 80.0 |", "| 90.0 |")):
+        assert shown in text
+        readme.write_text(text.replace(shown, edited, 1), encoding="utf-8")
+        capsys.readouterr()
+        assert report.main([*args, "--check"]) == 1
+        assert "stale" in capsys.readouterr().err
+
+
+def test_percent_compares_only_matching_records():
+    int8 = make_record("uinfer", "int8", "neon", 4, 1200.0, 45.0)
+    q8 = make_record("llama.cpp", "q8_0", "cpu", 4, 500.0, 60.0)
+    others = [
+        make_record("uinfer", "int8", "neon", 10, 1.0, 1.0),
+        make_record("uinfer", "int8", "ref", 4, 1.0, 1.0),
+        make_record("llama.cpp", "q8_0", "cpu", 10, 1.0, 1.0),
+        make_record("llama.cpp", "f32-gguf", "cpu", 4, 1.0, 1.0),
+    ]
+    assert report.llamacpp_line([*others, int8, q8]) == (
+        "μInfer int8 decodes at **75.0%** of llama.cpp Q8_0 (tg128, 4 threads)."
     )
-    assert "no README bench block" in capsys.readouterr().err
+    assert report.llamacpp_line([*others, int8]) is None
+    assert report.llamacpp_line([*others, q8]) is None
 
 
 def test_readme_without_markers_is_an_error(tmp_path, results_file):
