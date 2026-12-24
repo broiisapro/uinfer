@@ -216,9 +216,13 @@ int8/f32 decode ratio on this run: 1.97 (57.15 / 29.01)
 
 ### CI changes (#84, #89)
 
-CI runs once per pull request, when it is marked ready for review, and on manual dispatch; a push to an
-open pull request starts nothing (#84). Seven required checks keep their names: `build-test`,
-`sanitizers`, `tsan`, `avx2-x86_64`, `linux-arm64`, `python`, `lint` (#84). A re-run after a fix is an
+This section describes CI as it was during this epic, on one shared self-hosted Mac. It has since moved
+to GitHub's hosted runners and runs on every push; `docs/epic-00-foundation.md` describes the current
+setup.
+
+CI ran once per pull request, when it was marked ready for review, and on manual dispatch; a push to an
+open pull request started nothing (#84). Seven required checks keep their names: `build-test`,
+`sanitizers`, `tsan`, `avx2-x86_64`, `linux-arm64`, `python`, `lint` (#84). A re-run after a fix was an
 explicit `gh pr ready <N> --undo && gh pr ready <N>` (#84). The Linux arm64 container honours
 `UINFER_CI_CPUS` and receives the build/test parallelism variables, so it respects the same one-core
 budget as the macOS jobs (#84). Every C++ job uses a per-runner ccache directory and prints `ccache -s`;
@@ -272,10 +276,11 @@ entry instead of skipping, with the two documented accelerate q8 entries as the 
   option set, and both remain overridable; greedy chat is one flag away.
 - **The bench prompt is `index % vocab`** (#95): deterministic, valid for any vocabulary, and not
   dependent on tokenizer files.
-- **CI is triggered at ready, not on every push** (#84): the runners are one shared core, and the
-  ruleset requires the checks on the head commit, so a push after a run cannot merge until the next
-  ready cycle. The rejected alternative (run only at the end of an epic) would remove required checks or
-  let broken pull requests merge.
+- **CI was triggered at ready, not on every push** (#84): the runners were one shared core, and the
+  ruleset requires the checks on the head commit, so a push after a run could not merge until the next
+  ready cycle. Hosted runners removed the reason, and CI now runs on every push. The rejected
+  alternative (run only at the end of an epic) would have removed required checks or let broken pull
+  requests merge.
 - **Static-library link order is declared at the library** (#89): `uinfer_kernels_neon` now declares its
   dependency on `uinfer_runtime`, so GNU ld sees the archive in the right order; macOS keeps the umbrella
   target.
@@ -321,8 +326,8 @@ entry instead of skipping, with the two documented accelerate q8 entries as the 
 - **One `gemm_f32` for f32 `all_logits`** (#93): the earlier per-position GEMV loop streamed the
   embedding once per token, which made the 512-token perplexity run impractical; the math is unchanged
   and logits parity still passes.
-- **CI's `push` trigger and the `main` backstop were removed** (#84): the required checks on the head
-  commit remain the gate, and manual `workflow_dispatch` is the explicit `main` run.
+- **CI's `push` trigger and the `main` backstop were removed** (#84) while CI ran on one shared Mac.
+  Both are back now that it runs on hosted runners.
 - **The profiling script gained a required model argument** (#101): the CLI requires `--model`, so the
   old command recorded a process that exited during argument parsing instead of a workload.
 - **Tests for the int8 CLI live in `tests/contract/cli_test.cpp`** (#101): the contract suite already
@@ -335,9 +340,9 @@ entry instead of skipping, with the two documented accelerate q8 entries as the 
   tests and CI jobs were running. They are indications, not Epic 03 results.
 - **README, release workflow, idle-machine benchmarks and gates are Epic 03.** This epic ships the
   binary and the record, not the published table.
-- **Required CI never loads the real model and never runs benchmarks** (#84): the parity workflow stays
-  manual/nightly, and every real-model number in this document comes from a dedicated run with the model
-  downloaded, not from CI.
+- **Required CI never loads the real model and never runs benchmarks** (#84): the parity workflow is
+  separate, nightly and by hand, and every real-model number in this document comes from a dedicated
+  run with the model downloaded, not from CI.
 - **`--quant int8 --backend accelerate` is unsupported by design** (#87): Accelerate has no q8 entries,
   and the loader rejects the combination.
 - **`uinfer chat` is line-based** (#94): each stdin line is one user turn; there is no streaming prompt
