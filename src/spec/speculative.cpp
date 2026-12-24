@@ -73,6 +73,9 @@ SpeculativeDecoder::SpeculativeDecoder(Qwen2Model& target, Qwen2Model& draft, KV
   if (target_cache_.size() != 0 || draft_cache_.size() != 0) {
     throw Error("speculative_generate: both caches must be empty");
   }
+  // Both read the prompt here, before the first token is known. Leaving the
+  // draft's part to the first round would count it as time spent generating.
+  draft_.forward(prompt, 0, draft_cache_, draft_logits_);
   target_.forward(prompt, 0, target_cache_, target_logits_);
   tokens_.push_back(SampleIndex(TargetProbabilities(0), uniform_()));
 }

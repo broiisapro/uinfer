@@ -139,7 +139,8 @@ TEST(Spec, RollbackKeepsCachesConsistent) {
                                {.temperature = 1.0f}, {}, [&rng] { return rng.next_double(); });
     ASSERT_EQ(decoder.tokens().size(), Prompt(0).size() + 1);
     ASSERT_EQ(target_cache.size(), static_cast<int>(Prompt(0).size()));
-    ASSERT_EQ(draft_cache.size(), 0);
+    ASSERT_EQ(draft_cache.size(), static_cast<int>(Prompt(0).size()));
+    ASSERT_NO_FATAL_FAILURE(ExpectCacheHolds(*draft, draft_cache, decoder.tokens()));
     for (int round = 0; round < 12; ++round) {
       const int before = static_cast<int>(decoder.tokens().size());
       const uinfer::detail::RoundResult result = decoder.round(kProposals);
@@ -176,7 +177,7 @@ TEST(Spec, RoundWithoutProposalsUsesOnlyTheTarget) {
   const std::vector<int32_t> expected = TargetGreedy(*target, Prompt(0), 2);
   EXPECT_TRUE(std::equal(expected.begin(), expected.end(), decoder.tokens().end() - 2));
   EXPECT_EQ(target_cache.size(), static_cast<int>(Prompt(0).size()) + 1);
-  EXPECT_EQ(draft_cache.size(), 0);
+  EXPECT_EQ(draft_cache.size(), static_cast<int>(Prompt(0).size()));
 }
 
 TEST(Spec, FewNewTokens) {

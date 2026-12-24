@@ -29,8 +29,8 @@ struct RoundResult {
 ///   target_cache.size() == L - 1
 ///   draft_cache.size()  <= L - 1
 ///
-/// and both caches hold exactly tokens()[0, size()). The draft cache is empty
-/// before the first round. After a round with proposals its size is
+/// and both caches hold exactly tokens()[0, size()). Before the first round both
+/// hold the prompt. After a round with proposals the draft cache's size is
 ///
 ///   L - 1  when a proposal was rejected (both caches were rolled back) or an
 ///          accepted stop token ended the sequence, or
@@ -43,8 +43,8 @@ struct RoundResult {
 /// cache unchanged.
 class SpeculativeDecoder {
  public:
-  /// Processes `prompt` with the target and samples the first new token from
-  /// it, so tokens() starts out one longer than the prompt. Borrows the models
+  /// Processes `prompt` with both models and samples the first new token from
+  /// the target, so tokens() starts out one longer than the prompt. Borrows the models
   /// and caches, which must outlive the decoder. `target` and `draft` may be
   /// the same model; the caches may not be the same cache. Throws Error when
   /// the prompt or a cache is unusable (empty prompt, different vocabularies, a
