@@ -1,6 +1,6 @@
 """Generate the committed int4 fixtures in ``tests/fixtures/int4/``.
 
-Two kinds of files, both computed in NumPy without any C++:
+Three kinds of files, all computed without any C++:
 
 - ``nibbles_*``: a hand-written code pattern (every code from -8 to 7, in an
   order that is not symmetric between even and odd columns), packed two codes per
@@ -8,6 +8,9 @@ Two kinds of files, both computed in NumPy without any C++:
   the float32 values it stands for. The C++ side only has to unpack it.
 - ``<case>_*`` for each quantization case: the float32 input ``w``, and the
   packed codes and scales that round-to-nearest int4 must produce bit for bit.
+- ``tiny-qwen2-int4-rtn.uinfer``: the tiny model of ``tests/fixtures/tiny-qwen2``
+  as ``uinfer_validate.gptq`` writes it, rounded to nearest in groups of 32. The
+  C++ side reads it and must get the matrices its own rounding gives.
 
 Per row and group of columns: ``scale = float16(max(abs(w)) / 7)``, divided in
 float32 and rounded to nearest with ties to even; ``s`` is that value back in
@@ -25,6 +28,7 @@ byte-for-byte with the committed fixtures.
 from __future__ import annotations
 
 import argparse
+import json
 import tempfile
 from pathlib import Path
 
@@ -34,6 +38,8 @@ from uinfer_validate.io_fixtures import compare_directories
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUT = REPO_ROOT / "tests" / "fixtures" / "int4"
+TINY_MODEL = REPO_ROOT / "tests" / "fixtures" / "tiny-qwen2"
+TINY_UINFER = "tiny-qwen2-int4-rtn.uinfer"
 
 RANDOM_SEED = 4321
 
@@ -108,6 +114,28 @@ def _save(out_dir: Path, name: str, codes: np.ndarray, scale: np.ndarray) -> Non
     (out_dir / f"{name}.f16.bin").write_bytes(scale.astype("<f2").tobytes())
 
 
+def write_tiny_uinfer(out: Path) -> None:
+    """Write the tiny model with every matrix rounded to nearest int4."""
+    from safetensors.torch import load_file
+
+    from uinfer_validate import gptq
+
+    # Sorted, so that the file does not depend on the order of the checkpoint.
+    tensors = {
+        name: tensor.float()
+        for name, tensor in sorted(load_file(TINY_MODEL / "model.safetensors").items())
+    }
+    gptq.write_uinfer(
+        out,
+        json.loads((TINY_MODEL / "config.json").read_text(encoding="utf-8")),
+        "int4-rtn",
+        {
+            name: gptq.quantize_rtn(tensor, 32) if tensor.ndim == 2 else tensor
+            for name, tensor in tensors.items()
+        },
+    )
+
+
 def generate(out_dir: Path) -> None:
     """Write every fixture into ``out_dir`` (created if needed)."""
     out_dir = Path(out_dir)
@@ -120,6 +148,7 @@ def generate(out_dir: Path) -> None:
         codes, scale = reference_q4(weights, group)
         _save(out_dir, name, codes, scale)
         np.save(out_dir / f"{name}.w.npy", weights.astype("<f4"))
+    write_tiny_uinfer(out_dir / TINY_UINFER)
 
 
 def build_parser() -> argparse.ArgumentParser:
