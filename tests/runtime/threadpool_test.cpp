@@ -34,7 +34,8 @@ std::vector<ChunkRecord> SortedByBegin(std::vector<ChunkRecord> chunks) {
 
 // Runs one parallel_for and checks the full partition contract: exact coverage
 // of [begin, end), grain-aligned starts, only a final unaligned chunk, at most
-// size() contiguous chunks, and chunk 0 executed on the calling thread.
+// size() contiguous chunks (times the queue's chunks per thread), and chunk 0 executed on the
+// calling thread.
 void CheckPartition(uinfer::ThreadPool& pool, int64_t begin, int64_t end, int64_t grain) {
   std::mutex mutex;
   std::vector<ChunkRecord> records;
@@ -57,7 +58,10 @@ void CheckPartition(uinfer::ThreadPool& pool, int64_t begin, int64_t end, int64_
 
   const std::vector<ChunkRecord> chunks = SortedByBegin(records);
   ASSERT_FALSE(chunks.empty());
-  EXPECT_LE(chunks.size(), static_cast<size_t>(pool.size()));
+  const int per_thread = pool.schedule() == uinfer::Schedule::Dynamic
+                             ? uinfer::ThreadPool::kDynamicChunksPerThread
+                             : 1;
+  EXPECT_LE(chunks.size(), static_cast<size_t>(pool.size()) * per_thread);
   EXPECT_EQ(chunks.front().begin, begin);
   EXPECT_EQ(chunks.front().thread, caller);
   EXPECT_EQ(chunks.back().end, end);
@@ -238,6 +242,135 @@ TEST(ThreadPool, NestedExceptionPropagates) {
     EXPECT_STREQ(error.what(), "nested failed");
   }
   EXPECT_EQ(outer_chunks.load(), 4);
+}
+
+TEST(ThreadPool, EveryThreadMixCoversRangeExactlyOnce) {
+  for (const uinfer::Schedule schedule : {uinfer::Schedule::Static, uinfer::Schedule::Dynamic}) {
+    for (const auto& [threads, efficiency] :
+         {std::pair{1, 0}, std::pair{1, 1}, std::pair{4, 0}, std::pair{2, 3}, std::pair{4, 6}}) {
+      uinfer::ThreadPool pool({threads, efficiency, schedule});
+      EXPECT_EQ(pool.size(), threads + efficiency);
+      EXPECT_EQ(pool.efficiency_threads(), efficiency);
+      EXPECT_EQ(pool.schedule(), schedule);
+      for (int64_t count : {int64_t{1}, int64_t{17}, int64_t{251}, int64_t{1000}}) {
+        for (int64_t grain : {int64_t{1}, int64_t{16}}) {
+          CheckPartition(pool, 3, 3 + count, grain);
+        }
+      }
+    }
+  }
+}
+
+TEST(ThreadPool, OptionsAreValidated) {
+  EXPECT_THROW(uinfer::ThreadPool({0, 4, uinfer::Schedule::Dynamic}), uinfer::Error);
+  EXPECT_THROW(uinfer::ThreadPool({1, -1, uinfer::Schedule::Dynamic}), uinfer::Error);
+}
+
+// The caller holds chunk 0 until every other chunk has run, so the one worker
+// must take them all. With a fixed split this could never finish.
+TEST(ThreadPool, FreeThreadTakesTheRemainingChunks) {
+  uinfer::ThreadPool pool({1, 1, uinfer::Schedule::Dynamic});
+  constexpr int kChunks = 2 * uinfer::ThreadPool::kDynamicChunksPerThread;
+  std::atomic<int> others{0};
+  std::atomic<int> on_caller{0};
+  const std::thread::id caller = std::this_thread::get_id();
+  pool.parallel_for(0, kChunks, 1, [&](int64_t begin, int64_t) {
+    if (std::this_thread::get_id() == caller) {
+      on_caller.fetch_add(1);
+    }
+    if (begin == 0) {
+      while (others.load() < kChunks - 1) {
+        std::this_thread::yield();
+      }
+    } else {
+      others.fetch_add(1);
+    }
+  });
+  EXPECT_EQ(others.load(), kChunks - 1);
+  EXPECT_EQ(on_caller.load(), 1);
+}
+
+// The other way round: the worker is stuck in the first chunk it takes, the
+// caller runs everything else, and parallel_for still waits for the worker.
+TEST(ThreadPool, SlowWorkerIsWaitedForAndHoldsOnlyOneChunk) {
+  uinfer::ThreadPool pool({1, 1, uinfer::Schedule::Dynamic});
+  constexpr int kChunks = 2 * uinfer::ThreadPool::kDynamicChunksPerThread;
+  std::atomic<bool> worker_started{false};
+  std::atomic<int> on_caller{0};
+  std::atomic<int> on_worker{0};
+  const std::thread::id caller = std::this_thread::get_id();
+  pool.parallel_for(0, kChunks, 1, [&](int64_t, int64_t) {
+    if (std::this_thread::get_id() == caller) {
+      while (!worker_started.load()) {
+        std::this_thread::yield();
+      }
+      on_caller.fetch_add(1);
+    } else {
+      worker_started.store(true);
+      while (on_caller.load() < kChunks - 1) {
+        std::this_thread::yield();
+      }
+      on_worker.fetch_add(1);
+    }
+  });
+  EXPECT_EQ(on_caller.load(), kChunks - 1);
+  EXPECT_EQ(on_worker.load(), 1);
+}
+
+// Many short calls in a row, each with its own callback on the stack: a worker
+// that arrives late must not touch the previous call's callback or take a chunk
+// of the wrong call.
+TEST(ThreadPool, ShortDynamicCallsBackToBack) {
+  uinfer::ThreadPool pool({2, 3, uinfer::Schedule::Dynamic});
+  for (int64_t call = 0; call < 5000; ++call) {
+    const int64_t count = 2 + call % 37;
+    std::vector<int64_t> out(static_cast<size_t>(count), -1);
+    pool.parallel_for(0, count, 1, [&, call](int64_t begin, int64_t end) {
+      for (int64_t i = begin; i < end; ++i) {
+        out[static_cast<size_t>(i)] = call + i;
+      }
+    });
+    for (int64_t i = 0; i < count; ++i) {
+      ASSERT_EQ(out[static_cast<size_t>(i)], call + i);
+    }
+  }
+}
+
+TEST(ThreadPool, DynamicRunsEveryChunkAndPropagatesException) {
+  uinfer::ThreadPool pool({2, 2, uinfer::Schedule::Dynamic});
+  constexpr int kChunks = 4 * uinfer::ThreadPool::kDynamicChunksPerThread;
+  for (int64_t failing : {int64_t{0}, int64_t{kChunks / 2}, int64_t{kChunks - 1}}) {
+    std::atomic<int> completed{0};
+    try {
+      pool.parallel_for(0, kChunks, 1, [&](int64_t begin, int64_t) {
+        completed.fetch_add(1);
+        if (begin == failing) {
+          throw std::runtime_error("chunk failed");
+        }
+      });
+      FAIL() << "expected the exception to propagate";
+    } catch (const std::runtime_error& error) {
+      EXPECT_STREQ(error.what(), "chunk failed");
+    }
+    EXPECT_EQ(completed.load(), kChunks);
+  }
+}
+
+TEST(ThreadPool, NestedDynamicCallsStayOnTheirThread) {
+  uinfer::ThreadPool pool({2, 2, uinfer::Schedule::Dynamic});
+  std::atomic<int64_t> total{0};
+  std::atomic<bool> same_thread{true};
+  pool.parallel_for(0, 256, 16, [&](int64_t begin, int64_t end) {
+    const std::thread::id outer = std::this_thread::get_id();
+    pool.parallel_for(begin, end, 4, [&](int64_t nested_begin, int64_t nested_end) {
+      if (std::this_thread::get_id() != outer) {
+        same_thread.store(false);
+      }
+      total.fetch_add(nested_end - nested_begin);
+    });
+  });
+  EXPECT_EQ(total.load(), 256);
+  EXPECT_TRUE(same_thread.load());
 }
 
 TEST(ThreadPool, DefaultThreadsIsPCoreCount) {
