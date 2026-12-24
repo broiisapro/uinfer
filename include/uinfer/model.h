@@ -230,7 +230,9 @@ class Qwen2Model {
   /// computation and the same `logits`, bit for bit on `ref` and within the
   /// kernel tolerance on other backends.
   ///
-  /// `pos0` must equal `table.size`. The blocks for the new positions are taken
+  /// `pos0` must equal `table.size`. To go back to an earlier position, free the
+  /// blocks that are no longer needed, drop them from the table and lower its
+  /// size first. The blocks for the new positions are taken
   /// from `pool` and appended to `table`, whose size grows by n. The pool must
   /// have this model's layers, KV heads and head_dim, and `pos0 + n` must not
   /// exceed config().max_pos.
