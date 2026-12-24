@@ -163,10 +163,12 @@ TEST_P(Kernels, GemmF32) {
   uinfer::ThreadPool pool_four(4);
 
   // Every shape for the common token counts. Tiled kernels also have leftover
-  // tokens, and a second block of them, which small shapes reach cheaply.
-  const std::vector<std::pair<int, int>> small_shapes = {
-      {1, 1}, {11, 5}, {17, 17}, {13, 513}, {64, 64}};
-  for (const int n : {1, 3, 8, 9, 13, 15, 130}) {
+  // tokens, and a second block of them, which small shapes reach cheaply. The
+  // last two have enough rows for a kernel that packs its input only when many
+  // rows share it.
+  const std::vector<std::pair<int, int>> small_shapes = {{1, 1},   {11, 5},    {17, 17},  {13, 513},
+                                                         {64, 64}, {133, 300}, {150, 193}};
+  for (const int n : {1, 3, 8, 9, 13, 15, 37, 130}) {
     for (const auto& [m, k] : n <= 8 ? GemmShapes() : small_shapes) {
       SCOPED_TRACE("N=" + std::to_string(n) + " M=" + std::to_string(m) +
                    " K=" + std::to_string(k));
@@ -180,9 +182,11 @@ TEST_P(Kernels, GemmF32) {
       std::vector<float> expected(output_count);
       std::vector<float> got_one(output_count);
       std::vector<float> got_four(output_count);
-      ref.gemm_f32(x.data(), w.data(), bias.data(), expected.data(), n, m, k, pool_one);
-      kernel.gemm_f32(x.data(), w.data(), bias.data(), got_one.data(), n, m, k, pool_one);
-      kernel.gemm_f32(x.data(), w.data(), bias.data(), got_four.data(), n, m, k, pool_four);
+      // The largest token count runs without a bias.
+      const float* b = n == 130 ? nullptr : bias.data();
+      ref.gemm_f32(x.data(), w.data(), b, expected.data(), n, m, k, pool_one);
+      kernel.gemm_f32(x.data(), w.data(), b, got_one.data(), n, m, k, pool_one);
+      kernel.gemm_f32(x.data(), w.data(), b, got_four.data(), n, m, k, pool_four);
 
       EXPECT_EQ(std::memcmp(got_one.data(), got_four.data(), got_one.size() * sizeof(float)), 0)
           << "result changed with the thread count";
