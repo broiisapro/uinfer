@@ -63,7 +63,7 @@ struct SpecStats {
 ///
 /// Throws Error when the prompt is empty, `n_new` < 1, `options.k` < 1, the two
 /// models' vocabulary sizes differ, or prompt and answer need more positions
-/// than either model's `config().max_pos`.
+/// than either model's `max_positions()`.
 std::vector<int32_t> speculative_generate(Qwen2Model& target, Qwen2Model& draft,
                                           std::span<const int32_t> prompt, int n_new,
                                           const SamplerConfig& sampler,
