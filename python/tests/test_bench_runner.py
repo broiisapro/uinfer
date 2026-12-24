@@ -569,3 +569,66 @@ def test_phase3_gate_decides_the_exit_code(phase3, capsys, monkeypatch):
     output = capsys.readouterr().out
     assert "GATE PASS int8_tg128_t4=" in output and "GATE FAIL int4" in output
     assert "pp128_f32_speedup" not in output
+
+
+def test_a_record_without_a_key_or_of_another_schema_is_refused():
+    record = make_record()
+    bench_runner.validate_record(record)
+    with pytest.raises(ValueError, match="tg_tps"):
+        bench_runner.validate_record({key: value for key, value in record.items() if key != "tg_tps"})
+    with pytest.raises(ValueError, match="schema 2"):
+        bench_runner.validate_record({**record, "schema": 2})
+
+
+def fake_run(monkeypatch, stdout: str, returncode: int = 0) -> list[list[str]]:
+    commands = []
+
+    def run(command, **options):
+        commands.append(command)
+        return SimpleNamespace(stdout=stdout, stderr="the reason", returncode=returncode)
+
+    monkeypatch.setattr(bench_runner.subprocess, "run", run)
+    return commands
+
+
+@pytest.mark.parametrize("runner", ["uinfer", "pytorch"])
+def test_only_one_good_record_is_accepted(monkeypatch, runner):
+    def run():
+        if runner == "uinfer":
+            return bench_runner.run_uinfer(Path("engine"), Path("model"), "int8", "neon", 4, 5)
+        return bench_runner.run_pytorch(Path("model"), "cpu-f32", 4, 5)
+
+    line = json.dumps(make_record())
+    commands = fake_run(monkeypatch, f"\n{line}\n")
+    assert run()[0] == make_record()
+    options = dict(zip(commands[0], commands[0][1:]))
+    assert (options["--threads"], options["--reps"]) == ("4", "5")
+    assert (options["--pp"], options["--tg"]) == (str(bench_runner.PP), str(bench_runner.TG))
+    for stdout in ("", f"{line}\n{line}\n"):
+        fake_run(monkeypatch, stdout)
+        with pytest.raises(RuntimeError, match="exactly one JSON record"):
+            run()
+    fake_run(monkeypatch, line, returncode=1)
+    with pytest.raises(RuntimeError, match="exit 1.*the reason"):
+        run()
+
+
+# Taken when the module loads, before the fixture above replaces it.
+REAL_DETECT_BUSY = bench_runner.detect_busy
+
+
+def test_detect_busy_reports_processes_and_load(monkeypatch):
+    pattern = bench_runner.BUSY_PATTERNS[0]
+    fake_run(monkeypatch, f"  PID  %CPU COMMAND\n 99999  95.0 {pattern} x\n 99998 bad {pattern}\n")
+    monkeypatch.setattr(bench_runner.os, "getloadavg", lambda: (1000.0, 0.0, 0.0))
+    found = REAL_DETECT_BUSY()
+    assert len(found) == 2
+    assert found[0].startswith("pid=99999")
+    assert found[1].startswith("load average 1000.0")
+
+    def no_ps(*args, **options):
+        raise OSError("no ps")
+
+    monkeypatch.setattr(bench_runner.subprocess, "run", no_ps)
+    monkeypatch.setattr(bench_runner.os, "getloadavg", lambda: (0.0, 0.0, 0.0))
+    assert REAL_DETECT_BUSY() == []

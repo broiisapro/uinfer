@@ -18,6 +18,10 @@ bool SupportsQuant(const KernelTable& table, LoadOptions::Quant quant);
 /// unless SupportsQuant().
 void RequireQuant(const KernelTable& table, LoadOptions::Quant quant);
 
+/// Whether two formats store weights the same way. Int8 and Int8Dot do; they
+/// differ only in the kernels.
+bool SameStorage(LoadOptions::Quant a, LoadOptions::Quant b);
+
 /// Throws Error when the model has a separate output matrix. Weights holds only
 /// one matrix for the token lookup and the output, so such a model would run
 /// with the wrong one and give wrong text without any warning.

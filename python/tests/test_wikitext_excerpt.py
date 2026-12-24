@@ -11,8 +11,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from tokenizers import Tokenizer
+
+from uinfer_validate import make_wikitext_excerpt
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = REPO_ROOT / "tests" / "fixtures"
@@ -131,3 +135,38 @@ def test_pinned_tokenizer_reproduces_the_excerpt_token_count():
     assert len(ids) == manifest["total_tokens"]
     assert manifest["n_tokens_used"] == N_TOKENS_USED
     assert len(ids) >= manifest["n_tokens_used"]
+
+
+def test_download_keeps_only_the_pinned_bytes(tmp_path):
+    source = tmp_path / "source"
+    source.write_bytes(b"pinned")
+    pinned = hashlib.sha256(b"pinned").hexdigest()
+    cache = tmp_path / "cache"
+    path = make_wikitext_excerpt.download(source.as_uri(), pinned, cache)
+    assert path.read_bytes() == b"pinned"
+
+    # A damaged file in the cache is fetched again.
+    path.write_bytes(b"damaged")
+    assert make_wikitext_excerpt.download(source.as_uri(), pinned, cache).read_bytes() == b"pinned"
+
+    source.write_bytes(b"changed")
+    path.unlink()
+    with pytest.raises(RuntimeError, match="sha256 mismatch"):
+        make_wikitext_excerpt.download(source.as_uri(), pinned, cache)
+    assert list(cache.iterdir()) == []
+
+
+def test_shortest_prefix_ends_at_a_line_and_trusts_the_whole_count():
+    class Words:
+        """One token per word, and one fewer once two lines are joined."""
+
+        def encode(self, text, add_special_tokens):
+            count = len(text.split()) - (1 if text.count("\n") > 1 else 0)
+            return SimpleNamespace(ids=list(range(count)))
+
+    text = "a b\nc d\ne f\ng h\n"
+    assert make_wikitext_excerpt.shortest_prefix(text, Words(), 2) == (4, 2)
+    # Line by line the second line reaches four, but the prefix holds three.
+    assert make_wikitext_excerpt.shortest_prefix(text, Words(), 4) == (12, 5)
+    with pytest.raises(RuntimeError, match="fewer than 8"):
+        make_wikitext_excerpt.shortest_prefix(text, Words(), 8)

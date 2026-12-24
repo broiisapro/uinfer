@@ -304,3 +304,12 @@ def test_missing_latencies_show_as_na(tmp_path):
 
 def test_no_serving_table_without_serving_records(results_file):
     assert report.SERVE_HEADER not in report.render_results(report.load_records(results_file))
+
+
+def test_blank_lines_are_skipped_and_an_empty_file_is_refused(tmp_path):
+    path = tmp_path / "results.jsonl"
+    path.write_text('\n{"schema": 1}\n\n', encoding="utf-8")
+    assert report.load_records(path) == [{"schema": 1}]
+    path.write_text("\n\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="holds no records"):
+        report.load_records(path)

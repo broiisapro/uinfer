@@ -56,7 +56,7 @@ Harness usage
 
     uinfer-parity --model DIR --engine PATH
                   --check logits,greedy,ppl,int8,int8-dot,bf16,int4
-                  [--backends ref,neon,accelerate,metal] [--dump-hidden]
+                  [--backends ref,neon,accelerate,metal,sme] [--dump-hidden]
                   [--threads K] [--goldens-dir DIR] [--int4-model FILE]
 
 ``--check`` defaults to ``logits,greedy,ppl``. The logits check runs for every
@@ -80,7 +80,7 @@ print::
 INT8DOT runs on the first requested backend that has the path and compares the
 ``--quant int8-dot`` perplexity with f32. BF16 compares ``--quant bf16`` logits
 with the same fp32 goldens as f32, once per requested backend that has the path.
-``accelerate`` and ``metal`` have neither. They print, or ``FAIL``::
+``accelerate``, ``metal`` and ``sme`` have neither. They print, or ``FAIL``::
 
     INT8DOT PASS ratio=<r> ppl_f32=<a> ppl_int8dot=<b>
     BF16 PASS max_abs_diff=<x> top1=<y>% backend=<b>
@@ -144,7 +144,7 @@ EXCERPT_PATH = REPO_ROOT / "tests" / "fixtures" / "wikitext2_test_excerpt.txt"
 
 CHECKS = ("logits", "greedy", "ppl", "int8", "int8-dot", "bf16", "int4")
 # Backends without the int8-dot, bf16 and int4 paths.
-NO_DOT_BF16_INT4 = ("accelerate", "metal")
+NO_DOT_BF16_INT4 = ("accelerate", "metal", "sme")
 INT4_MODEL_NAME = "model-int4.uinfer"
 DEFAULT_CHECKS = "logits,greedy,ppl"
 DEFAULT_BACKENDS = "ref"
@@ -358,8 +358,18 @@ def evaluate_ppl(uinfer_ppl: float, n_scored: int, hf_record: dict) -> tuple[boo
     return ok, lines
 
 
+def ppl_ratio(ppl_f32: float, ppl: float) -> float:
+    """``ppl / ppl_f32``, or NaN unless both are possible perplexities.
+
+    A perplexity is finite and positive; anything else must not produce a small
+    ratio that passes.
+    """
+    valid = all(math.isfinite(value) and value > 0 for value in (ppl_f32, ppl))
+    return ppl / ppl_f32 if valid else math.nan
+
+
 def evaluate_int8(ppl_f32: float, ppl_int8: float, top1_vs_f32: float | None) -> tuple[bool, list[str]]:
-    ratio = ppl_int8 / ppl_f32
+    ratio = ppl_ratio(ppl_f32, ppl_int8)
     ok = ratio <= INT8_PPL_RATIO and top1_vs_f32 is not None and top1_vs_f32 >= INT8_TOP1_VS_F32_PCT
     status = "PASS" if ok else "FAIL"
     lines = [
@@ -372,10 +382,7 @@ def evaluate_int8(ppl_f32: float, ppl_int8: float, top1_vs_f32: float | None) ->
 
 
 def evaluate_int8dot(ppl_f32: float, ppl_dot: float) -> tuple[bool, list[str]]:
-    # A perplexity is finite and positive; anything else must not produce a
-    # small ratio that passes.
-    valid = all(math.isfinite(value) and value > 0 for value in (ppl_f32, ppl_dot))
-    ratio = ppl_dot / ppl_f32 if valid else math.nan
+    ratio = ppl_ratio(ppl_f32, ppl_dot)
     ok = ratio <= INT8DOT_PPL_RATIO
     status = "PASS" if ok else "FAIL"
     return ok, [
@@ -384,9 +391,8 @@ def evaluate_int8dot(ppl_f32: float, ppl_dot: float) -> tuple[bool, list[str]]:
 
 
 def evaluate_int4(ppl_f32: float, ppl_gptq: float, ppl_rtn: float) -> tuple[bool, list[str]]:
-    valid = all(math.isfinite(value) and value > 0 for value in (ppl_f32, ppl_gptq, ppl_rtn))
-    ratio = ppl_gptq / ppl_f32 if valid else math.nan
-    ok = ratio <= GPTQ_INT4_PPL_RATIO and ppl_gptq < ppl_rtn
+    ratio = ppl_ratio(ppl_f32, ppl_gptq)
+    ok = ratio <= GPTQ_INT4_PPL_RATIO and ppl_ratio(ppl_rtn, ppl_gptq) < 1
     status = "PASS" if ok else "FAIL"
     return ok, [
         f"INT4 {status} gptq_ratio={ratio:.4f} gptq_ppl={_fmt(ppl_gptq)} rtn_ppl={_fmt(ppl_rtn)}"
@@ -718,6 +724,9 @@ def main(argv: list[str] | None = None) -> int:
     prompts = load_json(PROMPTS_PATH)["prompts"]
     dest = goldens_dir(args.model, summary, args.goldens_dir)
     backends = resolve_backends(args.engine, args.backends)
+    if not backends:
+        print("uinfer-parity: no backend to check", file=sys.stderr)
+        return 2
 
     ok = True
     ppl_f32: float | None = None
