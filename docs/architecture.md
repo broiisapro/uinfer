@@ -6,10 +6,8 @@ A from-scratch C++20 inference engine for Qwen2.5-0.5B (24 layers, hidden 896, 1
 heads, head_dim 64, SwiGLU MLP 4864, vocab 151,936, tied embeddings). It reads the official safetensors
 weights, tokenizes with its own byte-level BPE, runs the forward pass with a KV cache, and samples. Kernel
 backends: `ref` (scalar oracle), `neon` (hand-written `arm_neon.h`), `accelerate` (Apple vendor baseline,
-f32 only), `avx2` (AVX2+FMA intrinsics). The model runs two weight formats: f32 and int8 weight-only
-(per-output-row scales). Storage and kernels for more formats (grouped int8, int8 with int8 activations, bf16,
-int4) exist, and `--quant` knows their names, but the forward pass does not run them yet and says so; section 6
-says which backend has them.
+f32 only), `avx2` (AVX2+FMA intrinsics). The model runs f32, int8 weight-only (one scale per output
+row or per group), int8 with int8 activations, bf16 and int4; section 6 says which backend has which kernels.
 Python (`python/`) is used only to produce goldens beforehand and to evaluate dumps/benchmarks afterwards.
 
 ### 2. Module map
@@ -208,7 +206,7 @@ Interface changes go through a dedicated interface PR before any dependent work.
 | Tokenizer | Own byte-level BPE + utf8proc tables | `tokenizers-cpp` (Rust FFI); `std::regex` pre-tokenizer | Rust toolchain on every target (incl. x86_64/Rosetta and Linux Docker) and a weaker from-scratch claim; `std::regex` lacks `\p{L}`/lookahead and is slow. |
 | Threading | Own persistent `std::thread` pool, static contiguous row chunks | OpenMP (Homebrew libomp); GCD `dispatch_apply` | Apple clang ships no OpenMP and arm64 libomp cannot link into the x86_64 build; GCD is Apple-only and hides partitioning. Static chunks give determinism and cache-line-safe output writes. OpenMP stays an optional comparison build. |
 | Kernel dispatch | Function-pointer table per backend, chosen once at load | Virtual interface; templates/compile-time backend | One indirect call per kernel is negligible against 0.5–2 GB of weight traffic per token; lets one binary hold several backends for runtime selection and parameterized tests. |
-| Weight precision at rest | f32 copy, or int8 + f32 per-row scales | Keep bf16 mmap and widen on the fly | The f32 path is a clean baseline to measure int8 against; bf16 kernels exist, but the model does not run them yet. |
+| Weight precision at rest | One copy in the format of `--quant`, f32 by default | Keep the bf16 checkpoint mapped and widen on the fly | The f32 path is a clean baseline to measure the other formats against. |
 | Tensor data access | `pread` into a reused 4 MiB block | Convert straight from the whole-file mapping | Mapped pages of the checkpoint would stay resident next to the converted weights. |
 | int8 load path | Quantize row blocks as they are read | Load all f32 then quantize; quantize tensor-by-tensor from the mmap | Keeps int8 peak RSS ≤ 1.0 GB. Scales are per row, so the result is the same as quantizing the whole matrix. |
 | Weight orientation | HF `[out, in]` | Transpose to `[in, out]` | GEMV reads contiguous rows; output-row partitioning and per-row scales fall out naturally. |
