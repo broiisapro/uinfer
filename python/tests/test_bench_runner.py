@@ -18,6 +18,11 @@ from types import SimpleNamespace
 import pytest
 
 from uinfer_validate import bench_runner
+from uinfer_validate.thresholds import (
+    GATE2_INT8_VS_LLAMACPP_Q8_PCT,
+    PP128_F32_SPEEDUP_MIN,
+    ROOFLINE_FRACTION_INT8_T4,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FAKE_UINFER = REPO_ROOT / "python" / "tests" / "fixtures" / "fake_uinfer_bench.py"
@@ -230,6 +235,11 @@ def test_console_scripts_are_wired():
 
 # Phase 2 ------------------------------------------------------------------
 
+MODEL_CONFIG = REPO_ROOT / "tests" / "fixtures" / "qwen2.5-0.5b-config" / "config.json"
+# Qwen2.5-0.5B: 493,961,216 weights, one byte each, and a 4-byte scale for each
+# of the 456,064 output rows.
+INT8_BYTES_PER_TOKEN = 493_961_216 + 4 * 456_064
+
 # The shared stand-in does not know the thread options; this one answers like an
 # engine that does: threads is the total, with threads_e and schedule added.
 MIX_ENGINE = '''
@@ -260,7 +270,20 @@ def phase2(workspace, monkeypatch):
         bench_runner, "machine", lambda: {"cpu": "Fake CPU", "p_cores": 3, "e_cores": 5}
     )
     monkeypatch.setenv("FAKE_BENCH_LOG", str(workspace.uinfer_log))
+    shutil.copy(MODEL_CONFIG, workspace.model / "config.json")
     return workspace
+
+
+def write_bandwidth(workspace, bytes_per_second: float) -> Path:
+    path = workspace.tmp / "bandwidth.json"
+    entry = {"name": "bandwidth/t4", "run_type": "iteration", "bytes_per_second": bytes_per_second}
+    path.write_text(json.dumps({"benchmarks": [entry]}), encoding="utf-8")
+    return path
+
+
+def bandwidth_for(workspace, fraction: float) -> Path:
+    """A bandwidth at which the fake's 80 tok/s int8 reads ``fraction`` of it."""
+    return write_bandwidth(workspace, 80.0 * INT8_BYTES_PER_TOKEN / fraction)
 
 
 def make_record(variant="f32", threads=4, pp=1000.0, tg=30.0, **extra) -> dict:
@@ -279,6 +302,25 @@ def make_record(variant="f32", threads=4, pp=1000.0, tg=30.0, **extra) -> dict:
         "timestamp": "2026-12-01T00:00:00+00:00",
         **extra,
     }
+
+
+def write_baseline(workspace, *records) -> Path:
+    path = workspace.tmp / "phase1.jsonl"
+    path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    return path
+
+
+def run_phase2(workspace, *args: str) -> int:
+    return run_bench(
+        workspace, "--suite", "quick", "--engines", "uinfer,llama.cpp", "--phase", "2",
+        "--check-gates", *args,
+    )
+
+
+def gate_line(output: str, name: str) -> str:
+    lines = [line for line in output.splitlines() if re.match(rf"GATE (PASS|FAIL) {name}=", line)]
+    assert len(lines) == 1, output
+    return lines[0]
 
 
 def test_phase1_is_the_default_and_adds_nothing(phase2, capsys):
@@ -363,3 +405,103 @@ def test_gates_never_take_a_mixed_core_record():
         "GATE PASS int8_tg128_t4=80.0 tok/s (>=50)",
         "GATE PASS int8_over_f32=2.67 (>=2.0)",
     ]
+
+
+def test_phase2_gates_all_pass(phase2, capsys):
+    baseline = write_baseline(phase2, make_record(pp=600.0))
+    bandwidth = bandwidth_for(phase2, 0.65)
+    assert run_phase2(phase2, "--pp128-baseline", str(baseline), "--bandwidth", str(bandwidth)) == 0
+    output = capsys.readouterr().out
+    assert [line for line in output.splitlines() if line.startswith("GATE")] == [
+        "GATE PASS int8_tg128_t4=80.0 tok/s (>=50)",
+        "GATE PASS int8_over_f32=2.67 (>=2.0)",
+        "GATE PASS int8_vs_llamacpp_q8_0_tg128_t4=133.3% (>=70%)",
+        "GATE PASS pp128_f32_speedup=1.67 (>=1.5)",
+        "GATE PASS roofline_fraction_int8_t4=0.65 (>=0.60)",
+    ]
+
+
+def test_phase2_without_the_data_fails(phase2, capsys):
+    assert run_bench(phase2, "--suite", "quick", "--phase", "2", "--check-gates") == 1
+    output = capsys.readouterr().out
+    assert [line for line in output.splitlines() if line.startswith("GATE FAIL")] == [
+        "GATE FAIL int8_vs_llamacpp_q8_0_tg128_t4=missing (>=70%)",
+        "GATE FAIL pp128_f32_speedup=missing (>=1.5)",
+        "GATE FAIL roofline_fraction_int8_t4=missing (>=0.60)",
+    ]
+
+
+@pytest.mark.parametrize(("factor", "status"), [(1.001, "PASS"), (0.999, "FAIL"), (None, "FAIL")])
+def test_llamacpp_gate_limit(phase2, capsys, monkeypatch, factor, status):
+    percent = GATE2_INT8_VS_LLAMACPP_Q8_PCT
+    speed = "nan" if factor is None else str(80.0 / (percent * factor / 100.0))
+    monkeypatch.setenv("FAKE_LLAMA_TG", speed)
+    assert run_phase2(phase2) == 1
+    line = gate_line(capsys.readouterr().out, "int8_vs_llamacpp_q8_0_tg128_t4")
+    assert line.startswith(f"GATE {status} ")
+
+
+@pytest.mark.parametrize(("factor", "status"), [(1.001, "PASS"), (0.999, "FAIL")])
+def test_pp128_gate_limit(phase2, capsys, factor, status):
+    baseline = write_baseline(phase2, make_record(pp=1000.0 / (PP128_F32_SPEEDUP_MIN * factor)))
+    run_phase2(phase2, "--pp128-baseline", str(baseline))
+    line = gate_line(capsys.readouterr().out, "pp128_f32_speedup")
+    assert line.startswith(f"GATE {status} ")
+
+
+@pytest.mark.parametrize(
+    ("record", "value"),
+    [
+        (make_record(pp=float("nan")), "nan"),
+        (make_record(pp=float("inf")), "0.00"),
+        (make_record(pp=0.0), "missing"),
+        (make_record("int8", pp=100.0), "missing"),
+        (make_record(threads=10, pp=100.0), "missing"),
+        (make_record(pp=100.0, threads_e=2, schedule="dynamic"), "missing"),
+        ({**make_record(pp=100.0), "pp": 64}, "missing"),
+    ],
+    ids=["nan", "inf", "zero", "other-quant", "other-threads", "mixed-cores", "other-pp"],
+)
+def test_pp128_gate_bad_baseline_fails(phase2, capsys, record, value):
+    baseline = write_baseline(phase2, record)
+    assert run_phase2(phase2, "--pp128-baseline", str(baseline)) == 1
+    line = gate_line(capsys.readouterr().out, "pp128_f32_speedup")
+    assert line == f"GATE FAIL pp128_f32_speedup={value} (>=1.5)"
+
+
+@pytest.mark.parametrize("speed", ["nan", "inf"])
+def test_pp128_gate_current_value_must_be_finite(phase2, capsys, monkeypatch, speed):
+    monkeypatch.setenv("FAKE_BENCH_PP", speed)
+    baseline = write_baseline(phase2, make_record(pp=100.0))
+    assert run_phase2(phase2, "--pp128-baseline", str(baseline)) == 1
+    line = gate_line(capsys.readouterr().out, "pp128_f32_speedup")
+    assert line == f"GATE FAIL pp128_f32_speedup={speed} (>=1.5)"
+
+
+@pytest.mark.parametrize(("factor", "status"), [(1.001, "PASS"), (0.999, "FAIL")])
+def test_roofline_gate_limit(phase2, capsys, factor, status):
+    bandwidth = bandwidth_for(phase2, ROOFLINE_FRACTION_INT8_T4 * factor)
+    run_phase2(phase2, "--bandwidth", str(bandwidth))
+    line = gate_line(capsys.readouterr().out, "roofline_fraction_int8_t4")
+    assert line.startswith(f"GATE {status} ")
+
+
+def test_roofline_gate_nan_bandwidth_fails(phase2, capsys):
+    bandwidth = write_bandwidth(phase2, float("nan"))
+    assert run_phase2(phase2, "--bandwidth", str(bandwidth)) == 1
+    line = gate_line(capsys.readouterr().out, "roofline_fraction_int8_t4")
+    assert line == "GATE FAIL roofline_fraction_int8_t4=nan (>=0.60)"
+
+
+def test_roofline_gate_needs_the_model_config(phase2, capsys):
+    (phase2.model / "config.json").unlink()
+    assert run_phase2(phase2, "--bandwidth", str(bandwidth_for(phase2, 0.9))) == 1
+    line = gate_line(capsys.readouterr().out, "roofline_fraction_int8_t4")
+    assert line == "GATE FAIL roofline_fraction_int8_t4=missing (>=0.60)"
+
+
+@pytest.mark.parametrize("option", ["--pp128-baseline", "--bandwidth"])
+def test_unreadable_phase2_input_is_a_usage_error(phase2, capsys, option):
+    assert run_phase2(phase2, option, str(phase2.tmp / "absent")) == 2
+    assert "absent" in capsys.readouterr().err
+    assert not list(phase2.results.glob("*.jsonl"))

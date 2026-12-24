@@ -46,9 +46,19 @@ options.
 ``--check-gates`` evaluates only the FR-1.28 gates from ``thresholds.py`` and
 prints ``GATE PASS/FAIL int8_tg128_t4=… (>=50)``, ``GATE PASS/FAIL
 int8_over_f32=… (>=2.0)`` and, when llama.cpp q8_0 records exist, ``INFO
-uinfer_int8 vs llama.cpp_q8_0 tg128 t4 = …%``. Records from mixed cores
-(``threads_e`` above 0) never count towards a gate. A failed gate exits 1.
-Without ``--check-gates`` the run only records.
+uinfer_int8 vs llama.cpp_q8_0 tg128 t4 = …%``. With ``--phase 2`` it also
+prints::
+
+    GATE PASS int8_vs_llamacpp_q8_0_tg128_t4=<x>% (>=<limit>%)
+    GATE PASS pp128_f32_speedup=<x> (>=<limit>)
+    GATE PASS roofline_fraction_int8_t4=<x> (>=<limit>)
+
+(or ``FAIL``; ``=missing`` is a FAIL). The speedup divides this run's f32/neon
+pp128 at 4 threads by the one in ``--pp128-baseline``, a Phase 1 results file.
+The fraction needs ``--bandwidth``, the JSON of the bandwidth microbenchmark,
+and the model's ``config.json`` (see ``bench/roofline.py``). Records from mixed
+cores (``threads_e`` above 0) never count towards a gate. A failed gate exits
+1. Without ``--check-gates`` the run only records.
 
 Hygiene: the harness refuses to run (exit 2) when other runner or agent
 processes are detected busy, printing what it found, unless ``--allow-noisy``
@@ -58,7 +68,9 @@ is given. Benchmarks are only meaningful on an idle machine (PRD §5).
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import math
 import os
 import re
 import socket
@@ -70,8 +82,11 @@ from pathlib import Path
 
 from uinfer_validate import bench_llamacpp
 from uinfer_validate.thresholds import (
+    GATE2_INT8_VS_LLAMACPP_Q8_PCT,
     GATE_INT8_OVER_F32,
     GATE_INT8_TG128_T4_TOKS,
+    PP128_F32_SPEEDUP_MIN,
+    ROOFLINE_FRACTION_INT8_T4,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -475,6 +490,96 @@ def evaluate_gates(records: list[dict]) -> tuple[bool, list[str]]:
     return ok, lines
 
 
+def load_roofline():
+    """``bench/roofline.py``, which owns the bandwidth and byte-count logic."""
+    spec = importlib.util.spec_from_file_location("uinfer_roofline", REPO_ROOT / "bench" / "roofline.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_baseline(path: Path) -> list[dict]:
+    records = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            record = json.loads(line)
+            validate_record(record)
+            records.append(record)
+    return records
+
+
+def pp128_speedup(records: list[dict], baseline: list[dict]) -> float | None:
+    """f32/neon pp128 over the baseline's, at the gate thread count."""
+    values = []
+    # A results file grows by appending, so its last matching record counts.
+    for candidates in (records, baseline[::-1]):
+        record = find_record(candidates, "f32", "neon", GATE_THREADS)
+        if record is None or record["pp"] != PP:
+            return None
+        values.append(record["pp_tps"]["median"])
+    current, before = values
+    return current / before if before else None
+
+
+def roofline_fraction(
+    records: list[dict], bandwidth: dict[int, float] | None, model: Path
+) -> float | None:
+    """int8 decode's weight bytes/s over the read bandwidth, at the gate threads."""
+    record = find_record(records, *THREAD_MIX_VARIANT, GATE_THREADS)
+    if record is None or record["tg"] != TG or not bandwidth or GATE_THREADS not in bandwidth:
+        return None
+    roofline = load_roofline()
+    config = roofline.read_model_config(model)
+    if config is None:
+        return None
+    size = roofline.weight_bytes_per_token(config, record["variant"])
+    return record["tg_tps"]["median"] * size / bandwidth[GATE_THREADS]
+
+
+def evaluate_phase2_gates(
+    records: list[dict],
+    baseline: list[dict],
+    bandwidth: dict[int, float] | None,
+    model: Path,
+) -> tuple[bool, list[str]]:
+    gates = (
+        (
+            "int8_vs_llamacpp_q8_0_tg128_t4",
+            percent_of_llamacpp(records),
+            GATE2_INT8_VS_LLAMACPP_Q8_PCT,
+            f"{GATE2_INT8_VS_LLAMACPP_Q8_PCT:g}%",
+            "{:.1f}",
+            "%",
+        ),
+        (
+            "pp128_f32_speedup",
+            pp128_speedup(records, baseline),
+            PP128_F32_SPEEDUP_MIN,
+            f"{PP128_F32_SPEEDUP_MIN:g}",
+            "{:.2f}",
+            "",
+        ),
+        (
+            "roofline_fraction_int8_t4",
+            roofline_fraction(records, bandwidth, model),
+            ROOFLINE_FRACTION_INT8_T4,
+            f"{ROOFLINE_FRACTION_INT8_T4:.2f}",
+            "{:.2f}",
+            "",
+        ),
+    )
+    ok = True
+    lines = []
+    for name, value, threshold, text, fmt, unit in gates:
+        passed, line = gate_result(name, value, threshold, text, fmt, unit)
+        # An infinite measurement is a broken one, not a very good one.
+        if passed and not math.isfinite(value):
+            passed, line = False, line.replace("GATE PASS", "GATE FAIL", 1)
+        ok = ok and passed
+        lines.append(line)
+    return ok, lines
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--suite", choices=sorted(SUITES), default="quick")
@@ -487,8 +592,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="comma-separated uinfer,llama.cpp,pytorch (default: full=all, quick=uinfer)",
     )
-    parser.add_argument("--check-gates", action="store_true", help="evaluate the FR-1.28 gates and exit 1 on failure")
-    parser.add_argument("--phase", type=int, choices=(1, 2), default=1, help="rows to run (default: %(default)s)")
+    parser.add_argument("--check-gates", action="store_true", help="evaluate the gates and exit 1 on failure")
+    parser.add_argument("--phase", type=int, choices=(1, 2), default=1, help="rows to run and gates to check (default: %(default)s)")
+    parser.add_argument("--pp128-baseline", type=Path, default=None, help="Phase 1 results JSONL for the pp128 speedup gate")
+    parser.add_argument("--bandwidth", type=Path, default=None, help="bandwidth microbenchmark JSON for the roofline gate")
+    parser.add_argument("--allow-noisy", action="store_true", help="run even when other processes are busy")
+    parser.add_argument("--gap-seconds", type=float, default=None, help="idle gap between engines (default: suite)")
+    parser.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)
+    parser.add_argument("--timeout", type=float, default=3600.0, help="per-invocation timeout in seconds")
     return parser.parse_args(argv)
 
 
@@ -510,6 +621,18 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if not args.model.is_dir():
         print(f"uinfer-bench: model directory not found: {args.model}", file=sys.stderr)
+        return 2
+
+    # Read before the run: a bad path should not cost a benchmark.
+    baseline: list[dict] = []
+    bandwidth = None
+    try:
+        if args.pp128_baseline is not None:
+            baseline = read_baseline(args.pp128_baseline)
+        if args.bandwidth is not None:
+            bandwidth = load_roofline().read_bandwidth(args.bandwidth)
+    except (OSError, ValueError) as error:
+        print(f"uinfer-bench: cannot read a phase 2 input: {error}", file=sys.stderr)
         return 2
 
     busy = detect_busy()
@@ -549,6 +672,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check_gates:
         ok, lines = evaluate_gates(records)
+        if args.phase == 2:
+            phase2_ok, phase2_lines = evaluate_phase2_gates(records, baseline, bandwidth, args.model)
+            ok = ok and phase2_ok
+            lines += phase2_lines
         print("\n".join(lines))
         return 0 if ok else 1
     return 0
