@@ -35,6 +35,9 @@ void PrintDumpHelp() {
       "  --backend B      ref, neon, accelerate, avx2 or auto (default: auto)\n"
       "  --quant Q        f32 or int8 (default: f32)\n"
       "  --threads K      worker threads, 0 = performance cores (default: 0)\n"
+      "  --threads-e N    extra threads for efficiency cores (default: 0)\n"
+      "  --schedule S     static or dynamic (default: dynamic with --threads-e,\n"
+      "                   else static); never changes any result\n"
       "  --max-seq L      KV cache capacity in positions (default: 2048)\n");
 }
 
@@ -47,9 +50,10 @@ std::filesystem::path HiddenPath(const std::filesystem::path& directory, int lay
 }  // namespace
 
 int RunDumpLogits(std::span<const std::string> arguments) {
-  const CommandLine command_line(
-      arguments, {"model", "ids", "out", "hidden", "backend", "quant", "threads", "max-seq"},
-      {"all", "help"});
+  const CommandLine command_line(arguments,
+                                 {"model", "ids", "out", "hidden", "backend", "quant", "threads",
+                                  "threads-e", "schedule", "max-seq"},
+                                 {"all", "help"});
   if (command_line.Has("help")) {
     PrintDumpHelp();
     return 0;

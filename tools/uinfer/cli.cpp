@@ -163,6 +163,22 @@ ModelOptions ParseModelOptions(const CommandLine& command_line, bool require_mod
       throw UsageError("invalid value for '--threads': must be >= 0");
     }
   }
+  if (const std::optional<std::string> efficiency = command_line.Find("threads-e")) {
+    options.efficiency_threads = ParseCount(*efficiency, "--threads-e", 0);
+  }
+  if (const std::optional<std::string> schedule = command_line.Find("schedule")) {
+    if (*schedule == "static") {
+      options.schedule = Schedule::Static;
+    } else if (*schedule == "dynamic") {
+      options.schedule = Schedule::Dynamic;
+    } else {
+      throw UsageError("invalid value for '--schedule': '" + *schedule +
+                       "' (expected static or dynamic)");
+    }
+  } else if (options.efficiency_threads > 0) {
+    // Equal fixed shares would make the fast cores wait for the slow ones.
+    options.schedule = Schedule::Dynamic;
+  }
   if (const std::optional<std::string> max_seq = command_line.Find("max-seq")) {
     options.max_seq = ParseInt(*max_seq, "--max-seq");
     if (options.max_seq < 1) {
@@ -206,6 +222,8 @@ std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options) {
   load.backend = options.backend;
   load.quant = options.quant;
   load.threads = options.threads;
+  load.efficiency_threads = options.efficiency_threads;
+  load.schedule = options.schedule;
   load.max_seq = options.max_seq;
   return Qwen2Model::load(options.model, load);
 }
@@ -216,6 +234,10 @@ Tokenizer LoadTokenizer(const ModelOptions& options) {
 
 const char* QuantName(LoadOptions::Quant quant) {
   return quant == LoadOptions::Quant::Int8 ? "int8" : "f32";
+}
+
+const char* ScheduleName(Schedule schedule) {
+  return schedule == Schedule::Dynamic ? "dynamic" : "static";
 }
 
 std::string ResolvedBackend(const Qwen2Model& model) { return model.kernels().name; }
