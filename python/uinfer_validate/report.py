@@ -12,8 +12,13 @@ renders:
   in the file is touched. The markers must already exist; the renderer never
   invents README structure.
 - with ``--check``: no files are written; exit 1 when the README block differs
-  from the freshly rendered one (or the file/markers are missing). This is what
-  the ``lint`` job runs in Epic 3.
+  from the freshly rendered one, when only part of the block's markers are there,
+  or when the file is missing. A README without a block passes: it shows no
+  numbers that could be out of date.
+
+When the records hold both engines, ``latest.md`` and the README block also state
+the int8 decode speed as a percent of llama.cpp Q8_0, computed by the same
+function as the ``INFO`` line of ``uinfer-bench``.
 
 Numbers are only ever read from the JSONL records; nothing is typed by hand.
 """
@@ -30,6 +35,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+from uinfer_validate.bench_runner import GATE_THREADS, percent_of_llamacpp  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RESULTS_DIR = REPO_ROOT / "bench" / "results"
 DEFAULT_LATEST = DEFAULT_RESULTS_DIR / "latest.md"
@@ -38,7 +45,6 @@ DEFAULT_README = REPO_ROOT / "README.md"
 
 README_START = "<!-- bench:start -->"
 README_END = "<!-- bench:end -->"
-GATE_THREADS = 4
 
 TABLE_HEADER = (
     "| Engine | Variant | Backend | Threads | pp128 tok/s (median) | "
@@ -84,6 +90,23 @@ def render_table(records: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def llamacpp_line(records: list[dict]) -> str | None:
+    """One sentence comparing int8 with llama.cpp, or None without both records."""
+    percent = percent_of_llamacpp(records)
+    if percent is None:
+        return None
+    return (
+        f"μInfer int8 decodes at **{percent:.1f}%** of llama.cpp Q8_0 "
+        f"(tg128, {GATE_THREADS} threads)."
+    )
+
+
+def render_results(records: list[dict]) -> str:
+    """The table, followed by the llama.cpp comparison when there is one."""
+    line = llamacpp_line(records)
+    return render_table(records) + (f"\n\n{line}" if line else "")
+
+
 def render_markdown(records: list[dict], source: Path) -> str:
     return (
         "# Benchmark results\n"
@@ -92,7 +115,7 @@ def render_markdown(records: list[dict], source: Path) -> str:
         "\n"
         f"Machine: {machine_line(records)}\n"
         "\n"
-        f"{render_table(records)}\n"
+        f"{render_results(records)}\n"
         "\n"
         "Decode timing excludes the first generated token; each point is the median of its\n"
         "repetitions with min/max. μInfer and llama.cpp use the same thread count; llama.cpp\n"
@@ -104,7 +127,7 @@ def render_markdown(records: list[dict], source: Path) -> str:
 def render_readme_block(records: list[dict], source: Path) -> str:
     return (
         f"{README_START}\n"
-        f"{render_table(records)}\n"
+        f"{render_results(records)}\n"
         "\n"
         f"Produced by `uinfer-report --readme` from `bench/results/{source.name}`; "
         "decode timing excludes the first generated token.\n"
@@ -137,26 +160,32 @@ def render_png(records: list[dict], path: Path) -> None:
     plt.close(figure)
 
 
-def readme_block(readme_path: Path) -> str | None:
-    if not readme_path.is_file():
+def find_block(text: str) -> tuple[int, int] | None:
+    """Start and end offsets of the bench block, or None when there is no marker.
+
+    Raises ValueError for anything but exactly one start marker followed by
+    exactly one end marker, so a damaged block is never taken for a missing one.
+    """
+    starts, ends = text.count(README_START), text.count(README_END)
+    if starts == 0 and ends == 0:
         return None
-    text = readme_path.read_text(encoding="utf-8")
-    start = text.find(README_START)
-    end = text.find(README_END)
-    if start == -1 or end == -1 or end < start:
-        return None
-    return text[start : end + len(README_END)]
+    start, end = text.find(README_START), text.find(README_END)
+    if starts != 1 or ends != 1 or end < start:
+        raise ValueError(f"expected exactly one {README_START} … {README_END} block")
+    return start, end + len(README_END)
 
 
 def rewrite_readme(readme_path: Path, block: str) -> None:
     text = readme_path.read_text(encoding="utf-8")
-    start = text.find(README_START)
-    end = text.find(README_END)
-    if start == -1 or end == -1 or end < start:
+    try:
+        span = find_block(text)
+    except ValueError as error:
+        raise SystemExit(f"uinfer-report: {readme_path}: {error}") from error
+    if span is None:
         raise SystemExit(
             f"uinfer-report: {readme_path} has no {README_START} … {README_END} block"
         )
-    updated = text[:start] + block.rstrip("\n") + text[end + len(README_END):]
+    updated = text[: span[0]] + block.rstrip("\n") + text[span[1] :]
     readme_path.write_text(updated, encoding="utf-8")
 
 
@@ -167,13 +196,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--latest", type=Path, default=DEFAULT_LATEST)
     parser.add_argument("--png", type=Path, default=DEFAULT_PNG)
     parser.add_argument("--readme", action="store_true", help="rewrite the README block in place")
-    parser.add_argument("--check", action="store_true", help="exit 1 when the README block is stale; write nothing")
+    parser.add_argument("--check", action="store_true", help="exit 1 when the README block is stale or damaged; write nothing")
     parser.add_argument("--readme-path", type=Path, default=DEFAULT_README)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+
+    current = None
+    if args.check:
+        if not args.readme_path.is_file():
+            print(f"uinfer-report: {args.readme_path} not found", file=sys.stderr)
+            return 1
+        text = args.readme_path.read_text(encoding="utf-8")
+        try:
+            span = find_block(text)
+        except ValueError as error:
+            print(f"uinfer-report: {args.readme_path}: {error}", file=sys.stderr)
+            return 1
+        if span is None:
+            print("uinfer-report: the README has no bench block, nothing to check")
+            return 0
+        current = text[span[0] : span[1]]
+
     source = args.results or newest_results(args.results_dir)
     if source is None or not source.is_file():
         print("uinfer-report: no benchmark results found", file=sys.stderr)
@@ -181,11 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     records = load_records(source)
     block = render_readme_block(records, source)
 
-    if args.check:
-        current = readme_block(args.readme_path)
-        if current is None:
-            print(f"uinfer-report: {args.readme_path} has no README bench block", file=sys.stderr)
-            return 1
+    if current is not None:
         if current.rstrip("\n") != block.rstrip("\n"):
             print(f"uinfer-report: README bench block is stale ({source.name})", file=sys.stderr)
             return 1
