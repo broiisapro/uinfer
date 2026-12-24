@@ -44,11 +44,14 @@ jobs:
         if: always()
         run: ccache -s
 
+  # Both sanitizers run on arm64 Linux, where runners start at once. macOS has
+  # code of its own (Accelerate, thread priorities), which only the nightly
+  # workflow macos-sanitizers.yml covers.
   sanitizers:
     name: sanitizers
     if: github.event.pull_request.draft != true
-    runs-on: macos-latest
-    timeout-minutes: 120
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,6 +61,8 @@ jobs:
         uses: ./.github/actions/native-setup
         with:
           cache-name: sanitizers
+      - name: Install the sanitizer runtime
+        run: bash scripts/ci/install-sanitizer-runtime.sh
       - name: Build and test (ASan + UBSan)
         run: bash scripts/ci/sanitizers.sh
       - name: Show ccache statistics
@@ -67,8 +72,8 @@ jobs:
   tsan:
     name: tsan
     if: github.event.pull_request.draft != true
-    runs-on: macos-latest
-    timeout-minutes: 120
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,6 +83,8 @@ jobs:
         uses: ./.github/actions/native-setup
         with:
           cache-name: tsan
+      - name: Install the sanitizer runtime
+        run: bash scripts/ci/install-sanitizer-runtime.sh
       - name: Build and test (ThreadSanitizer)
         run: bash scripts/ci/tsan.sh
       - name: Show ccache statistics

@@ -227,6 +227,9 @@ TEST(Cli, UnknownFlagsAndBadValuesExitTwo) {
       "run --model " + tiny + " --ids 1 --backend gpu",
       "run --model " + tiny + " --ids 1 --quant q4",
       "run --model " + tiny + " --ids 1 --threads -1",
+      "run --model " + tiny + " --ids 1 --threads-e -1",
+      "run --model " + tiny + " --ids 1 --threads-e many",
+      "run --model " + tiny + " --ids 1 --threads-e 2 --schedule guided",
       "dump-logits --model " + tiny + " --ids 1,x --out " + (dir.path() / "x.npy").string(),
       "dump-logits --model " + tiny + " --ids 1 --out " + (dir.path() / "x.npy").string() +
           " --max-seq 0",
@@ -492,6 +495,51 @@ TEST(Cli, RunPrintIdsAndSummaryLine) {
   const std::regex pattern(
       R"(^\[uinfer\] prompt=16 tok \(\d+\.\d tok/s\) gen=4 tok \(\d+\.\d tok/s\) backend=ref quant=f32 threads=1\n$)");
   EXPECT_TRUE(std::regex_match(error, pattern)) << error;
+}
+
+TEST(Cli, BenchRunsEveryThreadMix) {
+  const TempDir dir;
+  struct Case {
+    std::string options;
+    int threads;
+    int efficiency;
+    std::string schedule;
+  };
+  const std::vector<Case> cases = {
+      {"--threads 2", 2, 0, "static"},
+      {"--threads 2 --threads-e 2 --schedule static", 4, 2, "static"},
+      {"--threads 2 --threads-e 2", 4, 2, "dynamic"},
+      {"--threads 2 --schedule dynamic", 2, 0, "dynamic"},
+  };
+  for (const Case& mix : cases) {
+    const std::string arguments = "bench --model " + TinyFixtureDir().string() +
+                                  " --backend ref --pp 8 --tg 4 --reps 1 --max-seq 64 --json " +
+                                  mix.options;
+    ASSERT_EQ(RunWithOutput(arguments, dir.path() / "out", dir.path() / "err"), 0)
+        << ReadAll(dir.path() / "err");
+    const nlohmann::json record = nlohmann::json::parse(ReadAll(dir.path() / "out"));
+    EXPECT_EQ(record.at("threads").get<int>(), mix.threads) << mix.options;
+    EXPECT_EQ(record.at("threads_e").get<int>(), mix.efficiency) << mix.options;
+    EXPECT_EQ(record.at("schedule").get<std::string>(), mix.schedule) << mix.options;
+  }
+}
+
+TEST(Cli, ThreadMixDoesNotChangeTheOutput) {
+  const TempDir dir;
+  const std::string base = "run --model " + TinyFixtureDir().string() +
+                           " --ids 1,2,3,4 -n 8 --temp 0 --print-ids --backend ref";
+  std::string expected;
+  for (const std::string mix :
+       {" --threads 1", " --threads 2 --threads-e 3", " --threads 4 --schedule dynamic"}) {
+    ASSERT_EQ(RunWithOutput(base + mix, dir.path() / "out", dir.path() / "err"), 0)
+        << ReadAll(dir.path() / "err");
+    const std::string output = ReadAll(dir.path() / "out");
+    ASSERT_FALSE(output.empty());
+    if (expected.empty()) {
+      expected = output;
+    }
+    EXPECT_EQ(output, expected) << mix;
+  }
 }
 
 #else

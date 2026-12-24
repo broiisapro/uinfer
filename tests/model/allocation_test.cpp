@@ -32,6 +32,18 @@ void* CountedAllocate(std::size_t size) {
 
 void* operator new(std::size_t size) { return CountedAllocate(size); }
 void* operator new[](std::size_t size) { return CountedAllocate(size); }
+// The library's own nothrow forms would allocate uncounted, and memory from them
+// must not go to the operator delete below. std::stable_sort uses them on Linux.
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+  try {
+    return CountedAllocate(size);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept {
+  return ::operator new(size, tag);
+}
 void operator delete(void* pointer) noexcept { std::free(pointer); }
 void operator delete[](void* pointer) noexcept { std::free(pointer); }
 void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
@@ -62,8 +74,10 @@ TEST(Qwen2, WarmedForwardPerformsNoHeapAllocations) {
     g_counting.store(true, std::memory_order_relaxed);
     void* probe = ::operator new(64);
     ::operator delete(probe);
+    probe = ::operator new(64, std::nothrow);
+    ::operator delete(probe);
     g_counting.store(false, std::memory_order_relaxed);
-    ASSERT_EQ(g_allocations.load(std::memory_order_relaxed), 1u);
+    ASSERT_EQ(g_allocations.load(std::memory_order_relaxed), 2u);
 
     g_allocations.store(0, std::memory_order_relaxed);
     g_counting.store(true, std::memory_order_relaxed);
