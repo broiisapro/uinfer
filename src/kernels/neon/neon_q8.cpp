@@ -1,4 +1,5 @@
 #include "neon_kernels.h"
+#include "neon_split_gemv.h"
 
 #include <string>
 
@@ -30,7 +31,8 @@ inline float HorizontalSum4(float32x4_t a, float32x4_t b, float32x4_t c, float32
 
 }  // namespace
 
-// y[r] = sum_j (q[r,j] * scale[r]) * x[j] + bias[r], W8A32. The int8 weights
+// y[r] = sum_j (q[r,j] * scale[r]) * x[j] + bias[r], W8A32. CPUs with SDOT use
+// the digit sums of neon_split_gemv.h. Otherwise the int8 weights
 // are widened inside registers and accumulated with vfmaq_f32; the per-row
 // scale is applied once to the finished dot, which differs in rounding from the
 // reference's per-weight dequantization (it stays within INT8_KERNEL_REL_TOL,
@@ -38,6 +40,11 @@ inline float HorizontalSum4(float32x4_t a, float32x4_t b, float32x4_t c, float32
 void NeonGemvQ8(const QMatrix8& w, const float* x, const float* bias, float* y, ThreadPool& pool) {
   if (w.group != 0) {
     throw Error("not implemented: uinfer::gemv_q8 with group != 0 (Phase 2)");
+  }
+  if (SplitGemv<Int8Codes>(
+          w.q, w.cols, w.scale, w.rows, w.cols, w.cols, x, bias, y, [](float s) { return s; },
+          pool)) {
+    return;
   }
   pool.parallel_for(0, w.rows, kRowGrain, [&](int64_t begin, int64_t end) {
     for (int64_t r = begin; r < end; ++r) {
