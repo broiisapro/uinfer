@@ -1049,3 +1049,23 @@ def test_calib_file_replaces_the_pinned_split(model_dir, train_split, tmp_path, 
     with pytest.raises(SystemExit):
         gptq.main(arguments(model_dir, tmp_path / "m.uinfer", {"calib-file": other}))
     assert seen == [other]
+
+
+@pytest.mark.parametrize(
+    "options,message",
+    [
+        (["--seed", "-1"], "seed must not be negative"),
+        (["--nsamples", "0"], "nsamples must be positive"),
+        (["--out", "."], "is a folder"),
+    ],
+)
+def test_arguments_that_cannot_work_are_refused_first(tmp_path, monkeypatch, options, message):
+    monkeypatch.chdir(tmp_path)
+    for name in ("config.json", "tokenizer.json", "model.safetensors"):
+        (tmp_path / name).write_text("{}", encoding="utf-8")
+    parser = gptq.build_parser()
+    base = ["--model", str(tmp_path), "--out", str(tmp_path / "x.uinfer")]
+    with pytest.raises(ValueError, match="config.json lacks"):
+        gptq.check_arguments(parser.parse_args(base))
+    with pytest.raises(ValueError, match=message):
+        gptq.check_arguments(parser.parse_args([*base, *options]))
