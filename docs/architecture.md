@@ -143,15 +143,16 @@ Real-model checks (`uinfer-parity --check logits,greedy,ppl,int8`) talk to the e
 
 CMake ≥ 3.28 + Ninja + `CMakePresets.json`. Presets (configure, build and test share names): `debug`,
 `release`, `release-metal` (sets `UINFER_METAL`; no Metal sources yet), `asan` (ASan+UBSan), `tsan`, `x86_64-rosetta` (`CMAKE_OSX_ARCHITECTURES=x86_64`, AVX2 backend,
-tests run under Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` so CPUID reports AVX/AVX2), `linux-arm64`, `linux-x64`, `openmp`. Dependencies come from `FetchContent`
+tests run under Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` so CPUID reports AVX/AVX2), `linux-arm64`, `linux-x64`, `linux-asan`, `linux-tsan`, `openmp`. Dependencies come from `FetchContent`
 pinned to tag + commit SHA, with a SHA256 of each downloaded archive, in `cmake/Dependencies.cmake`
 (GoogleTest, Google Benchmark, nlohmann/json, utf8proc, and metal-cpp when `UINFER_METAL` is on); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedantic`, plus `-Werror` in every
 preset (`cmake/Warnings.cmake` lists exceptions; there are none); formatting: `clang-format` from the pinned PyPI wheel.
 
 CI checks (required on `main`): `build-test`, `sanitizers`, `tsan`, `avx2-x86_64`, `linux-arm64`,
 `python`, `lint`, all on GitHub's hosted runners, and `required`, which is green only when the other
-seven succeeded. Benchmarks and real-model downloads never run in required CI; `model-parity` is a
-separate workflow that runs every night and by hand.
+seven succeeded. Benchmarks and real-model downloads never run in required CI; `model-parity`
+and `macos-sanitizers` are separate, optional workflows that run every night and by hand: the required
+sanitizer jobs run on arm64 Linux, and only macOS has Accelerate and the thread scheduling classes.
 
 ### 10. Interface contracts
 
