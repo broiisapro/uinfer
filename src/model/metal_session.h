@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -25,12 +26,15 @@ class MetalSession {
   MetalSession(const Weights& weights, int max_seq);
 
   /// Qwen2Model::forward. Only one sequence is on the device: `cache` may go
-  /// back to an earlier position or start again at 0, but a second cache cannot
-  /// continue in the middle; that is an Error.
+  /// back to an earlier position or start again at 0, but another cache cannot
+  /// continue in the middle; that is an Error. A copy is another cache, even
+  /// when it is copied back into the first one.
   void forward(std::span<const int32_t> tokens, int pos0, KVCache& cache, std::span<float> logits,
                bool all_logits);
 
   const ModelConfig& config() const { return config_; }
+  /// The most positions that fit on the device and in the model.
+  int max_positions() const { return std::min(config_.max_pos, max_seq_); }
   /// The reference kernels under the name "metal", for callers that read the
   /// backend's name or use a kernel on its own.
   const KernelTable& kernels() const { return kernels_; }
@@ -40,7 +44,7 @@ class MetalSession {
   ModelConfig config_;
   int max_seq_ = 0;
   std::unique_ptr<MetalForward> device_;
-  const KVCache* owner_ = nullptr;
+  uint64_t owner_ = 0;  // KVCache::id() of the sequence on the device.
   KernelTable kernels_;
   ThreadPool pool_{1};
 };

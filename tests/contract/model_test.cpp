@@ -27,6 +27,9 @@ static_assert(std::is_same_v<decltype(&uinfer::Qwen2Model::forward_embeddings),
                              void (uinfer::Qwen2Model::*)(std::span<const float>, int,
                                                           uinfer::KVCache&, std::span<float>)>);
 
+static_assert(std::is_same_v<decltype(&uinfer::Qwen2Model::max_positions),
+                             int (uinfer::Qwen2Model::*)() const>);
+
 TEST(Contract, BatchItemDefaults) {
   const uinfer::BatchItem item;
   EXPECT_EQ(item.token, 0);
