@@ -7,7 +7,10 @@
 
 #include <uinfer/cpu_info.h>
 #include <uinfer/kernels.h>
+#include <uinfer/metal.h>
+#include <uinfer/model.h>
 
+#include "../../src/model/weight_format.h"
 #include "cli.h"
 
 namespace uinfer::cli {
@@ -15,12 +18,30 @@ namespace {
 
 std::vector<std::string> AvailableBackends() {
   std::vector<std::string> backends;
-  for (const Backend backend : {Backend::Ref, Backend::Neon, Backend::Accelerate, Backend::Avx2}) {
+  for (const Backend backend :
+       {Backend::Ref, Backend::Neon, Backend::Accelerate, Backend::Avx2, Backend::Sme}) {
     if (kernels_for(backend) != nullptr) {
       backends.emplace_back(backend_name(backend));
     }
   }
+  if (metal_available()) {
+    backends.emplace_back(backend_name(Backend::Metal));
+  }
   return backends;
+}
+
+std::vector<std::string> FormatNames(const std::string& backend) {
+  if (backend == backend_name(Backend::Metal)) {
+    return {"f32", "int8", "bf16"};  // It has no kernel table to look at.
+  }
+  std::vector<std::string> formats;
+  const KernelTable* table = kernels_for(*parse_backend(backend));
+  for (const LoadOptions::Quant quant : detail::AllQuants()) {
+    if (detail::SupportsQuant(*table, quant)) {
+      formats.emplace_back(quant_name(quant));
+    }
+  }
+  return formats;
 }
 
 std::vector<std::string> FeatureNames(const CpuInfo& cpu) {
@@ -78,6 +99,9 @@ int RunInfo(std::span<const std::string> arguments) {
   if (command_line.Has("json")) {
     nlohmann::json document;
     document["backends"] = backends;
+    for (const std::string& backend : backends) {
+      document["formats"][backend] = FormatNames(backend);
+    }
     document["version"] = kVersion;
     document["auto_backend"] = auto_backend;
     document["cpu"] = {{"brand", cpu.brand},
@@ -113,6 +137,13 @@ int RunInfo(std::span<const std::string> arguments) {
     std::printf(" %s", backend.c_str());
   }
   std::printf("\n");
+  for (const std::string& backend : backends) {
+    std::printf("formats on %s:", backend.c_str());
+    for (const std::string& format : FormatNames(backend)) {
+      std::printf(" %s", format.c_str());
+    }
+    std::printf("\n");
+  }
   std::printf("auto backend: %s\n", auto_backend.c_str());
   return 0;
 }

@@ -109,8 +109,11 @@ struct KernelTable {
 
   // The entries below are null until a backend implements them. In all of them
   // `bias` is `[rows]` or nullptr, "added last" means after the whole sum, `N`
-  // or `rows` of 0 writes nothing, outputs never alias inputs, and work is
-  // partitioned over the output rows of W. "Tolerance" is what a backend may
+  // or `rows` of 0 writes nothing (an invalid matrix is still an Error),
+  // outputs never alias inputs, and work is partitioned over the output rows of
+  // W. Activations are finite and at most 1e34 in magnitude, so that a backend
+  // may add up a group of `code * x` before it applies the scale; this is not
+  // checked. "Tolerance" is what a backend may
   // differ from `ref`, as `|a - b| <= tol * max(1, sum_j |w_j * x_j|)` with the
   // named limit from thresholds.py, the dequantized weights `w_j` and, for the
   // entries that take int8 activations, `x_j = x_scale * xq[j]`.
@@ -120,8 +123,8 @@ struct KernelTable {
   ///   q[i] = round_half_away_from_zero(x[i] / *scale), one f32 division, then
   ///          clamped to [-127, 127] (never -128).
   /// When `*scale` is 0 (n == 0, all x are zero, or the division underflows to
-  /// zero) every q[i] is 0. `x` is `[n]` and must be finite, `q` is `[n]`, and
-  /// n >= 0 (Error otherwise). Every backend returns the same bits as `ref`,
+  /// zero) every q[i] is 0. `x` is `[n]` and must be finite, which is not
+  /// checked; `q` is `[n]`; n >= 0 (Error otherwise). Every backend returns the same bits as `ref`,
   /// for `q` and for `*scale`. Multiplying by `1 / *scale` instead of dividing
   /// does not. Single-threaded.
   void (*quantize_act_q8)(const float* x, int n, int8_t* q, float* scale) = nullptr;
@@ -134,7 +137,8 @@ struct KernelTable {
   /// nearest. A backend may fuse the last multiply and add, which is the only
   /// permitted difference: the integer sum is the same on every backend, so
   /// intermediate results must not saturate or wrap. Tolerance:
-  /// INT8_KERNEL_REL_TOL. `x_scale == 0` gives `y = bias` (0 without bias).
+  /// INT8_KERNEL_REL_TOL. `x_scale == 0` gives `y = bias` (without bias 0, of
+  /// either sign).
   ///
   /// Requires `W.group == 0` and `W.cols <= 133144`, the largest count for
   /// which `cols * 127 * 127` fits in int32; Error otherwise.
@@ -199,13 +203,14 @@ struct KernelTable {
   void (*gemm_q4)(const float* X, const QMatrix4& W, const float* bias, float* Y, int N,
                   ThreadPool& pool) = nullptr;
 
-  /// RMSNorm followed by quantize_act_q8 in one pass, without storing the f32
+  /// RMSNorm followed by quantize_act_q8 in one call, without storing the f32
   /// values in between. The reference computes exactly
   ///   rmsnorm(x, w, t, n, eps); quantize_act_q8(t, n, q, scale);
   /// with a temporary `t`. `x` and `w` are `[n]`, `q` is `[n]`, n >= 1 (Error
   /// otherwise); note that `eps` comes before `n` here. A backend may differ
   /// from the reference by at most 1 in each `q[i]` and by KERNEL_REL_TOL
-  /// relative in `*scale`. An all-zero `x` gives `*scale == 0` and all-zero q.
+  /// relative in `*scale`. An all-zero `x` gives `*scale == 0` and all-zero
+  /// q, also when `eps` is 0.
   /// Single-threaded.
   void (*rmsnorm_quant_q8)(const float* x, const float* w, float eps, int n, int8_t* q,
                            float* scale) = nullptr;
@@ -214,7 +219,7 @@ struct KernelTable {
 /// Kernel backend selection. Ref is the scalar oracle and is always
 /// available; Neon, Accelerate and Avx2 are hardware/vendor backends. Sme is an
 /// experimental arm64 backend, built only with the CMake option UINFER_SME.
-/// Metal names the graphics backend, which has no KernelTable. Auto resolves
+/// Metal names the graphics backend, which has no KernelTable (see metal.h). Auto resolves
 /// through resolve_auto() and never selects Sme or Metal.
 enum class Backend { Ref, Neon, Accelerate, Avx2, Sme, Metal, Auto };
 

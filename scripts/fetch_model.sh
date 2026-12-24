@@ -7,6 +7,8 @@
 # adds something to them:
 #   1.5b            Qwen2.5-1.5B-Instruct (3.1 GB)
 #   wikitext-train  the WikiText-2 training text (6 MB), used for calibration
+#   vibevoice-rt    VibeVoice-Realtime-0.5B (2 GB), only for comparing the hidden
+#                   states of its language model; for research use, see its README
 #
 # Files land in <dir>/<repo name>/ (default ./models). Files whose sha256
 # already matches the lock are skipped, partial downloads resume, and every
@@ -33,10 +35,7 @@ while [ $# -gt 0 ]; do
         wikitext-train)
           TARGETS+=("Salesforce/wikitext|wikitext-2-raw-v1/train-00000-of-00001.parquet")
           ;;
-        vibevoice-rt)
-          echo "not pinned yet" >&2
-          exit 2
-          ;;
+        vibevoice-rt) TARGETS+=("microsoft/VibeVoice-Realtime-0.5B") ;;
         *) usage ;;
       esac
       ;;

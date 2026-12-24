@@ -42,6 +42,12 @@ set(UINFER_HTTPLIB_URL
   "https://codeload.github.com/yhirose/cpp-httplib/tar.gz/${UINFER_HTTPLIB_COMMIT}")
 set(UINFER_HTTPLIB_SHA256 "3e3045d98cdd4885c5fb36172ab73041a78ab80dd8d712df29b218d59ee48db0")
 
+# metal-cpp for macOS 27.0.1 (Apache 2.0, LICENSE.txt in the archive)
+set(UINFER_METALCPP_TAG "release/metal-cpp_macOS27.0.1_iOS27.0.1")
+set(UINFER_METALCPP_COMMIT "8cdde68ae36a636c84cbb48ebcbc8f3b60251ea0")
+set(UINFER_METALCPP_URL "https://github.com/apple/metal-cpp/archive/${UINFER_METALCPP_COMMIT}.tar.gz")
+set(UINFER_METALCPP_SHA256 "c2f3d57088cef7264feb68c9fc552ce46e269979360db9877b16e251af368a08")
+
 # Optional shared download/extract cache: $UINFER_FETCHCONTENT_DIR/<preset name>.
 # Every preset sets UINFER_PRESET_NAME; manual configurations fall back to "manual".
 set(UINFER_PRESET_NAME "manual" CACHE STRING
@@ -81,6 +87,10 @@ FetchContent_Declare(httplib
   DOWNLOAD_NAME httplib.tar.gz
   URL_HASH "SHA256=${UINFER_HTTPLIB_SHA256}")
 
+FetchContent_Declare(metalcpp
+  URL "${UINFER_METALCPP_URL}"
+  URL_HASH "SHA256=${UINFER_METALCPP_SHA256}")
+
 # Third-party tests and install rules stay disabled.
 set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
@@ -111,4 +121,13 @@ if(UINFER_BUILD_BENCH)
 endif()
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../src/serve/CMakeLists.txt")
   FetchContent_MakeAvailable(httplib)
+endif()
+if(UINFER_METAL)
+  # Headers only, without a build file of their own. SYSTEM keeps their warnings
+  # out of a build that treats warnings as errors.
+  FetchContent_MakeAvailable(metalcpp)
+  add_library(metal_cpp INTERFACE)
+  target_include_directories(metal_cpp SYSTEM INTERFACE "${metalcpp_SOURCE_DIR}")
+  target_link_libraries(metal_cpp INTERFACE
+    "-framework Metal" "-framework Foundation" "-framework QuartzCore")
 endif()
