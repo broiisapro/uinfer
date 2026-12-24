@@ -485,6 +485,29 @@ TEST(Cli, RunPromptStreamsText) {
       << ReadAll(dir.path() / "stderr");
 }
 
+TEST(Cli, RunTakesTheTokenizerFromItsOwnFolder) {
+  const TempDir with;
+  const TempDir without;
+  const std::filesystem::path tokenizer = MakeTinyModelDir(with, true);
+  const std::filesystem::path model = MakeTinyModelDir(without, false);
+  const std::string tail = " --prompt 'a b c d' -n 4 --temp 0 --backend ref --threads 1";
+  ASSERT_EQ(RunWithOutput("run --model " + tokenizer.string() + tail, with.path() / "expected",
+                          with.path() / "stderr"),
+            0);
+  ASSERT_EQ(
+      RunWithOutput("run --model " + model.string() + " --tokenizer " + tokenizer.string() + tail,
+                    without.path() / "stdout", without.path() / "stderr"),
+      0)
+      << ReadAll(without.path() / "stderr");
+  EXPECT_EQ(ReadAll(without.path() / "stdout"), ReadAll(with.path() / "expected"));
+
+  EXPECT_EQ(RunWithOutput("run --model " + model.string() + tail, without.path() / "stdout",
+                          without.path() / "stderr"),
+            1);
+  EXPECT_NE(ReadAll(without.path() / "stderr").find("--tokenizer"), std::string::npos)
+      << ReadAll(without.path() / "stderr");
+}
+
 TEST(Cli, RunPrintIdsAndSummaryLine) {
   const TempDir dir;
   const Prompt prompt = FirstPrompt();

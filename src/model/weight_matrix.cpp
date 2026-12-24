@@ -2,11 +2,16 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <string>
-#include <type_traits>
 #include <utility>
 
 #include <uinfer/error.h>
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace uinfer::detail {
 namespace {
@@ -14,6 +19,31 @@ namespace {
 using Quant = LoadOptions::Quant;
 
 size_t Elements(int rows, int cols) { return static_cast<size_t>(rows) * cols; }
+
+// Frees `buffer` and gives its pages back to the system at once. The allocator
+// keeps large freed blocks for later, so moving a model's matrices one by one
+// would otherwise need memory for most of them twice.
+template <class T>
+void FreeNow(std::vector<T>& buffer) {
+#if defined(__APPLE__) || defined(__linux__)
+  // Only whole pages inside the buffer: its contents are no longer needed, and
+  // nothing else lies on them.
+  const uintptr_t page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+  const uintptr_t start = reinterpret_cast<uintptr_t>(buffer.data());
+  const uintptr_t first = (start + page - 1) / page * page;
+  const uintptr_t last = (start + buffer.capacity() * sizeof(T)) / page * page;
+  if (last > first) {
+#if defined(__APPLE__)
+    constexpr int kAdvice = MADV_FREE_REUSABLE;
+#else
+    constexpr int kAdvice = MADV_DONTNEED;
+#endif
+    // Only saves memory, so a failure doesn't matter.
+    (void)::madvise(reinterpret_cast<void*>(first), last - first, kAdvice);
+  }
+#endif
+  std::vector<T>().swap(buffer);
+}
 
 [[noreturn]] void ThrowNotStoredAs(const MatrixSlot& slot, Quant quant) {
   throw Error("Qwen2Model: " + slot.name + " is not stored as a " + std::to_string(slot.rows) +
@@ -184,7 +214,7 @@ void ConvertWeights(Weights& weights, Quant quant) {
     }
     PrepareSlot(slot, quant);
     StoreRows(slot, quant, slot.f32->data(), 0, slot.rows);
-    std::vector<float>().swap(*slot.f32);
+    FreeNow(*slot.f32);
   };
   convert(EmbeddingSlot(weights));
   for (int layer = 0; layer < weights.config.n_layers; ++layer) {
@@ -222,7 +252,7 @@ MatrixSlot StackRows(std::string name, const std::vector<MatrixSlot>& parts, Qua
   const auto append = [](auto& to, auto& from, size_t final_size) {
     to.reserve(final_size);
     to.insert(to.end(), from.begin(), from.end());
-    std::remove_reference_t<decltype(from)>().swap(from);
+    FreeNow(from);
   };
 
   out = MatrixStorage{};
