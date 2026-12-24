@@ -90,8 +90,11 @@ LoadOptions ToLoadOptions(const ModelOptions& options);
 /// Loads the model directory with the parsed options.
 std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options);
 
-/// Loads tokenizer.json from --tokenizer, else from the model folder or the
-/// folder of the .uinfer file.
+/// Where tokenizer.json is expected: in the --tokenizer folder, else in the
+/// model folder or next to the .uinfer file.
+std::filesystem::path TokenizerFile(const ModelOptions& options);
+
+/// Loads TokenizerFile().
 Tokenizer LoadTokenizer(const ModelOptions& options);
 
 /// "static" or "dynamic", matching the CLI values and the benchmark record.
