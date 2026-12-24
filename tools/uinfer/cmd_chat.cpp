@@ -36,6 +36,9 @@ void PrintChatHelp() {
       "  --backend B      ref, neon, accelerate, avx2 or auto (default: auto)\n"
       "  --quant Q        f32 or int8 (default: f32)\n"
       "  --threads K      worker threads, 0 = performance cores (default: 0)\n"
+      "  --threads-e N    extra threads for efficiency cores (default: 0)\n"
+      "  --schedule S     static or dynamic (default: dynamic with --threads-e,\n"
+      "                   else static); never changes any result\n"
       "  --max-seq L      KV cache capacity in positions (default: 2048)\n");
 }
 
@@ -69,10 +72,10 @@ void StreamTurn(const Tokenizer& tokenizer, Qwen2Model& model, KVCache& cache,
 }  // namespace
 
 int RunChat(std::span<const std::string> arguments) {
-  const CommandLine command_line(
-      arguments,
-      {"model", "prompt", "n", "temp", "top-p", "seed", "backend", "quant", "threads", "max-seq"},
-      {"help"});
+  const CommandLine command_line(arguments,
+                                 {"model", "prompt", "n", "temp", "top-p", "seed", "backend",
+                                  "quant", "threads", "threads-e", "schedule", "max-seq"},
+                                 {"help"});
   if (command_line.Has("help")) {
     PrintChatHelp();
     return 0;

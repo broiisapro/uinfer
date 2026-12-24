@@ -19,6 +19,7 @@ from tokenizers import Regex, Tokenizer, models, pre_tokenizers
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from uinfer_validate import gptq
+from uinfer_validate.quant_golden import reference_q8
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXCERPT = REPO_ROOT / "tests" / "fixtures" / "wikitext2_test_excerpt.txt"
@@ -358,6 +359,72 @@ def test_gptq_keeps_zero_groups_at_zero():
     assert torch.isfinite(result.dequantize()).all()
 
 
+def damped(hessian: torch.Tensor) -> torch.Tensor:
+    damp = 0.01 * hessian.diagonal().mean()
+    return hessian + damp * torch.eye(len(hessian), dtype=torch.float64)
+
+
+def row_errors(weight: torch.Tensor, matrix: gptq.Q4Matrix, h: torch.Tensor) -> torch.Tensor:
+    delta = weight.double() - matrix.dequantize().double()
+    return ((delta @ h) * delta).sum(dim=1)
+
+
+@pytest.mark.parametrize("group", [32, 128])
+@pytest.mark.parametrize("seed", range(3))
+def test_refining_lowers_the_error_of_gptq(group, seed):
+    weight = random_weight(48, 256, seed=seed)
+    hessian = hessian_of(correlated_inputs(1024, 256, seed=seed))
+    start = gptq.quantize_gptq(weight, hessian, group)
+    result = gptq.refine(weight, hessian, start)
+    before, after = (row_errors(weight, m, damped(hessian)) for m in (start, result))
+    print(f"group={group} seed={seed} refined/gptq={(after.sum() / before.sum()).item():.4f}")
+    assert (after <= before * (1 + 1e-9)).all()
+    assert after.sum() < 0.95 * before.sum()
+    assert result.codes.min() >= -8 and result.codes.max() <= 7
+    assert result.scales.dtype == torch.float16 and (result.scales >= 0).all()
+
+
+def test_refined_codes_cannot_be_improved_one_at_a_time():
+    weight = random_weight(4, 64, seed=22)
+    hessian = hessian_of(correlated_inputs(200, 64, seed=22))
+    start = gptq.quantize_gptq(weight, hessian, 32)
+    result = gptq.refine(weight, hessian, start, rounds=50)
+    h = damped(hessian)
+    least = row_errors(weight, result, h)
+    for column in range(64):
+        for change in (-1, 1):
+            codes = result.codes.clone()
+            codes[:, column] = (codes[:, column] + change).clamp(-8, 7)
+            other = row_errors(weight, gptq.Q4Matrix(codes, result.scales, 32), h)
+            assert (other >= least * (1 - 1e-9)).all()
+
+
+def test_refining_finds_the_scales_that_fit_exactly():
+    rng = np.random.Generator(np.random.PCG64(23))
+    codes = torch.from_numpy(rng.integers(-7, 8, size=(5, 96)).astype(np.int8))
+    scales = torch.from_numpy(rng.uniform(0.01, 0.1, size=(5, 3)).astype(np.float16))
+    exact = gptq.Q4Matrix(codes, scales, 32)
+    hessian = hessian_of(correlated_inputs(300, 96, seed=23))
+    start = gptq.Q4Matrix(codes, (scales.float() * 1.03).half(), 32)
+    result = gptq.refine(exact.dequantize(), hessian, start)
+    assert torch.equal(result.codes, codes)
+    assert torch.equal(result.scales, scales)
+
+
+def test_refining_keeps_dead_columns_and_zero_groups_at_zero():
+    dead = [0, 40]
+    x = correlated_inputs(256, 96, seed=24)
+    x[:, dead] = 0.0
+    weight = random_weight(6, 96, seed=24)
+    weight[2, 32:64] = 0.0
+    before = weight.clone()
+    result = gptq.refine(weight, hessian_of(x), gptq.quantize_gptq(weight, hessian_of(x), 32))
+    assert not result.codes[:, dead].any()
+    assert not result.dequantize()[2, 32:64].any()
+    assert torch.isfinite(result.dequantize()).all()
+    assert torch.equal(weight, before)
+
+
 def test_gptq_rejects_bad_input():
     weight = random_weight(2, 32, seed=10)
     hessian = torch.eye(32)
@@ -570,10 +637,9 @@ def logits_of(model, ids: torch.Tensor) -> torch.Tensor:
         return model(ids, use_cache=False).logits
 
 
-def final_hessian(model, ids: torch.Tensor) -> torch.Tensor:
-    """The Hessian of what the output head sees in the unquantized model."""
-    with torch.no_grad():
-        return hessian_of(model.model(ids, use_cache=False).last_hidden_state.reshape(-1, 64))
+def refined(weight: torch.Tensor, hessian: torch.Tensor) -> gptq.Q4Matrix:
+    """What the driver makes of one matrix."""
+    return gptq.refine(weight, hessian, gptq.quantize_gptq(weight, hessian, 32))
 
 
 def test_driver_quantizes_every_linear_and_the_embedding():
@@ -583,11 +649,12 @@ def test_driver_quantizes_every_linear_and_the_embedding():
     result = gptq.quantize_model(model, token_ids(6, 32, seed=14), group=32, batch_size=4)
 
     expected = {f"model.layers.{i}.{name}.weight" for i in range(3) for name in LINEARS}
-    assert set(result.errors) == set(result.matrices)
+    assert set(result.errors) == expected
     assert set(result.matrices) == expected | {"model.embed_tokens.weight"}
-    # The embedding is calibrated as the output head it also is.
-    head = gptq.quantize_gptq(embedding, final_hessian(tiny_model(), token_ids(6, 32, seed=14)), 32)
-    assert torch.equal(result.matrices["model.embed_tokens.weight"].codes, head.codes)
+    # The embedding, also the output head, stays in int8 and has no calibration.
+    head = result.matrices["model.embed_tokens.weight"]
+    assert isinstance(head, gptq.Q8Matrix)
+    assert torch.equal(head.codes, gptq.quantize_q8(embedding).codes)
     # The model now computes with the quantized weights; the rest is untouched.
     state = model.state_dict()
     for name, matrix in result.matrices.items():
@@ -620,7 +687,7 @@ def test_each_layer_is_calibrated_behind_quantized_layers():
             for batch in ids.split(4):
                 logits_of(reference, batch)
             handle.remove()
-            expected = gptq.quantize_gptq(linear.weight.detach(), seen.hessian(), 32)
+            expected = refined(linear.weight.detach(), seen.hessian())
             assert torch.equal(result.matrices[f"{name}.weight"].codes, expected.codes), name
         for name in names:
             install(name)
@@ -638,7 +705,13 @@ def test_driver_beats_rtn_layer_by_layer_and_on_the_logits():
     with torch.no_grad():
         for name, parameter in rounded.named_parameters():
             if name in result.matrices:
-                parameter.copy_(gptq.quantize_rtn(parameter, 32).dequantize())
+                # The same int8 embedding on both sides: only the layers differ.
+                rounded_matrix = (
+                    gptq.quantize_q8(parameter)
+                    if name == "model.embed_tokens.weight"
+                    else gptq.quantize_rtn(parameter, 32)
+                )
+                parameter.copy_(rounded_matrix.dequantize())
     unseen = token_ids(16, 32, seed=17)
     exact = logits_of(original, unseen)
     gptq_error = torch.linalg.norm(logits_of(calibrated, unseen) - exact).item()
@@ -669,8 +742,7 @@ def test_driver_stores_an_untied_head_in_place_of_the_embedding():
     head = model.lm_head.weight.detach().clone()
     result = gptq.quantize_model(model, token_ids(2, 16, seed=19), group=32)
     assert "model.embed_tokens.weight" not in result.matrices
-    unquantized = tiny_model(tied=False, layers=1)
-    expected = gptq.quantize_gptq(head, final_hessian(unquantized, token_ids(2, 16, seed=19)), 32)
+    expected = gptq.quantize_q8(head)
     assert torch.equal(result.matrices["lm_head.weight"].codes, expected.codes)
 
 
@@ -751,6 +823,11 @@ def parse_uinfer(raw: bytes) -> tuple[dict, dict[str, np.ndarray]]:
             assert (entry["group"], entry["scale_offset"], entry["scale_bytes"]) == (0, 0, 0)
             assert len(data) == 4 * int(np.prod(shape))
             values = np.frombuffer(data, "<f4").reshape(shape)
+        elif entry["kind"] == "q8_row":
+            assert (entry["group"], entry["scale_bytes"]) == (0, 4 * shape[0])
+            codes = np.frombuffer(data, np.int8).reshape(shape)
+            scale = np.frombuffer(block(entry["scale_offset"], entry["scale_bytes"]), "<f4")
+            values = codes * scale[:, None]
         else:
             assert entry["kind"] == "q4_group"
             (rows, cols), group = shape, entry["group"]
@@ -799,6 +876,36 @@ def test_uinfer_file_bytes_by_hand(tmp_path):
     assert np.array_equal(values["b"], tensors["b"].dequantize().numpy())
     assert header["quant"] == "int4"
     assert header["config"] == {key: tiny_config()[key] for key in CONFIG_KEYS}
+
+
+def test_int8_embedding_bytes_by_hand(tmp_path):
+    codes = torch.zeros(2, 64, dtype=torch.int8)
+    codes[0, 0], codes[1, 63] = -127, 5
+    matrix = gptq.Q8Matrix(codes, torch.tensor([0.5, 2.0]))
+    out = tmp_path / "m.uinfer"
+    gptq.write_uinfer(out, tiny_config(), "int4", {"model.embed_tokens.weight": matrix})
+    raw = out.read_bytes()
+    header, values = parse_uinfer(raw)
+    (entry,) = header["tensors"]
+    assert (entry["kind"], entry["shape"], entry["group"]) == ("q8_row", [2, 64], 0)
+    assert (entry["data_bytes"], entry["scale_offset"], entry["scale_bytes"]) == (128, 128, 8)
+    base = len(raw) - 136
+    assert (raw[base], raw[base + 127]) == (0x81, 5)
+    assert struct.unpack_from("<2f", raw, base + 128) == (0.5, 2.0)
+    assert np.array_equal(values["model.embed_tokens.weight"], matrix.dequantize().numpy())
+
+
+def test_int8_rows_match_the_engine_reference():
+    weight = random_weight(40, 64, seed=25)
+    weight[3] = 0.0
+    weight[4, :3] = torch.tensor([127.0, 0.5, -1.5])  # scale 1, exact halves
+    result = gptq.quantize_q8(weight)
+    codes, scales = reference_q8(weight.numpy())
+    assert np.array_equal(result.codes.numpy(), codes)
+    assert np.array_equal(result.scales.numpy(), scales)
+    assert result.codes[4, :3].tolist() == [127, 1, -2]
+    with pytest.raises(ValueError, match="non-finite"):
+        gptq.quantize_q8(torch.full((1, 32), float("nan")))
 
 
 def test_uinfer_writer_rejects_what_the_format_cannot_hold(tmp_path):
@@ -885,7 +992,8 @@ def test_main_writes_the_whole_model(model_dir, train_split, tmp_path, capsys):
             assert entry["kind"] == "f32"
             assert np.array_equal(tensors[name], original)
         else:
-            assert (entry["kind"], entry["group"]) == ("q4_group", 64)
+            kind = ("q8_row", 0) if "embed" in name or "lm_head" in name else ("q4_group", 64)
+            assert (entry["kind"], entry["group"]) == kind
             assert tensors[name].shape == original.shape
             assert np.linalg.norm(tensors[name] - original) < 0.5 * np.linalg.norm(original)
 
