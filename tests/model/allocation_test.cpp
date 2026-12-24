@@ -42,8 +42,10 @@ TEST(Qwen2, WarmedForwardPerformsNoHeapAllocations) {
   const int vocab = fixture.weights.config.vocab;
   const std::vector<int32_t>& prompt = fixture.prompts[1];
 
-  for (const uinfer::LoadOptions::Quant quant :
-       {uinfer::LoadOptions::Quant::F32, uinfer::LoadOptions::Quant::Int8}) {
+  // The formats whose groups fit the 64 columns of the fixture.
+  using Quant = uinfer::LoadOptions::Quant;
+  for (const Quant quant :
+       {Quant::F32, Quant::Int8, Quant::Int8Dot, Quant::Int8G32, Quant::Int8G64, Quant::Bf16}) {
     uinfer::LoadOptions options;
     options.backend = uinfer::Backend::Ref;
     options.quant = quant;
@@ -69,8 +71,7 @@ TEST(Qwen2, WarmedForwardPerformsNoHeapAllocations) {
     g_counting.store(true, std::memory_order_relaxed);
     model->forward(std::span<const int32_t>(prompt.data() + 33, 1), 33, cache, logits, false);
     g_counting.store(false, std::memory_order_relaxed);
-    EXPECT_EQ(g_allocations.load(std::memory_order_relaxed), 0u)
-        << (quant == uinfer::LoadOptions::Quant::Int8 ? "int8" : "f32");
+    EXPECT_EQ(g_allocations.load(std::memory_order_relaxed), 0u) << uinfer::quant_name(quant);
   }
 }
 

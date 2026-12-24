@@ -1,7 +1,7 @@
 """Schema and cross-consistency tests for the committed real-model summaries.
 
-Nothing here loads the checkpoint or imports torch: the tests validate the
-committed fixtures only, so they stay fast and hermetic.
+Nothing here loads the checkpoint: the tests validate the committed fixtures and
+how ``golden_logits.py`` updates them, so they stay fast and hermetic.
 """
 
 from __future__ import annotations
@@ -166,3 +166,42 @@ def test_ppl_excerpt_sha256_matches_the_committed_file(ppl):
     excerpt = REPO_ROOT / "tests" / "fixtures" / "wikitext2_test_excerpt.txt"
     digest = hashlib.sha256(excerpt.read_bytes()).hexdigest()
     assert digest == ppl["excerpt"]["sha256"]
+
+
+def test_a_run_without_hidden_keeps_the_committed_hidden_records():
+    from uinfer_validate import golden_logits
+
+    def summary(sha256: str, **hidden) -> dict:
+        prompt = {"name": "prose", **hidden, "logits": {"file": "prose.npy", "sha256": sha256}}
+        return {"model": {"weights_sha256": "w"}, "prompts": [prompt]}
+
+    records = {"hidden_shape": [25, 16, 896], "hidden": {"file": "prose.hidden.npy"}}
+    committed = summary("a", **records)
+
+    fresh = summary("a")
+    golden_logits.keep_hidden_records(committed, fresh)
+    # Compared as text: the order counts, or the committed file changes anyway.
+    assert json.dumps(fresh) == json.dumps(committed)
+
+    # Other logits, or other weights: the old states no longer belong to them.
+    changed = summary("b")
+    golden_logits.keep_hidden_records(committed, changed)
+    assert changed == summary("b")
+    other = summary("a")
+    other["model"]["weights_sha256"] = "x"
+    golden_logits.keep_hidden_records(committed, other)
+    assert "hidden" not in other["prompts"][0]
+
+    # A run that made its own keeps its own.
+    own = summary("a", hidden={"file": "new"}, hidden_shape=[1])
+    golden_logits.keep_hidden_records(committed, own)
+    assert own["prompts"][0]["hidden"] == {"file": "new"}
+
+
+def test_only_the_committed_model_writes_the_committed_summary(tmp_path):
+    from uinfer_validate import golden_logits
+
+    committed = load(SUMMARY_PATH)["model"]["repo"]
+    assert golden_logits.summary_path(committed, tmp_path) == SUMMARY_PATH
+    other = golden_logits.summary_path("Qwen/Qwen2.5-1.5B-Instruct", tmp_path)
+    assert other == tmp_path / "goldens_summary.json"

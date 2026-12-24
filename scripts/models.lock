@@ -1,8 +1,11 @@
 # Pinned model and dataset files, one record per line.
 # Fields: repo|revision|file|sha256|bytes
 # Downloaded by scripts/fetch_model.sh into ${UINFER_MODEL_DIR:-./models}/<repo name>/.
-# The Salesforce/wikitext record is used by python/uinfer_validate/make_wikitext_excerpt.py
-# (fetch_model.sh downloads only the Qwen2.5-0.5B model repos).
+# Without options it downloads the two Qwen2.5-0.5B repos; `--with 1.5b` adds
+# Qwen2.5-1.5B-Instruct, `--with wikitext-train` the WikiText-2 training text and
+# `--with vibevoice-rt` a speech model with a Qwen2.5-based language model. That
+# model is tagged MIT; its README.md limits it to research and development.
+# The WikiText-2 test record is used by python/uinfer_validate/make_wikitext_excerpt.py.
 Qwen/Qwen2.5-0.5B|060db6499f32faf8b98477b0a26969ef7d8b9987|model.safetensors|88c142557820ccad55bb59756bfcfcf891de9cc6202816bd346445188a0ed342|988097824
 Qwen/Qwen2.5-0.5B|060db6499f32faf8b98477b0a26969ef7d8b9987|config.json|479dcf0c5286339e41ad3992cd08ae88a467c4187587936248e2b7c96283484b|681
 Qwen/Qwen2.5-0.5B|060db6499f32faf8b98477b0a26969ef7d8b9987|generation_config.json|8c970692323e3ea0e9b8b0a4dca79388d31226e41f83c9fd6014804280ebf6e8|138
@@ -15,4 +18,14 @@ Qwen/Qwen2.5-0.5B-Instruct|7ae557604adf67be50417f59c2c2f167def9a775|generation_c
 Qwen/Qwen2.5-0.5B-Instruct|7ae557604adf67be50417f59c2c2f167def9a775|tokenizer.json|c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539|7031645
 Qwen/Qwen2.5-0.5B-Instruct|7ae557604adf67be50417f59c2c2f167def9a775|tokenizer_config.json|5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583|7305
 Qwen/Qwen2.5-0.5B-Instruct|7ae557604adf67be50417f59c2c2f167def9a775|LICENSE|832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e|11343
+Qwen/Qwen2.5-1.5B-Instruct|989aa7980e4cf806f80c7fef2b1adb7bc71aa306|model.safetensors|dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee|3087467144
+Qwen/Qwen2.5-1.5B-Instruct|989aa7980e4cf806f80c7fef2b1adb7bc71aa306|config.json|98d2ff8cc47488d08a2b0b3acf4eb99ef210779b42bd48605f6b8e36acdbf670|660
+Qwen/Qwen2.5-1.5B-Instruct|989aa7980e4cf806f80c7fef2b1adb7bc71aa306|generation_config.json|e558847a8b4402616f1273797b015104dc266fe4b520056fca88823ba8f8ebe6|242
+Qwen/Qwen2.5-1.5B-Instruct|989aa7980e4cf806f80c7fef2b1adb7bc71aa306|tokenizer.json|c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539|7031645
+Qwen/Qwen2.5-1.5B-Instruct|989aa7980e4cf806f80c7fef2b1adb7bc71aa306|tokenizer_config.json|5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583|7305
+Qwen/Qwen2.5-1.5B-Instruct|989aa7980e4cf806f80c7fef2b1adb7bc71aa306|LICENSE|832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e|11343
+microsoft/VibeVoice-Realtime-0.5B|6bce5f06044837fe6d2c5d7a71a84f0416bd57e4|model.safetensors|7758b150b8139deb48ac1ff6f181f745c8fedd5511232fd974b3eb217d83b514|2035332888
+microsoft/VibeVoice-Realtime-0.5B|6bce5f06044837fe6d2c5d7a71a84f0416bd57e4|config.json|caee2691e790b04054bbe14a753b40149fa7c0c16fadb58d9adf5412343dcf57|2117
+microsoft/VibeVoice-Realtime-0.5B|6bce5f06044837fe6d2c5d7a71a84f0416bd57e4|README.md|c409631105ca563f0b34e439494ab395dc8ded6bf55d26d5b87e155dd698c8dc|10160
 Salesforce/wikitext|b08601e04326c79dfdd32d625aee71d232d685c3|wikitext-2-raw-v1/test-00000-of-00001.parquet|5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91|732610
+Salesforce/wikitext|b08601e04326c79dfdd32d625aee71d232d685c3|wikitext-2-raw-v1/train-00000-of-00001.parquet|e83889baabc497075506f91975be5fac0d45c5290b6b20582c8cd1e853d0c9f7|6357543
