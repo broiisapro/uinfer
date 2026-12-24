@@ -49,13 +49,22 @@ prints exactly the N generated ids, comma-separated, on stdout.
 
 Prints one JSON object ``{"backends": ["ref", ...], "version": "..."}``.
 
+::
+
+    uinfer dump-hidden --model DIR --tensor-prefix P (--ids 1,2,3 | --embeddings in.npy)
+                       --out f.npy [--backend B] [--threads K]
+
+Runs the decoder whose tensors start with ``P`` on token ids, or on float32
+``[n_positions, hidden]`` vectors in place of the embedding lookup, and writes
+the float32 ``[n_positions, hidden]`` states after its last layer and final norm.
+
 Harness usage
 -------------
 
 ::
 
     uinfer-parity --model DIR --engine PATH
-                  --check logits,greedy,ppl,int8,int8-dot,bf16,int4
+                  --check logits,greedy,ppl,int8,int8-dot,bf16,int4,hidden
                   [--backends ref,neon,accelerate,metal] [--dump-hidden]
                   [--threads K] [--goldens-dir DIR] [--int4-model FILE]
 
@@ -91,6 +100,13 @@ of f32 and be better than plain rounding::
 
     INT4 PASS gptq_ratio=<r> gptq_ppl=<a> rtn_ppl=<b>
 
+HIDDEN is for VibeVoice-Realtime and compares with ``hidden_ref.py``. Its
+language model is two decoders in a row: the first runs on the prompt's ids, the
+second on the first one's states plus the type vector. Both must stay within
+``HIDDEN_MAX_ABS``, for every requested backend::
+
+    HIDDEN PASS max_abs_diff=<x> backend=<b>
+
 A greedy divergence is allowed only at a step whose HF top-2 margin is below
 ``thresholds.GREEDY_MARGIN_EXCEPTION``; allowed divergences are reported on the
 PASS line (``identical=<i> allowed_divergence=<a>``) and any other divergence
@@ -108,6 +124,7 @@ output is captured; nothing is written outside a private temporary directory.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -123,6 +140,7 @@ from uinfer_validate.thresholds import (
     BF16_TOP1_PCT,
     GPTQ_INT4_PPL_RATIO,
     GREEDY_MARGIN_EXCEPTION,
+    HIDDEN_MAX_ABS,
     INT8_PPL_RATIO,
     INT8_TOP1_VS_F32_PCT,
     INT8DOT_PPL_RATIO,
@@ -137,9 +155,12 @@ FIXTURES = REPO_ROOT / "tests" / "fixtures" / "qwen-parity"
 PROMPTS_PATH = FIXTURES / "prompts.json"
 SUMMARY_PATH = FIXTURES / "goldens_summary.json"
 PPL_PATH = FIXTURES / "hf_ppl.json"
+HIDDEN_SUMMARY_PATH = REPO_ROOT / "tests" / "fixtures" / "vibevoice" / "hidden_summary.json"
 EXCERPT_PATH = REPO_ROOT / "tests" / "fixtures" / "wikitext2_test_excerpt.txt"
 
-CHECKS = ("logits", "greedy", "ppl", "int8", "int8-dot", "bf16", "int4")
+CHECKS = ("logits", "greedy", "ppl", "int8", "int8-dot", "bf16", "int4", "hidden")
+# The two decoders of VibeVoice-Realtime's language model, in running order.
+HIDDEN_PREFIXES = (("lm", "model.language_model."), ("tts", "model.tts_language_model."))
 # Backends without the int8-dot, bf16 and int4 paths.
 NO_DOT_BF16_INT4 = ("accelerate", "metal")
 INT4_MODEL_NAME = "model-int4.uinfer"
@@ -650,6 +671,73 @@ def check_int4(
     return evaluate_int4(ppl_f32, *values)
 
 
+def load_hidden_reference(dest: Path, summary: dict) -> dict[str, np.ndarray]:
+    """The arrays of ``hidden_ref.py``, checked against the committed checksums."""
+    arrays = {}
+    for name, record in summary["files"].items():
+        path = dest / name
+        if not path.is_file():
+            raise EngineError(f"{path} is missing; run hidden_ref.py first")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != record["sha256"]:
+            raise EngineError(f"{path} is not the committed reference; run hidden_ref.py again")
+        arrays[name] = np.load(path)
+    return arrays
+
+
+def check_hidden(
+    engine: Path,
+    model: Path,
+    threads: int,
+    prompts: list[dict],
+    backends: list[str],
+    goldens_override: Path | None,
+) -> tuple[bool, list[str]]:
+    summary = load_json(HIDDEN_SUMMARY_PATH)
+    try:
+        reference = load_hidden_reference(goldens_dir(model, summary, goldens_override), summary)
+    except EngineError as error:
+        return False, [f"HIDDEN FAIL error=reference ({error})"]
+
+    def run(backend: str, prompt: dict) -> float:
+        """The largest difference over both decoders."""
+        worst = 0.0
+        with tempfile.TemporaryDirectory(prefix="uinfer-parity-") as tmp:
+            given = ["--ids", ",".join(str(token) for token in prompt["ids"])]
+            for stage, prefix in HIDDEN_PREFIXES:
+                out = Path(tmp) / f"{stage}.npy"
+                run_engine(engine, [
+                    "dump-hidden", "--model", str(model), "--tensor-prefix", prefix, *given,
+                    "--out", str(out), "--backend", backend, "--threads", str(threads),
+                ])
+                states, wanted = np.load(out), reference[f"{prompt['name']}.{stage}.npy"]
+                if states.shape != wanted.shape:
+                    raise EngineError(f"{stage} shape {states.shape} != reference {wanted.shape}")
+                worst = float(np.maximum(worst, np.abs(states - wanted).max()))
+                # The second decoder gets the engine's own states, as in real use.
+                embeddings = Path(tmp) / "embeddings.npy"
+                np.save(embeddings, (states + reference["text_type.npy"]).astype(np.float32))
+                given = ["--embeddings", str(embeddings)]
+        return worst
+
+    ok = True
+    lines = []
+    for backend in backends:
+        worst = 0.0
+        try:
+            for prompt in prompts:
+                worst = float(np.maximum(worst, run(backend, prompt)))
+        except (EngineError, OSError, ValueError) as error:
+            ok = False
+            lines.append(f"HIDDEN FAIL backend={backend} error=engine ({error})")
+            continue
+        passed = worst <= HIDDEN_MAX_ABS
+        ok = ok and passed
+        lines.append(
+            f"HIDDEN {'PASS' if passed else 'FAIL'} max_abs_diff={_fmt(worst)} backend={backend}"
+        )
+    return ok, lines
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", type=Path, required=True, help="model directory the engine loads")
@@ -740,6 +828,13 @@ def main(argv: list[str] | None = None) -> int:
     if "int4" in args.check:
         int4_model = args.int4_model or args.model / INT4_MODEL_NAME
         check_ok, lines = check_int4(args.engine, args.model, int4_model, backends, ppl_f32)
+        ok = ok and check_ok
+        print("\n".join(lines))
+
+    if "hidden" in args.check:
+        check_ok, lines = check_hidden(
+            args.engine, args.model, args.threads, prompts, backends, args.goldens_dir
+        )
         ok = ok and check_ok
         print("\n".join(lines))
 

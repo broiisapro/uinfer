@@ -1,0 +1,139 @@
+"""``uinfer-parity --check hidden`` with a stand-in engine and small arrays."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from uinfer_validate import parity
+from uinfer_validate.thresholds import HIDDEN_MAX_ABS
+
+HIDDEN = 8
+
+# Knows the reference: the first decoder answers ids with <prompt>.lm.npy, the
+# second answers embeddings with <prompt>.tts.npy, but only for the right input.
+ENGINE = '''
+import json, os, sys
+from pathlib import Path
+
+import numpy as np
+
+arguments = sys.argv[1:]
+options = dict(zip(arguments[1::2], arguments[2::2]))
+goldens = Path(GOLDENS)
+prefix = options["--tensor-prefix"]
+if arguments[0] != "dump-hidden" or options["--model"] != MODEL:
+    sys.exit("unexpected command")
+if os.environ.get("BREAK") == "exit":
+    sys.exit("no such tensor prefix")
+stage = "lm" if prefix == "model.language_model." else "tts"
+if stage == "lm":
+    ids = [int(token) for token in options["--ids"].split(",")]
+    name = next(p["name"] for p in json.load(open(PROMPTS))["prompts"] if p["ids"] == ids)
+else:
+    given = np.load(options["--embeddings"])
+    assert given.dtype == np.float32
+    row = np.load(goldens / "text_type.npy")
+    name = next(
+        (path.name.split(".")[0] for path in goldens.glob("*.lm.npy")
+         if np.load(path).shape == given.shape and np.nanmax(np.abs(np.load(path) + row - given)) < 0.01),
+        None,
+    )
+    if name is None:
+        sys.exit("the input is not the first result plus the type vector")
+states = np.load(goldens / f"{name}.{stage}.npy")
+if os.environ.get("BREAK", "").startswith(stage + ":"):
+    states[-1, -1] += np.float32(os.environ["BREAK"].split(":")[1])
+if os.environ.get("BREAK") == "shape":
+    states = states[:-1]
+np.save(options["--out"], states)
+'''
+
+
+@pytest.fixture()
+def workspace(tmp_path, monkeypatch) -> SimpleNamespace:
+    model = tmp_path / "models" / "VibeVoice-Realtime-0.5B"
+    model.mkdir(parents=True)
+    goldens = tmp_path / "models" / "goldens" / f"{model.name}@abc"
+    goldens.mkdir(parents=True)
+    rng = np.random.Generator(np.random.PCG64(3))
+    prompts = json.loads(parity.PROMPTS_PATH.read_text(encoding="utf-8"))["prompts"]
+    arrays = {"text_type.npy": rng.normal(size=HIDDEN)}
+    for prompt in prompts:
+        for stage in ("lm", "tts"):
+            arrays[f"{prompt['name']}.{stage}.npy"] = rng.normal(size=(len(prompt["ids"]), HIDDEN))
+    files = {}
+    for name, array in arrays.items():
+        np.save(goldens / name, array.astype(np.float32))
+        digest = hashlib.sha256((goldens / name).read_bytes()).hexdigest()
+        files[name] = {"shape": list(array.shape), "sha256": digest}
+    summary = tmp_path / "hidden_summary.json"
+    summary.write_text(json.dumps({"model": {"config_sha256": "abc"}, "files": files}), encoding="utf-8")
+    monkeypatch.setattr(parity, "HIDDEN_SUMMARY_PATH", summary)
+
+    script = tmp_path / "engine.py"
+    script.write_text(
+        f"GOLDENS = {str(goldens)!r}\nMODEL = {str(model)!r}\nPROMPTS = {str(parity.PROMPTS_PATH)!r}\n{ENGINE}",
+        encoding="utf-8",
+    )
+    engine = tmp_path / "engine"
+    engine.write_text(f"#!/bin/sh\nexec {sys.executable!r} {str(script)!r} \"$@\"\n", encoding="utf-8")
+    engine.chmod(0o755)
+    return SimpleNamespace(model=model, goldens=goldens, engine=engine, summary=summary)
+
+
+def run(workspace, *extra: str) -> int:
+    return parity.main(
+        ["--model", str(workspace.model), "--engine", str(workspace.engine), "--check", "hidden", *extra]
+    )
+
+
+def test_hidden_passes(workspace, capsys):
+    assert run(workspace) == 0
+    assert capsys.readouterr().out.splitlines() == ["HIDDEN PASS max_abs_diff=0 backend=ref"]
+
+
+def test_every_backend_is_checked(workspace, capsys):
+    assert run(workspace, "--backends", "ref,neon") == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "HIDDEN PASS max_abs_diff=0 backend=ref",
+        "HIDDEN PASS max_abs_diff=0 backend=neon",
+    ]
+
+
+@pytest.mark.parametrize("stage", ["lm", "tts"])
+@pytest.mark.parametrize(
+    ("change", "status"),
+    [(HIDDEN_MAX_ABS * 0.9, "PASS"), (HIDDEN_MAX_ABS * 1.1, "FAIL"), ("nan", "FAIL")],
+)
+def test_limit_holds_for_both_decoders(workspace, capsys, monkeypatch, stage, change, status):
+    monkeypatch.setenv("BREAK", f"{stage}:{change}")
+    assert run(workspace) == (0 if status == "PASS" else 1)
+    assert capsys.readouterr().out.startswith(f"HIDDEN {status} max_abs_diff=")
+
+
+@pytest.mark.parametrize("broken", ["exit", "shape"])
+def test_engine_problems_fail(workspace, capsys, monkeypatch, broken):
+    monkeypatch.setenv("BREAK", broken)
+    assert run(workspace) == 1
+    assert capsys.readouterr().out.startswith("HIDDEN FAIL backend=ref error=engine (")
+
+
+def test_changed_reference_fails(workspace, capsys):
+    path = workspace.goldens / "prose.tts.npy"
+    np.save(path, np.load(path) + np.float32(1e-6))
+    assert run(workspace) == 1
+    assert "prose.tts.npy" in capsys.readouterr().out
+
+
+def test_missing_reference_fails(workspace, capsys):
+    (workspace.goldens / "text_type.npy").unlink()
+    assert run(workspace) == 1
+    output = capsys.readouterr().out
+    assert output.startswith("HIDDEN FAIL") and "hidden_ref.py" in output
