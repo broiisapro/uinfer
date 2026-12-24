@@ -23,7 +23,9 @@
 #include <uinfer/metal.h>
 #include <uinfer/model.h>
 #include <uinfer/npy.h>
+#include <uinfer/tokenizer.h>
 
+#include "../../src/runtime/generate_internal.h"
 #include "../model/split_checkpoint.h"
 #include "../thresholds.h"
 
@@ -355,6 +357,124 @@ TEST(Cli, DumpLogitsHiddenMatchesGolden) {
               uinfer::thresholds::TINY_HIDDEN_MAX_ABS)
         << "layer " << layer;
   }
+}
+
+// A tokenizer for the tiny model's 512 ids: one token per ASCII character, the
+// three markers, and a different pair of letters for every other id, so that
+// answers of the model can be told apart.
+void WriteTinyTokenizer(const std::filesystem::path& folder) {
+  nlohmann::json vocab;
+  int next_unprintable = 256;
+  for (int id = 0; id < 512; ++id) {
+    std::string token = {static_cast<char>('a' + id / 26), static_cast<char>('a' + id % 26)};
+    if (id >= 33 && id <= 126) {
+      token = static_cast<char>(id);
+    } else if (id < 128) {
+      // GPT-2's table: the others stand for the characters from U+0100 on.
+      const int code = id < 33 ? next_unprintable++ : 0x121;
+      token = {static_cast<char>(0xC0 | (code >> 6)), static_cast<char>(0x80 | (code & 63))};
+    }
+    if (id < 256 || id > 258) {
+      vocab[token] = id;
+    }
+  }
+  nlohmann::json document = nlohmann::json::parse(
+      ReadAll(std::filesystem::path(UINFER_FIXTURES_DIR) / "qwen2.5-tokenizer" / "tokenizer.json"));
+  document["model"]["vocab"] = vocab;
+  document["model"]["merges"] = nlohmann::json::array();
+  nlohmann::json added = nlohmann::json::array();
+  for (const char* marker : {"<|im_start|>", "<|im_end|>", "<|endoftext|>"}) {
+    added.push_back({{"id", 256 + added.size()}, {"content", marker}, {"special", true}});
+  }
+  document["added_tokens"] = added;
+  std::ofstream(folder / "tokenizer.json") << document.dump();
+}
+
+// The second turn goes on in the cache of the first. Its answer must be the one
+// that the whole conversation gives when it is read at once.
+TEST(Cli, ChatKeepsTheConversation) {
+  const TempDir dir;
+  const std::filesystem::path model_dir = MakeTinyModelDir(dir, false);
+  WriteTinyTokenizer(model_dir);
+  const uinfer::Tokenizer tokenizer = uinfer::Tokenizer::from_file(model_dir / "tokenizer.json");
+  uinfer::LoadOptions load;
+  load.backend = uinfer::Backend::Ref;
+  load.threads = 1;
+  const auto model = uinfer::Qwen2Model::load(model_dir, load);
+
+  std::vector<int32_t> conversation;
+  const auto answer = [&](const std::string& prompt) {
+    const std::vector<int32_t> ids = tokenizer.encode(prompt);
+    conversation.insert(conversation.end(), ids.begin(), ids.end());
+    uinfer::GenerateOptions options;
+    options.max_new_tokens = 7;
+    // The same draws in both turns: only the conversation makes a difference.
+    options.sampler = {.temperature = 1.5f, .top_p = 1.0f, .seed = 3};
+    options.stop_ids = {257, 258};
+    uinfer::KVCache cache(model->config(), 512);
+    std::vector<int32_t> out = uinfer::Generate(*model, cache, conversation, options).ids;
+    if (out.back() == 257 || out.back() == 258) {
+      out.pop_back();
+    }
+    conversation.insert(conversation.end(), out.begin(), out.end());
+    return tokenizer.decode(out);
+  };
+  const std::string system =
+      "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful "
+      "assistant.<|im_end|>\n";
+  const std::string first =
+      answer(system + "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n");
+  const std::string second =
+      answer("<|im_end|>\n<|im_start|>user\nand you?<|im_end|>\n<|im_start|>assistant\n");
+  EXPECT_NE(first, second);
+
+  const std::string chat = "chat --model " + model_dir.string() +
+                           " --backend ref --threads 1 -n 7 --temp 1.5 --top-p 1 --seed 3";
+  const std::filesystem::path input = dir.path() / "input";
+  const auto run = [&](const std::string& arguments, const std::string& typed) {
+    std::ofstream(input) << typed;
+    EXPECT_EQ(RunWithOutput(chat + arguments + " <" + input.string(), dir.path() / "out",
+                            dir.path() / "err"),
+              0)
+        << ReadAll(dir.path() / "err");
+    return ReadAll(dir.path() / "out");
+  };
+  EXPECT_EQ(run(" --prompt hello", "never read\n"), first + "\n");
+  // An empty line asks again, and nothing after /exit is read.
+  EXPECT_EQ(run("", "hello\n\nand you?\n/exit\nhello\n"),
+            "> " + first + "\n> > " + second + "\n> ");
+  EXPECT_EQ(run("", "hello\n"), "> " + first + "\n> \n");
+  EXPECT_EQ(run("", ""), "> \n");
+}
+
+TEST(Cli, SamplingOptionsReachTheSampler) {
+  const TempDir dir;
+  const auto ids = [&](const std::string& options) {
+    EXPECT_EQ(
+        RunWithOutput("run --model " + TinyFixtureDir().string() +
+                          " --ids 5,80,13 -n 16 --print-ids --backend ref --threads 1 " + options,
+                      dir.path() / "out", dir.path() / "err"),
+        0)
+        << ReadAll(dir.path() / "err");
+    return ReadAll(dir.path() / "out");
+  };
+  const std::string greedy = ids("--temp 0");
+  const std::string sampled = ids("--temp 1.5 --seed 5");
+  EXPECT_NE(sampled, greedy);
+  EXPECT_EQ(ids("--temp=1.5 --seed=5"), sampled);
+  EXPECT_NE(ids("--temp 1.5 --seed 6"), sampled);
+  EXPECT_EQ(ids("--temp 1.5 --seed 5 --top-p 1"), sampled);
+  // Only the likeliest token is left.
+  EXPECT_EQ(ids("--temp 1.5 --seed 5 --top-p 0.000001"), greedy);
+}
+
+TEST(Cli, PplWithNothingToScoreIsAnError) {
+  const TempDir dir;
+  EXPECT_EQ(RunWithOutput("ppl --model " + TinyFixtureDir().string() + " --ids 5 --backend ref",
+                          dir.path() / "out", dir.path() / "err"),
+            1);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("no scored tokens"), std::string::npos);
+  EXPECT_EQ(ReadAll(dir.path() / "out"), "");
 }
 
 TEST(Cli, PplPrintsFiniteValueAndScoredCount) {
