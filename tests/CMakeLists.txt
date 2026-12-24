@@ -26,6 +26,7 @@ add_subdirectory(model)
 add_subdirectory(runtime)
 add_subdirectory(quant)
 add_subdirectory(contract)
+add_subdirectory(fuzz)
 
 # Test folders of parts that may not be in the tree yet. tests/metal is built
 # only when the Metal backend is.

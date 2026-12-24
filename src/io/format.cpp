@@ -358,6 +358,10 @@ void write_uinfer(const std::filesystem::path& out, const Weights& weights, Quan
                                    " layers but the config says " +
                                    std::to_string(weights.config.n_layers)));
   }
+  // The file can't say that the layer is missing: it would read back as present.
+  if (!weights.has_output_layer) {
+    throw Error(FileError(out, "weights without an output layer cannot be written"));
+  }
   const nlohmann::json config = ConfigJson(weights.config);
   // What the reader will refuse must not be written in the first place.
   const ModelConfig parsed = ParseModelConfig(config, FileError(out, "config"));

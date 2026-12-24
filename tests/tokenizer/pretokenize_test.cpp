@@ -1,9 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <utf8proc.h>
 
 #include "../../src/tokenizer/internal.h"
 
@@ -161,4 +165,66 @@ TEST(Tokenizer, NfcNormalizeComposesAndReorders) {
   EXPECT_EQ(nfc_normalize(""), "");
   const std::string invalid = "\xE4\xB8";
   EXPECT_EQ(nfc_normalize(invalid), invalid);
+}
+
+// The library's own function gives the same result, but takes quadratic time for
+// long runs of marks.
+std::string LibraryNfc(const std::string& text) {
+  utf8proc_uint8_t* result = nullptr;
+  const utf8proc_ssize_t size =
+      utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(text.data()),
+                   static_cast<utf8proc_ssize_t>(text.size()), &result,
+                   static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE));
+  if (size < 0) {
+    return text;
+  }
+  const std::string normalized(reinterpret_cast<const char*>(result), static_cast<size_t>(size));
+  std::free(result);
+  return normalized;
+}
+
+TEST(Tokenizer, NfcNormalizeMatchesTheLibrary) {
+  // Every code point alone, and between a letter and marks of a high and a low class.
+  for (utf8proc_int32_t codepoint = 1; codepoint < 0x110000; ++codepoint) {
+    utf8proc_uint8_t bytes[4];
+    const std::string character(reinterpret_cast<const char*>(bytes),
+                                static_cast<size_t>(utf8proc_encode_char(codepoint, bytes)));
+    ASSERT_EQ(nfc_normalize(character), LibraryNfc(character)) << codepoint;
+    const std::string marked = "a\u0301" + character + "\u0323\u0345\u0327";
+    ASSERT_EQ(nfc_normalize(marked), LibraryNfc(marked)) << codepoint;
+  }
+
+  // Random texts of characters that change their neighbours: marks of several
+  // classes, marks that decompose into two, letters that compose, Hangul parts.
+  const std::vector<std::string> pieces = {
+      "a",      "e",      "q",      " ",      "\u0301", "\u0323", "\u0327", "\u0345", "\u0344",
+      "\u0F73", "\u0F75", "\u0F81", "\u0F71", "\u1EC7", "\u00C5", "\u212B", "\u1100", "\u1161",
+      "\u11A8", "\uAC00", "\u0958", "\uFB2C", "\u0338", "=",      "\u3099", "\u304B"};
+  std::mt19937 generator(7);
+  for (int round = 0; round < 20000; ++round) {
+    std::string text;
+    for (size_t count = 1 + generator() % 24; count > 0; --count) {
+      text += pieces[generator() % pieces.size()];
+    }
+    ASSERT_EQ(nfc_normalize(text), LibraryNfc(text)) << text;
+  }
+}
+
+TEST(Tokenizer, NfcNormalizeTakesLongRunsOfMarks) {
+  // 2 MB. Swapping neighbours would take several minutes.
+  constexpr size_t kMarks = 500'000;
+  const auto repeat = [](const std::string& piece, size_t count) {
+    std::string text;
+    for (size_t i = 0; i < count; ++i) {
+      text += piece;
+    }
+    return text;
+  };
+  // The first acute accent joins the letter, because no mark of its class or a
+  // higher one is left between them.
+  EXPECT_TRUE(nfc_normalize("a" + repeat("\u0301", kMarks) + repeat("\u0327", kMarks)) ==
+              "\u00E1" + repeat("\u0327", kMarks) + repeat("\u0301", kMarks - 1));
+  // This mark has class 0 itself, and decomposes into two marks of other classes.
+  EXPECT_TRUE(nfc_normalize("\u0F40" + repeat("\u0F73", kMarks)) ==
+              "\u0F40" + repeat("\u0F71", kMarks) + repeat("\u0F72", kMarks));
 }
