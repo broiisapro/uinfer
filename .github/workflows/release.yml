@@ -1,0 +1,207 @@
+name: release
+
+# Pushing a `v*` tag builds the binaries, checks them on clean runners and
+# leaves a draft release to be reviewed and published by hand.
+#
+# Running it by hand (Actions > release > Run workflow) is a dry run: the same
+# build, packing and checks, with the archives kept as a workflow artifact. A
+# manual run never creates a release, even when it is started from a tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      label: ${{ steps.name.outputs.label }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Name this run
+        id: name
+        run: |
+          bash scripts/ci/release-name.sh \
+            "$GITHUB_EVENT_NAME" "$GITHUB_REF_TYPE" "$GITHUB_REF_NAME" "$GITHUB_SHA" \
+            >>"$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.platform }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-latest
+            preset: release
+            machine: arm64
+          - platform: linux-x64
+            runner: ubuntu-latest
+            preset: linux-x64
+            machine: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      LABEL: ${{ needs.prepare.outputs.label }}
+      PLATFORM: ${{ matrix.platform }}
+      PRESET: ${{ matrix.preset }}
+      MACHINE: ${{ matrix.machine }}
+      # Compile everything here: no object comes from another run's cache.
+      CCACHE_DISABLE: "1"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up the build
+        uses: ./.github/actions/native-setup
+        with:
+          cache-name: release
+      - name: Build
+        run: |
+          if [ "$(uname -m)" != "$MACHINE" ]; then
+            echo "::error::this runner is $(uname -m), but $PLATFORM needs $MACHINE"
+            exit 1
+          fi
+          cmake --preset "$PRESET"
+          cmake --build --preset "$PRESET" --target uinfer
+      - name: Report what the binary needs to run
+        shell: bash
+        run: |
+          deps="$(bash scripts/ci/binary-deps.sh "build/$PRESET/bin/uinfer")"
+          echo "$deps"
+          # Indented four spaces, so the summary shows it as a code block.
+          {
+            echo "### $PLATFORM"
+            echo
+            while IFS= read -r line; do echo "    $line"; done <<<"$deps"
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: Pack
+        run: bash scripts/ci/pack-release.sh "build/$PRESET/bin/uinfer" "$LABEL" "$PLATFORM" dist
+      - name: Upload the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.platform }}
+          path: dist/uinfer-*.tar.gz
+          if-no-files-found: error
+
+  # No checkout and no build tools: only what a user would download.
+  verify:
+    name: verify (${{ matrix.platform }})
+    needs: [prepare, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-latest
+          - platform: linux-x64
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Download the archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive-${{ matrix.platform }}
+          path: download
+      - name: Unpack and run
+        env:
+          NAME: uinfer-${{ needs.prepare.outputs.label }}-${{ matrix.platform }}
+        shell: bash
+        run: |
+          mkdir unpacked
+          tar -xzf "download/$NAME.tar.gz" -C unpacked
+          cd "unpacked/$NAME"
+          ls -l
+          if [ "$RUNNER_OS" = Linux ]; then
+            libraries="$(ldd ./uinfer)"
+            echo "$libraries"
+            if grep -q 'not found' <<<"$libraries"; then
+              echo "::error::this runner lacks a library that uinfer links"
+              exit 1
+            fi
+          fi
+          ./uinfer info
+
+  checksums:
+    name: checksums
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download both archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: Write and check SHA256SUMS
+        env:
+          LABEL: ${{ needs.prepare.outputs.label }}
+        working-directory: dist
+        run: |
+          sha256sum "uinfer-$LABEL-macos-arm64.tar.gz" "uinfer-$LABEL-linux-x64.tar.gz" >SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uinfer-${{ needs.prepare.outputs.label }}
+          path: |
+            dist/uinfer-*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  # Only for a pushed tag, and only once the archives have run on clean runners
+  # (checksums needs verify). The release stays a draft.
+  release:
+    name: draft release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [prepare, checksums]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.label }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: uinfer-${{ needs.prepare.outputs.label }}
+          path: dist
+      - name: Write the release notes
+        run: bash scripts/ci/release-notes.sh "$TAG" bench/results/latest.md "$RUNNER_TEMP/notes.md"
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          kind=()
+          if [[ "$TAG" == *-* ]]; then
+            kind=(--prerelease)
+          fi
+          gh release create "$TAG" --draft --verify-tag "${kind[@]}" \
+            --title "uinfer $TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            "dist/uinfer-$TAG-macos-arm64.tar.gz" \
+            "dist/uinfer-$TAG-linux-x64.tar.gz" \
+            dist/SHA256SUMS
