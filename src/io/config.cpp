@@ -62,6 +62,16 @@ double RequirePositiveNumber(const nlohmann::json& document, const std::string& 
   return number;
 }
 
+// As above, for a value that is stored as f32: it must not become 0 or infinite.
+float RequirePositiveFloat(const nlohmann::json& document, const std::string& source,
+                           const char* key) {
+  const double number = RequirePositiveNumber(document, source, key);
+  if (number > std::numeric_limits<float>::max() || !(static_cast<float>(number) > 0.0f)) {
+    throw Error(ConfigError(source, "key '" + std::string(key) + "' is out of range"));
+  }
+  return static_cast<float>(number);
+}
+
 bool RequireBool(const nlohmann::json& document, const std::string& source, const char* key) {
   const nlohmann::json& value = RequireKey(document, source, key);
   if (!value.is_boolean()) {
@@ -101,7 +111,7 @@ ModelConfig ParseModelConfig(const nlohmann::json& document, const std::string& 
   config.n_kv_heads = RequirePositiveInt(document, source, "num_key_value_heads");
   config.vocab = RequirePositiveInt(document, source, "vocab_size");
   config.max_pos = RequirePositiveInt(document, source, "max_position_embeddings");
-  config.rms_eps = static_cast<float>(RequirePositiveNumber(document, source, "rms_norm_eps"));
+  config.rms_eps = RequirePositiveFloat(document, source, "rms_norm_eps");
   config.rope_theta = RequirePositiveNumber(document, source, "rope_theta");
   config.tied_embeddings = RequireBool(document, source, "tie_word_embeddings");
 

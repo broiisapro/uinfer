@@ -1,6 +1,8 @@
 #include <uinfer/npy.h>
 
 #include <gtest/gtest.h>
+#include <signal.h>
+#include <sys/resource.h>
 
 #include <cstdint>
 #include <cstring>
@@ -173,10 +175,42 @@ TEST(Npy, RejectsDamagedFiles) {
   std::string version = good;
   version[6] = 3;
   ExpectBytesError(version, {"version 3.0"});
-  // Version 2.0 has a 4-byte length; this file ends inside it.
-  std::string cut = good.substr(0, 10);
-  cut[6] = 2;
-  ExpectBytesError(cut, {});
+  // Version 2.0 has a 4-byte length; these files end inside it.
+  for (const size_t size : {10u, 11u}) {
+    std::string cut = good.substr(0, size);
+    cut[6] = 2;
+    ExpectBytesError(cut, {"cut off in the header length"});
+  }
+}
+
+TEST(Npy, ReadsAnArrayWithoutElements) {
+  const uinfer_test::TempDir dir;
+  const std::filesystem::path path = dir.path() / "empty.npy";
+  std::ofstream(path, std::ios::binary) << NpyBytes(Header("(0,)"), 0);
+  const uinfer::NpyF32 read = uinfer::read_npy_f32(path);
+  EXPECT_EQ(read.shape, (std::vector<int64_t>{0}));
+  EXPECT_TRUE(read.data.empty());
+}
+
+TEST(Npy, AFullDiskIsAnError) {
+  const uinfer_test::TempDir dir;
+  // A limit on the file size stands in for the full disk. The array fits in the
+  // stream's buffer, so nothing fails before the last write.
+  rlimit before{};
+  ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &before), 0);
+  void (*const handler)(int) = ::signal(SIGXFSZ, SIG_IGN);
+  rlimit small = before;
+  small.rlim_cur = 100;
+  ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &small), 0);
+  std::string message;
+  try {
+    uinfer::write_npy_f32(dir.path() / "cut.npy", CanonicalData(), {12});
+  } catch (const uinfer::Error& error) {
+    message = error.what();
+  }
+  ::setrlimit(RLIMIT_FSIZE, &before);
+  ::signal(SIGXFSZ, handler);
+  EXPECT_NE(message.find("cannot write"), std::string::npos) << message;
 }
 
 TEST(Npy, RejectsHeadersOfTheWrongForm) {
