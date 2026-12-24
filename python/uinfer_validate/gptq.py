@@ -55,6 +55,8 @@ GROUP_SIZES = (32, 64, 128)
 CODE_MIN = -8
 CODE_MAX = 7
 PERCDAMP = 0.01
+# Passes over scales and codes after GPTQ. It stops earlier if nothing changes.
+REFINE_ROUNDS = 4
 # Scales tried per group, as fractions of max|w| / 7. The largest comes first
 # and wins a tie.
 SCALE_FRACTIONS = tuple(1.0 - 0.02 * step for step in range(31))
@@ -298,6 +300,104 @@ def quantize_gptq(
     return Q4Matrix(codes, scales, group)
 
 
+def refine(
+    weight: torch.Tensor,
+    hessian: torch.Tensor,
+    matrix: Q4Matrix,
+    percdamp: float = PERCDAMP,
+    rounds: int = REFINE_ROUNDS,
+) -> Q4Matrix:
+    """Improve a GPTQ result by fitting its scales and codes to each other.
+
+    GPTQ sets every scale before it knows the codes, and rounds a column without
+    knowing the errors of the columns after it. Each round here first solves for
+    the scales that are best for the codes as they are, then goes through the
+    columns once more, the most important first, and moves every code to its best
+    value given all the others. Both steps lower the same error GPTQ lowers,
+    ``(w - q) (H + damp I) (w - q)^T`` of each row; a fitted scale that is worse
+    after rounding to float16 is not taken. The arguments are not modified.
+    """
+    group = matrix.group
+    _check_weight(weight, group)
+    rows, cols = weight.shape
+    importance = hessian.diagonal().cpu()
+    order = torch.argsort(importance, descending=True, stable=True)
+    # Everything below is in this order; group_of says where a column's scale is.
+    group_of = order // group
+    h = _cpu_double_copy(hessian)[order][:, order]
+    h.diagonal().add_(percdamp * importance.double().mean().item())
+    w = _cpu_double_copy(weight)
+    w[:, importance == 0] = 0.0
+    w = w[:, order]
+    codes = matrix.codes[:, order].double()
+    scales = matrix.scales.clone()
+
+    for _ in range(rounds):
+        scales = _fit_scales(w, h, codes, scales, group_of)
+        steps = scales.double()[:, group_of]
+        q = codes * steps
+        gradient = (w - q) @ h
+        changed = False
+        for start in range(0, cols, group):
+            end = min(start + group, cols)
+            moves = torch.zeros(rows, end - start, dtype=torch.float64)
+            for j in range(start, end):
+                step = steps[:, j]
+                zero = step == 0
+                target = (q[:, j] + gradient[:, j] / h[j, j]) / step.masked_fill(zero, 1.0)
+                code = round_half_away(target).clamp_(CODE_MIN, CODE_MAX).masked_fill_(zero, 0.0)
+                move = (code - codes[:, j]) * step
+                codes[:, j] = code
+                q[:, j] += move
+                gradient[:, start:end] -= torch.outer(move, h[j, start:end])
+                moves[:, j - start] = move
+            changed = changed or bool(moves.any())
+            # The other columns need these moves only when their turn comes.
+            gradient[:, :start] -= moves @ h[start:end, :start]
+            gradient[:, end:] -= moves @ h[start:end, end:]
+        if not changed:
+            break
+
+    result = torch.empty(rows, cols, dtype=torch.int8)
+    result[:, order] = codes.to(torch.int8)
+    return Q4Matrix(result, scales, group)
+
+
+def _fit_scales(
+    w: torch.Tensor,
+    h: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    group_of: torch.Tensor,
+) -> torch.Tensor:
+    """The least-squares scales of every row for fixed codes, where they help."""
+    rows, groups = scales.shape
+    # q = sum over groups g of s_g c_g, so the best s solves A s = b with
+    # A[g, k] = c_g H c_k^T and b[g] = c_g H w^T.
+    a = torch.empty(rows, groups, groups, dtype=torch.float64)
+    b = torch.empty(rows, groups, dtype=torch.float64)
+    for g in range(groups):
+        columns = group_of == g
+        product = codes[:, columns] @ h[columns]
+        b[:, g] = (product * w).sum(dim=1)
+        a[:, g] = torch.zeros(rows, groups, dtype=torch.float64).index_add_(
+            1, group_of, product * codes
+        )
+    # A group without any code has no say; its scale stays.
+    empty = a.diagonal(dim1=1, dim2=2) == 0
+    a.diagonal(dim1=1, dim2=2).masked_fill_(empty, 1.0)
+    fitted = torch.linalg.solve(a, b.unsqueeze(-1)).squeeze(-1).to(torch.float16)
+    usable = torch.isfinite(fitted) & (fitted > 0) & ~empty
+    fitted = torch.where(usable, fitted, scales)
+
+    def error(candidate: torch.Tensor) -> torch.Tensor:
+        delta = w - codes * candidate.double()[:, group_of]
+        return ((delta @ h) * delta).sum(dim=1)
+
+    better = error(fitted) < error(scales)
+    return torch.where(better.unsqueeze(-1), fitted, scales)
+
+
 def pack_int4(codes: torch.Tensor) -> torch.Tensor:
     """Pack int8 codes ``[rows, cols]`` into uint8 ``[rows, cols / 2]``.
 
@@ -496,6 +596,7 @@ def quantize_model(
 
     def quantize(name: str, weight: torch.Tensor, hessian: torch.Tensor) -> None:
         matrix = quantize_gptq(weight, hessian, group, percdamp)
+        matrix = refine(weight, hessian, matrix, percdamp)
         pair = (
             output_rms(weight, matrix, hessian),
             output_rms(weight, quantize_rtn(weight, group), hessian),
