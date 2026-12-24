@@ -102,18 +102,27 @@ struct InputBuffer {
   std::vector<float> scales;
 };
 
-/// Prepares the rows of `x [n, cols]` once for every matrix they are multiplied
-/// with. The result is valid until the next call with the same buffer.
+/// The input `x [n, cols]` of one or more matrices, with room in `buffer` for the
+/// form that the format needs. Before it is used, every row has to go through
+/// PrepareRow or PrepareNormalizedRow, in any order and on any thread. Valid
+/// until the next call with the same buffer.
+LinearInput ReserveInput(LoadOptions::Quant quant, const float* x, int n, int cols,
+                         InputBuffer& buffer);
+
+/// Fills the buffer for one row of `x`. Only Int8Dot has something to do.
+void PrepareRow(const KernelTable& kernels, LoadOptions::Quant quant, const float* x, int row,
+                int cols, InputBuffer& buffer);
+
+/// RMSNorm with weight `norm` of one row of `x`, then PrepareRow of the result.
+/// For Int8Dot both happen in one kernel call when the backend has it, and `xn`
+/// is left untouched; otherwise the row of `xn` gets the normalized values.
+void PrepareNormalizedRow(const KernelTable& kernels, LoadOptions::Quant quant, const float* x,
+                          const float* norm, float eps, int row, int cols, float* xn,
+                          InputBuffer& buffer);
+
+/// ReserveInput and PrepareRow for all rows, on the calling thread.
 LinearInput PrepareInput(const KernelTable& kernels, LoadOptions::Quant quant, const float* x,
                          int n, int cols, InputBuffer& buffer);
-
-/// RMSNorm with weight `norm` over the rows of `x [n, cols]`, followed by
-/// PrepareInput. For Int8Dot both happen in one kernel call when the backend has
-/// it, and `xn [n, cols]` is left untouched; otherwise `xn` gets the normalized
-/// rows.
-LinearInput PrepareNormalizedInput(const KernelTable& kernels, LoadOptions::Quant quant,
-                                   const float* x, const float* norm, float eps, int n, int cols,
-                                   float* xn, InputBuffer& buffer);
 
 /// y[n, rows] = x[n, cols] * W^T + bias, with the kernel for one row or several.
 void Multiply(const KernelTable& kernels, const Linear& w, const LinearInput& input,
