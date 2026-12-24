@@ -15,6 +15,7 @@
 #include <uinfer/safetensors.h>
 
 #include "../../src/model/qwen2_internal.h"
+#include "../../src/model/weight_format.h"
 #include "cli.h"
 
 namespace uinfer::cli {
@@ -70,14 +71,9 @@ int RunDumpLogits(std::span<const std::string> arguments) {
 
   // The internal forward state is the same path Qwen2Model::forward runs and
   // exposes the residual stream, which the public forward() does not.
-  ModelConfig config = ModelConfig::from_json(options.model / "config.json");
-  Weights weights;
-  {
-    SafetensorsFile file = SafetensorsFile::open(options.model / "model.safetensors");
-    weights = Weights::from_safetensors(file, config, options.quant == LoadOptions::Quant::Int8);
-  }
-  std::shared_ptr<detail::ForwardState> state =
-      detail::BuildForwardState(std::move(weights), ToLoadOptions(options));
+  std::shared_ptr<detail::ForwardState> state = detail::BuildForwardState(
+      detail::LoadWeights(options.model, options.quant), ToLoadOptions(options));
+  const ModelConfig& config = detail::ForwardStateConfig(*state);
 
   const int n = static_cast<int>(ids.size());
   const int vocab = config.vocab;
