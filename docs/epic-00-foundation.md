@@ -161,7 +161,7 @@ calls a script under `scripts/ci/` that can also be run by hand:
 | `tsan` | `ubuntu-24.04-arm` | `scripts/ci/tsan.sh`: the `linux-tsan` preset end to end; `macos-sanitizers.yml` runs the `tsan` preset on `macos-latest` every night (optional) |
 | `avx2-x86_64` | `ubuntu-latest` | `scripts/ci/avx2-x86_64-linux.sh`: the `linux-x64` preset, natively. On a Mac, `scripts/ci/avx2-x86_64.sh` tests the same backend with the `x86_64-rosetta` preset; the test binaries run under Rosetta 2 (ctest itself is a native arm64 binary, so it is not prefixed with `arch -x86_64`) |
 | `linux-arm64` | `ubuntu-24.04-arm` | `scripts/ci/linux-arm64.sh`: the `linux-arm64` preset, natively. On a Mac the same script builds and tests in an arm64 Ubuntu 24.04 container built from `scripts/ci/Dockerfile.linux-arm64`, with a mounted dependency cache and no root-owned files left behind |
-| `python` | `macos-latest` | `scripts/ci/python.sh`: `uv sync --project python --frozen` then `pytest python/tests -q` (no model downloads) |
+| `python` | `ubuntu-latest` | `scripts/ci/python.sh`: `uv sync --project python --frozen` then `pytest python/tests -q` (no model downloads) |
 | `lint` | `ubuntu-latest` | `scripts/ci/lint.sh`: clang-format 23.1.3 from the locked dev group on every tracked C/C++ file, `gen_thresholds.py --check`, `check_no_foreign_kernels.sh --source-only` |
 | `required` | `ubuntu-latest` | fails unless all seven jobs above succeeded, so a skipped or cancelled job cannot pass for a green one |
 
