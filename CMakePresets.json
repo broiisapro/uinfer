@@ -96,7 +96,8 @@
       "name": "linux-tsan",
       "displayName": "Linux ThreadSanitizer",
       "description": "Linux-only: ThreadSanitizer, non-recovering",
-      "inherits": [ "linux-base", "tsan-flags" ]
+      "inherits": [ "linux-base", "tsan-flags" ],
+      "cacheVariables": { "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread -shared-libsan" }
     },
     {
       "name": "x86_64-rosetta",
