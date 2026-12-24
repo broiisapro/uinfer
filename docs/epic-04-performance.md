@@ -22,6 +22,7 @@ the kernels' own format). It also adds the measurements that show how close deco
 | #114 | Every format name on the command line, `.uinfer` files as `--model`, `uinfer convert`, `load_ms` in `uinfer bench` |
 | #116 | int8 weights with one scale per 32, 64 or 128 columns |
 | #117, #132 | Scalar reference for the ten kernel entries, and the shared tests for every backend |
+| #118 | NEON int8 dot product, grouped int8, bf16 and fused norm kernels |
 | #122 | Memory bandwidth test and one microbenchmark row per kernel entry |
 | #123 | AVX2 versions of the ten kernel entries |
 | #125 | Reader and writer for `.uinfer` files |
@@ -40,7 +41,7 @@ The entries start as null, and a caller that needs a missing one gets an error i
 |---|---|---|
 | `gemv_q8_dot`, `gemm_q8_dot` | int8, one scale per row | int8 |
 | `gemv_q8g`, `gemm_q8g` | int8, one scale per group | f32 |
-| `gemv_bf16`, `gemm_bf16` | bf16 | f32, or rounded to bf16 |
+| `gemv_bf16`, `gemm_bf16` | bf16 | f32, or rounded to bf16 for BFDOT and BFMMLA |
 | `gemv_q4`, `gemm_q4` | int4, one f16 scale per group | f32 |
 | `quantize_act_q8` | none | f32 to int8, one scale per vector |
 | `rmsnorm_quant_q8` | norm weights | RMSNorm and `quantize_act_q8` in one step |
@@ -58,6 +59,9 @@ are never stored.
 
 On AVX2, `_mm256_maddubs_epi16` needs one unsigned side and saturates at 16 bits. The kernel moves the sign
 of the weight to the activation and widens every pair sum to int32 at once, so nothing saturates (#123).
+
+On NEON the kernel uses SMMLA, SDOT or plain Armv8.0 code, chosen by a CPU check at run time. All three give
+the same integer sum (#118).
 
 ### Grouped int8 (#116)
 
@@ -147,6 +151,9 @@ low, which would make the share look better than it is.
 
 ## Decisions
 
+- **On Apple CPUs, bf16 prompts are widened to f32** and go through the tiled f32 kernel, although the CPU has
+  BFMMLA. Widening is exact, and it was faster on the M5 it was tried on. Other ARM CPUs use BFMMLA where
+  they have it (#118).
 - **The number of threads never changes a result.** Integer sums are exact, and every f32 output is one fixed
   chain of additions, so tiles, blocks and chunks can be cut anywhere. This is stricter than speed needs, but
   a wrong result can then always be reproduced.
@@ -173,8 +180,6 @@ low, which would make the share look better than it is.
 
 <!--
 To add, once each is on main (nothing below is described above as if it existed):
-- #118 NEON int8 dot (SMMLA, SDOT, plain), grouped int8, bf16 (BFDOT, BFMMLA, widening), fused norm.
-  Decision: on Apple CPUs bf16 prompts are widened to f32, because that was faster than BFMMLA there.
 - Every format through the model, fused projections (joined q/k/v and gate/up).
 - NEON int8 decoding with integer digits; minimum of 131072 weights per chunk; packing once per block under the dynamic queue.
 - #120 experimental SME backend, or a note that it was dropped.
