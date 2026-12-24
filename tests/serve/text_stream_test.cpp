@@ -68,7 +68,8 @@ TEST(TextStream, TextThatOnlyLooksLikeAStopIsSentLater) {
 TEST(TextStream, TheFirstOfSeveralStopsCounts) {
   EXPECT_EQ(RunBytes("abcd", {"xyz", "cd", "bc"}).pieces,
             (std::vector<std::string>{"a", "", "", "", ""}));
-  EXPECT_EQ(RunBytes("a\u00e9b", {"\u00e9"}).pieces, (std::vector<std::string>{"a", "", "", "", ""}));
+  EXPECT_EQ(RunBytes("a\u00e9b", {"\u00e9"}).pieces,
+            (std::vector<std::string>{"a", "", "", "", ""}));
 }
 
 TEST(TextStream, AnIdWithoutTextIsAnError) {

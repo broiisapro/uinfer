@@ -245,6 +245,38 @@ TEST(ChatServer, StopTextEndsBothKindsOfAnswer) {
   EXPECT_TRUE(server.all_blocks_free());
 }
 
+TEST(ChatServer, TextHeldBackForAStopIsSentAtTheEnd) {
+  const TestServer server;
+  const std::string full = AnswerAlone(server.tokenizer, "Count", 40).text;
+  for (const bool stream : {false, true}) {
+    json body = ChatBody("Count", 40, stream);
+    body["stop"] = full.substr(full.size() - 3) + "never in there";
+    const Reply reply = Send(server, body);
+    EXPECT_EQ(reply.text, full);
+    EXPECT_EQ(reply.finish_reason, "length");
+    EXPECT_EQ(reply.completion_tokens, 40);
+  }
+}
+
+TEST(ChatServer, AStopTokenEndsTheAnswer) {
+  const TestServer server;
+  uinfer::SamplerConfig sampler = {.temperature = 2.0f, .top_p = 1.0f, .seed = 0};
+  Answer alone;
+  do {
+    ++sampler.seed;
+    alone = AnswerAlone(server.tokenizer, "Hi", 200, sampler);
+  } while (alone.completion_tokens == 200 && sampler.seed < 100);
+  ASSERT_LT(alone.completion_tokens, 200) << "no seed samples a stop token";
+  for (const bool stream : {false, true}) {
+    json body = ChatBody("Hi", 200, stream);
+    body.update({{"temperature", 2}, {"seed", sampler.seed}});
+    const Reply reply = Send(server, body);
+    EXPECT_EQ(reply.text, alone.text);
+    EXPECT_EQ(reply.finish_reason, "stop");
+    EXPECT_EQ(reply.completion_tokens, alone.completion_tokens);
+  }
+}
+
 TEST(ChatServer, EightClientsGetTheAnswersTheyGetAlone) {
   constexpr int kClients = 8;
   uinfer::ServeOptions options;
