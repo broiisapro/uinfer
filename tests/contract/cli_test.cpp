@@ -9,6 +9,7 @@
 #include <fstream>
 #include <memory>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -711,6 +712,40 @@ TEST(Cli, BenchReportsLoadTime) {
       << ReadAll(dir.path() / "err");
   const nlohmann::json record = nlohmann::json::parse(ReadAll(dir.path() / "out"));
   EXPECT_GT(record.at("load_ms").get<double>(), 0.0);
+}
+
+TEST(Cli, ConvertWritesEveryFormatItsHelpOffers) {
+  const TempDir dir;
+  ASSERT_EQ(RunWithOutput("convert --help", dir.path() / "out", dir.path() / "err"), 0);
+  const std::string help = ReadAll(dir.path() / "out");
+  const std::string option = "--quant Q  ";  // Not the usage line.
+  const size_t begin = help.find(option);
+  ASSERT_NE(begin, std::string::npos) << help;
+  const size_t start = begin + option.size();
+  std::istringstream line(help.substr(start, help.find('\n', start) - start));
+  std::set<std::string> offered;
+  for (std::string format; line >> format;) {
+    format.erase(std::remove(format.begin(), format.end(), ','), format.end());
+    offered.insert(format);
+  }
+  EXPECT_EQ(offered, (std::set<std::string>{"f32", "int8", "int8-dot", "int8-g32", "int8-g64",
+                                            "int8-g128", "bf16", "int4-rtn"}));
+
+  for (const std::string& format : offered) {
+    const std::filesystem::path out = dir.path() / (format + ".uinfer");
+    const int code = RunWithOutput("convert --model " + TinyFixtureDir().string() + " --quant " +
+                                       format + " --out " + out.string(),
+                                   dir.path() / "out", dir.path() / "err");
+    if (format == "int8-g128" || format == "int4-rtn") {
+      // Only this model, with its 64 columns, is too narrow for them.
+      EXPECT_EQ(code, 1);
+      EXPECT_NE(ReadAll(dir.path() / "err").find("cannot cut into groups of 128"),
+                std::string::npos);
+    } else {
+      EXPECT_EQ(code, 0) << ReadAll(dir.path() / "err");
+      EXPECT_EQ(ReadAll(out).substr(0, 4), "UINF");
+    }
+  }
 }
 
 TEST(Cli, ConvertWritesAFileOrSaysWhyNot) {
