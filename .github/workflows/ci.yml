@@ -1,24 +1,24 @@
 name: ci
 
-# Each pull request is built and tested once, when it is marked ready for
-# review. Pushing to a pull request does not start another run. After a fix,
-# push the new commit and explicitly request a fresh run:
+# Runs on GitHub's hosted runners for every pull request that is not a draft
+# (when it is opened, pushed to, reopened or marked ready), for every push to
+# `main`, and by hand (Actions > ci > Run workflow).
 #
-#   gh pr ready <N> --undo && gh pr ready <N>
+# A new push cancels the previous run of the same pull request. Runs on `main`
+# each get their own concurrency group, so they are never cancelled.
 #
-# A push after a green run therefore leaves the new head without checks and
-# the pull request cannot merge until the next ready cycle has passed.
-#
-# To run the full suite on a branch on demand, including `main`, use
-# `workflow_dispatch` (Actions > ci > Run workflow).
+# `required` is the one check that sums up the others: it is green only when
+# all of them succeeded.
 on:
   pull_request:
-    types: [ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -26,166 +26,162 @@ permissions:
 jobs:
   build-test:
     name: build-test
-    runs-on: [self-hosted, macOS, ARM64]
+    if: github.event.pull_request.draft != true
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Configure runner environment
-        run: |
-          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          {
-            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
-            echo "CCACHE_DIR=$HOME/.cache/uinfer-ccache/${{ runner.name }}"
-            echo "TMPDIR=${{ runner.temp }}"
-          } >> "$GITHUB_ENV"
+        with:
+          persist-credentials: false
+      - name: Set up the build
+        uses: ./.github/actions/native-setup
+        with:
+          cache-name: build-test
       - name: Build and test (release)
         run: bash scripts/ci/build-test.sh
       - name: Show ccache statistics
         if: always()
-        run: |
-          if command -v ccache >/dev/null 2>&1; then
-            ccache -s
-          else
-            echo "ccache is not installed"
-          fi
+        run: ccache -s
 
   sanitizers:
     name: sanitizers
-    runs-on: [self-hosted, macOS, ARM64]
+    if: github.event.pull_request.draft != true
+    runs-on: macos-latest
     timeout-minutes: 120
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Configure runner environment
-        run: |
-          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          {
-            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
-            echo "CCACHE_DIR=$HOME/.cache/uinfer-ccache/${{ runner.name }}"
-            echo "TMPDIR=${{ runner.temp }}"
-          } >> "$GITHUB_ENV"
+        with:
+          persist-credentials: false
+      - name: Set up the build
+        uses: ./.github/actions/native-setup
+        with:
+          cache-name: sanitizers
       - name: Build and test (ASan + UBSan)
         run: bash scripts/ci/sanitizers.sh
       - name: Show ccache statistics
         if: always()
-        run: |
-          if command -v ccache >/dev/null 2>&1; then
-            ccache -s
-          else
-            echo "ccache is not installed"
-          fi
+        run: ccache -s
 
   tsan:
     name: tsan
-    runs-on: [self-hosted, macOS, ARM64]
+    if: github.event.pull_request.draft != true
+    runs-on: macos-latest
     timeout-minutes: 120
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Configure runner environment
-        run: |
-          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          {
-            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
-            echo "CCACHE_DIR=$HOME/.cache/uinfer-ccache/${{ runner.name }}"
-            echo "TMPDIR=${{ runner.temp }}"
-          } >> "$GITHUB_ENV"
+        with:
+          persist-credentials: false
+      - name: Set up the build
+        uses: ./.github/actions/native-setup
+        with:
+          cache-name: tsan
       - name: Build and test (ThreadSanitizer)
         run: bash scripts/ci/tsan.sh
       - name: Show ccache statistics
         if: always()
-        run: |
-          if command -v ccache >/dev/null 2>&1; then
-            ccache -s
-          else
-            echo "ccache is not installed"
-          fi
+        run: ccache -s
 
   avx2-x86_64:
     name: avx2-x86_64
-    runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 90
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Configure runner environment
-        run: |
-          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          {
-            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
-            echo "CCACHE_DIR=$HOME/.cache/uinfer-ccache/${{ runner.name }}"
-            echo "TMPDIR=${{ runner.temp }}"
-          } >> "$GITHUB_ENV"
-      - name: Cross-build and test x86_64 under Rosetta
-        run: bash scripts/ci/avx2-x86_64.sh
+        with:
+          persist-credentials: false
+      - name: Set up the build
+        uses: ./.github/actions/native-setup
+        with:
+          cache-name: avx2-x86_64
+      - name: Build and test (x86_64 with AVX2)
+        run: bash scripts/ci/avx2-x86_64-linux.sh
       - name: Show ccache statistics
         if: always()
-        run: |
-          if command -v ccache >/dev/null 2>&1; then
-            ccache -s
-          else
-            echo "ccache is not installed"
-          fi
+        run: ccache -s
 
   linux-arm64:
     name: linux-arm64
-    runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 90
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Configure runner environment
-        run: |
-          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          {
-            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
-            echo "UINFER_CCACHE_DIR=$HOME/.cache/uinfer-ccache/${{ runner.name }}"
-            echo "TMPDIR=${{ runner.temp }}"
-          } >> "$GITHUB_ENV"
-      - name: Build and test in arm64 Ubuntu 24.04
+        with:
+          persist-credentials: false
+      - name: Set up the build
+        uses: ./.github/actions/native-setup
+        with:
+          cache-name: linux-arm64
+      - name: Build and test (Linux arm64)
         run: bash scripts/ci/linux-arm64.sh
+      - name: Show ccache statistics
+        if: always()
+        run: ccache -s
 
   python:
     name: python
-    runs-on: [self-hosted, macOS, ARM64]
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install uv
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "0.13.1"
           enable-cache: false
-      - name: Configure runner environment
-        run: |
-          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          {
-            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
-            echo "TMPDIR=${{ runner.temp }}"
-          } >> "$GITHUB_ENV"
       - name: Sync and run pytest
         run: bash scripts/ci/python.sh
 
   lint:
     name: lint
-    runs-on: [self-hosted, macOS, ARM64]
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install uv
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "0.13.1"
           enable-cache: false
-      - name: Configure runner environment
-        run: |
-          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          {
-            echo "UINFER_FETCHCONTENT_DIR=$HOME/.cache/uinfer-fetchcontent/${{ runner.name }}"
-            echo "TMPDIR=${{ runner.temp }}"
-          } >> "$GITHUB_ENV"
       - name: Run lint checks
         run: bash scripts/ci/lint.sh
+
+  # always() is essential: without it a failed job would leave this one skipped,
+  # and GitHub counts a skipped required check as passed.
+  required:
+    name: required
+    if: always() && github.event.pull_request.draft != true
+    needs:
+      - build-test
+      - sanitizers
+      - tsan
+      - avx2-x86_64
+      - linux-arm64
+      - python
+      - lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require success from every job
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<<"$NEEDS" >/dev/null || {
+            echo "::error::at least one job did not succeed"
+            exit 1
+          }
