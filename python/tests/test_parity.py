@@ -19,6 +19,13 @@ import numpy as np
 import pytest
 
 from uinfer_validate import parity
+from uinfer_validate.thresholds import (
+    BF16_MAX_ABS,
+    BF16_TOP1_PCT,
+    GPTQ_INT4_PPL_RATIO,
+    INT8DOT_PPL_RATIO,
+    METAL_MAX_ABS,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = REPO_ROOT / "tests" / "fixtures" / "qwen-parity"
@@ -294,3 +301,231 @@ def test_parse_ppl_output_accepts_json_and_text():
     assert parsed == {"ppl": 2.5, "n_scored": 20, "top1_vs_f32": None}
     with pytest.raises(parity.EngineError):
         parity.parse_ppl_output("nothing useful")
+
+
+# A second stand-in in front of the shared one: it gives the int8-dot perplexity
+# a chosen ratio and edits the dumped logits, both set from the environment.
+EDITING_ENGINE = '''
+import json, os, subprocess, sys
+
+import numpy as np
+
+arguments = sys.argv[1:]
+options = dict(zip(arguments[1:], arguments[2:]))
+quant = options.get("--quant")
+if quant == "int8-dot" and arguments[0] == "ppl":
+    ratio = os.environ.get("EDIT_DOT_RATIO", "1.01")
+    if ratio == "error":
+        sys.exit("int8-dot is not available")
+    record = json.load(open(PPL_PATH))
+    ppl = float(record["value"]) * float(ratio)
+    print(json.dumps({"ppl": ppl, "n_scored": record["n_scored"]}))
+    sys.exit(0)
+if quant in ("int4", "int4-rtn") and arguments[0] == "ppl":
+    # Like the engine: GPTQ weights come from a file, plain rounding from the folder.
+    if options["--model"].endswith(".uinfer") != (quant == "int4"):
+        sys.exit("wrong model for " + quant)
+    ratio = os.environ.get("EDIT_GPTQ_RATIO" if quant == "int4" else "EDIT_RTN_RATIO")
+    if ratio == "error":
+        sys.exit(quant + " is not available")
+    record = json.load(open(PPL_PATH))
+    ppl = float(record["value"]) * float(ratio or (1.05 if quant == "int4" else 1.2))
+    print(json.dumps({"ppl": ppl, "n_scored": record["n_scored"]}))
+    sys.exit(0)
+code = subprocess.run([sys.executable, FAKE, *arguments]).returncode
+edit = os.environ.get("EDIT_LOGITS", "")
+if code == 0 and arguments[0] == "dump-logits" and edit:
+    quant_wanted, _, change = edit.partition(":")
+    if quant == quant_wanted:
+        logits = np.load(options["--out"])
+        if change == "nan":
+            # At the top-1 position, so the top-1 agreement stays perfect.
+            logits[0, logits[0].argmax()] = np.nan
+        else:
+            logits = logits + np.float32(float(change))
+        np.save(options["--out"], logits)
+sys.exit(code)
+'''
+
+
+@pytest.fixture()
+def editing(workspace):
+    script = workspace.root / "editing_engine.py"
+    script.write_text(
+        f"FAKE = {str(FAKE)!r}\nPPL_PATH = {str(FIXTURES / 'hf_ppl.json')!r}\n{EDITING_ENGINE}",
+        encoding="utf-8",
+    )
+    workspace.engine.write_text(
+        f"#!/bin/sh\nexec {sys.executable!r} {str(script)!r} \"$@\"\n", encoding="utf-8"
+    )
+    return workspace
+
+
+def test_int8dot_and_bf16_pass(editing, capsys):
+    assert run_parity(editing, checks="int8-dot,bf16") == 0
+    output = capsys.readouterr().out
+    assert re.search(
+        r"^INT8DOT PASS ratio=1\.0100 ppl_f32=20\.2867 ppl_int8dot=20\.4896$", output, re.M
+    )
+    assert re.search(r"^BF16 PASS max_abs_diff=0 top1=100\.00% backend=ref$", output, re.M)
+    assert "PARITY" not in output
+
+
+@pytest.mark.parametrize(
+    ("ratio", "status"),
+    [(INT8DOT_PPL_RATIO - 0.0005, "PASS"), (INT8DOT_PPL_RATIO + 0.0005, "FAIL"), ("nan", "FAIL")],
+)
+def test_int8dot_ratio_limit(editing, capsys, monkeypatch, ratio, status):
+    monkeypatch.setenv("EDIT_DOT_RATIO", str(ratio))
+    assert run_parity(editing, checks="int8-dot") == (0 if status == "PASS" else 1)
+    assert re.search(rf"^INT8DOT {status} ratio=", capsys.readouterr().out, re.M)
+
+
+def test_int8dot_engine_error_fails(editing, capsys, monkeypatch):
+    monkeypatch.setenv("EDIT_DOT_RATIO", "error")
+    assert run_parity(editing, checks="int8-dot") == 1
+    assert re.search(
+        r"^INT8DOT FAIL ratio=<error> ppl_f32=20\.2867 ppl_int8dot=<error> engine \(exit 1: ",
+        capsys.readouterr().out,
+        re.M,
+    )
+
+
+def test_int8dot_evaluation_edges():
+    ok, lines = parity.evaluate_int8dot(1.0, INT8DOT_PPL_RATIO)
+    assert ok and lines[0].startswith("INT8DOT PASS ratio=")
+    for ppl_f32, ppl_dot in (
+        (1.0, INT8DOT_PPL_RATIO + 1e-9),
+        (0.0, 1.0),
+        (float("inf"), 20.0),
+        (float("nan"), 20.0),
+        (20.0, float("nan")),
+        (20.0, 0.0),
+    ):
+        ok, lines = parity.evaluate_int8dot(ppl_f32, ppl_dot)
+        assert not ok and lines[0].startswith("INT8DOT FAIL ratio="), (ppl_f32, ppl_dot)
+
+
+@pytest.mark.parametrize(
+    ("change", "status"),
+    [(str(BF16_MAX_ABS * 0.99), "PASS"), (str(BF16_MAX_ABS * 1.01), "FAIL"), ("nan", "FAIL")],
+)
+def test_bf16_logit_limit(editing, capsys, monkeypatch, change, status):
+    monkeypatch.setenv("EDIT_LOGITS", f"bf16:{change}")
+    assert run_parity(editing, checks="bf16") == (0 if status == "PASS" else 1)
+    assert re.search(
+        rf"^BF16 {status} max_abs_diff=\S+ top1=100\.00% backend=ref$",
+        capsys.readouterr().out,
+        re.M,
+    )
+
+
+def test_bf16_top1_limit():
+    report = {"max_abs_diff": 0.0, "mean_abs_diff": 0.0, "top1_pct": BF16_TOP1_PCT, "kl": 0.0}
+    ok, lines = parity.evaluate_bf16("ref", report)
+    assert ok and lines == [f"BF16 PASS max_abs_diff=0 top1={BF16_TOP1_PCT:.2f}% backend=ref"]
+    for top1 in (BF16_TOP1_PCT - 0.01, float("nan")):
+        ok, lines = parity.evaluate_bf16("ref", {**report, "top1_pct": top1})
+        assert not ok and lines[0].startswith("BF16 FAIL max_abs_diff=0 top1=")
+
+
+def test_bf16_skips_backends_without_it(editing, capsys):
+    assert run_parity(editing, checks="bf16", backends="accelerate,metal,neon") == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "BF16 PASS max_abs_diff=0 top1=100.00% backend=neon"
+    ]
+    for check, label in (("bf16", "BF16"), ("int8-dot", "INT8DOT")):
+        assert run_parity(editing, checks=check, backends="accelerate,metal") == 1
+        assert capsys.readouterr().out.startswith(f"{label} FAIL no ")
+
+
+def test_bf16_missing_golden_fails(editing, capsys):
+    next(editing.goldens.glob("*/prose.npy")).unlink()
+    assert run_parity(editing, checks="bf16") == 1
+    assert re.search(r"^BF16 FAIL backend=ref error=", capsys.readouterr().out, re.M)
+
+
+def test_bf16_without_goldens_fails(editing, capsys):
+    shutil.rmtree(editing.goldens)
+    assert run_parity(editing, checks="bf16") == 1
+    assert "golden logits not found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("change", "status"),
+    [(str(METAL_MAX_ABS * 0.99), "PASS"), (str(METAL_MAX_ABS * 1.01), "FAIL"), ("nan", "FAIL")],
+)
+def test_metal_uses_its_own_limit(editing, capsys, monkeypatch, change, status):
+    monkeypatch.setenv("EDIT_LOGITS", f"f32:{change}")
+    assert run_parity(editing, checks="logits", backends="metal") == (0 if status == "PASS" else 1)
+    assert re.search(
+        rf"^PARITY {status} backend=metal dtype=f32 max_abs_diff=", capsys.readouterr().out, re.M
+    )
+
+
+def test_other_backends_keep_the_f32_limit(editing, capsys, monkeypatch):
+    monkeypatch.setenv("EDIT_LOGITS", f"f32:{METAL_MAX_ABS * 0.99}")
+    assert run_parity(editing, checks="logits", backends="neon") == 1
+    assert "PARITY FAIL backend=neon" in capsys.readouterr().out
+
+
+def test_nan_logits_fail_f32_parity(editing, capsys, monkeypatch):
+    monkeypatch.setenv("EDIT_LOGITS", "f32:nan")
+    assert run_parity(editing, checks="logits") == 1
+    assert re.search(
+        r"^PARITY FAIL backend=ref dtype=f32 max_abs_diff=nan ", capsys.readouterr().out, re.M
+    )
+
+
+def test_int4_passes(editing, capsys):
+    (editing.model / "model-int4.uinfer").write_text("stub", encoding="utf-8")
+    assert run_parity(editing, checks="int4", backends="accelerate,metal,ref") == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "INT4 PASS gptq_ratio=1.0500 gptq_ppl=21.3011 rtn_ppl=24.3441"
+    ]
+
+
+def test_int4_reads_the_given_file(editing, capsys, tmp_path):
+    other = tmp_path / "other.uinfer"
+    assert run_parity(editing, checks="int4", extra=("--int4-model", str(other))) == 1
+    output = capsys.readouterr().out
+    assert output.startswith(f"INT4 FAIL no int4 model at {other}")
+    assert "uinfer-gptq" in output
+    other.write_text("stub", encoding="utf-8")
+    assert run_parity(editing, checks="int4", extra=("--int4-model", str(other))) == 0
+
+
+@pytest.mark.parametrize(
+    ("gptq", "rtn", "status"),
+    [
+        (GPTQ_INT4_PPL_RATIO - 0.0005, 1.2, "PASS"),
+        (GPTQ_INT4_PPL_RATIO + 0.0005, 1.2, "FAIL"),
+        (1.05, 1.0501, "PASS"),
+        (1.05, 1.05, "FAIL"),
+        (1.05, 1.04, "FAIL"),
+        ("nan", 1.2, "FAIL"),
+        (1.05, "nan", "FAIL"),
+        (1.05, "inf", "FAIL"),
+    ],
+)
+def test_int4_limits(editing, capsys, monkeypatch, gptq, rtn, status):
+    (editing.model / "model-int4.uinfer").write_text("stub", encoding="utf-8")
+    monkeypatch.setenv("EDIT_GPTQ_RATIO", str(gptq))
+    monkeypatch.setenv("EDIT_RTN_RATIO", str(rtn))
+    assert run_parity(editing, checks="int4") == (0 if status == "PASS" else 1)
+    assert re.search(
+        rf"^INT4 {status} gptq_ratio=\S+ gptq_ppl=\S+ rtn_ppl=\S+$", capsys.readouterr().out, re.M
+    )
+
+
+@pytest.mark.parametrize("variable", ["EDIT_GPTQ_RATIO", "EDIT_RTN_RATIO"])
+def test_int4_engine_error_fails(editing, capsys, monkeypatch, variable):
+    (editing.model / "model-int4.uinfer").write_text("stub", encoding="utf-8")
+    monkeypatch.setenv(variable, "error")
+    assert run_parity(editing, checks="int4") == 1
+    assert re.search(r"^INT4 FAIL .*engine \(exit 1: ", capsys.readouterr().out, re.M)
+
+
+def test_int4_needs_a_backend_that_has_it(editing, capsys):
+    assert run_parity(editing, checks="int4", backends="accelerate,metal") == 1
+    assert capsys.readouterr().out.startswith("INT4 FAIL no ")
