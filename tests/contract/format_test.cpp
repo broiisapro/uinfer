@@ -128,3 +128,33 @@ TEST(Contract, UinferInt4FileWithInt4Embedding) {
   EXPECT_EQ(read.q4_embed.scale_f16, weights.q4_embed.scale_f16);
   EXPECT_EQ(read.layers.at(0).q4_down.q, weights.layers[0].q4_down.q);
 }
+
+TEST(Contract, UinferInt4FileWithInt8Embedding) {
+  const TempFile file;
+  uinfer::Weights weights = Int4Linears();
+  weights.q_embed = uinfer::quantize_rows_q8(Ramp(kVocab, 64).data(), kVocab, 64);
+  uinfer::write_uinfer(file.path, weights, Quant::Int4);
+
+  const nlohmann::json entry = EmbeddingEntry(file.path);
+  EXPECT_EQ(entry.at("kind"), "q8_row");
+  EXPECT_EQ(entry.at("group"), 0);
+
+  const uinfer::Weights read = uinfer::read_uinfer(file.path);
+  EXPECT_EQ(read.quant, Quant::Int4);
+  EXPECT_FALSE(read.is_q8);
+  EXPECT_TRUE(read.q4_embed.q.empty());
+  EXPECT_EQ(read.q_embed.q, weights.q_embed.q);
+  EXPECT_EQ(read.q_embed.scale, weights.q_embed.scale);
+  EXPECT_EQ(read.q_embed.group, 0);
+  EXPECT_EQ(read.layers.at(0).q4_down.q, weights.layers[0].q4_down.q);
+}
+
+TEST(Contract, UinferInt4FileNeedsExactlyOneEmbedding) {
+  const TempFile file;
+  uinfer::Weights weights = Int4Linears();
+  EXPECT_THROW(uinfer::write_uinfer(file.path, weights, Quant::Int4), uinfer::Error);
+  weights.q_embed = uinfer::quantize_rows_q8(Ramp(kVocab, 64).data(), kVocab, 64);
+  weights.q4_embed = uinfer::quantize_rows_q4_rtn(Ramp(kVocab, 64).data(), kVocab, 64, kGroup);
+  EXPECT_THROW(uinfer::write_uinfer(file.path, weights, Quant::Int4), uinfer::Error);
+  EXPECT_FALSE(std::filesystem::exists(file.path));
+}
