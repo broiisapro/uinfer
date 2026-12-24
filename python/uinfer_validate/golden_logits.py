@@ -27,7 +27,8 @@ Outputs:
 - ``tests/fixtures/qwen-parity/goldens_summary.json`` (committed): per prompt
   the ids, the 32-token greedy continuation, the HF top-2 logit margin at each
   greedy step, the top-5 ids/logits at every position, and the sha256 of each
-  ``.npy``, plus the model revision and exact library versions.
+  ``.npy``, plus the model revision and exact library versions. This file is of
+  Qwen2.5-0.5B; the summary of any other model stays next to its goldens.
 
 ``--check`` recomputes everything and compares with the committed summary
 without writing any file; it exits 1 on any drift. Peak RSS and wall time are
@@ -160,6 +161,15 @@ def load_prompts(model_dir: Path) -> list[dict]:
 
 def goldens_dir(model_dir: Path, config_sha256: str) -> Path:
     return model_dir.parent / "goldens" / f"{model_dir.name}@{config_sha256}"
+
+
+def summary_path(repo: str, dest: Path) -> Path:
+    """Where a model's summary lives: committed for one model, else with its goldens."""
+    if SUMMARY_PATH.is_file():
+        committed = json.loads(SUMMARY_PATH.read_text(encoding="utf-8"))
+        if committed["model"]["repo"] != repo:
+            return dest / SUMMARY_PATH.name
+    return SUMMARY_PATH
 
 
 def peak_rss_bytes() -> int:
@@ -307,6 +317,23 @@ def compare_summary(committed: dict, fresh: dict) -> list[str]:
     return differences
 
 
+def keep_hidden_records(committed: dict, fresh: dict) -> None:
+    """Carry the committed hidden-state records over to a run without ``--hidden``.
+
+    Only for prompts whose logits came out the same from the same weights.
+    """
+    if committed["model"]["weights_sha256"] != fresh["model"]["weights_sha256"]:
+        return
+    known = {prompt["name"]: prompt for prompt in committed["prompts"]}
+    for prompt in fresh["prompts"]:
+        old = known.get(prompt["name"], {})
+        if "hidden" in old and "hidden" not in prompt and old["logits"] == prompt["logits"]:
+            # In the committed order, so that nothing in the file moves.
+            merged = {key: prompt.get(key, value) for key, value in old.items()}
+            prompt.clear()
+            prompt.update(merged)
+
+
 def check_goldens_on_disk(dest: Path, committed: dict) -> list[str]:
     """Compare the local ``.npy`` goldens with the sha256s in the committed summary."""
     differences: list[str] = []
@@ -387,10 +414,11 @@ def main(argv: list[str] | None = None) -> int:
         f"wall={elapsed:.1f}s peak_rss={rss_mb:.0f}MB"
     )
 
+    path = summary_path(identity["repo"], dest)
     if args.check:
-        if not SUMMARY_PATH.is_file():
-            raise SystemExit(f"golden_logits: --check needs the committed {SUMMARY_PATH}")
-        committed = json.loads(SUMMARY_PATH.read_text(encoding="utf-8"))
+        if not path.is_file():
+            raise SystemExit(f"golden_logits: --check needs {path}")
+        committed = json.loads(path.read_text(encoding="utf-8"))
         differences = compare_summary(committed, summary)
         if dest.is_dir():
             differences += check_goldens_on_disk(dest, committed)
@@ -401,13 +429,15 @@ def main(argv: list[str] | None = None) -> int:
         if differences:
             print(f"golden_logits: goldens summary is stale ({len(differences)} differences)")
             return 1
-        print(f"golden_logits: committed summary matches ({SUMMARY_PATH.name})")
+        print(f"golden_logits: summary matches ({path})")
         return 0
 
-    SUMMARY_PATH.write_text(
+    if path.is_file():
+        keep_hidden_records(json.loads(path.read_text(encoding="utf-8")), summary)
+    path.write_text(
         json.dumps(summary, indent=2, sort_keys=False) + "\n", encoding="utf-8"
     )
-    print(f"golden_logits: wrote {dest} and {SUMMARY_PATH}")
+    print(f"golden_logits: wrote {dest} and {path}")
     return 0
 
 
