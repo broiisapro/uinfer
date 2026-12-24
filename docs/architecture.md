@@ -196,7 +196,8 @@ Summary:
 - `paged_kv.h` — `BlockTable`, `PagedKVPool`: caches of several sequences in one pool of blocks. `forward_paged` and
   `forward_batch` in `model.h` use it; no command does yet.
 - Declared ahead of their implementation: `scheduler.h` (`GenRequest`, `Scheduler`), `serve.h` (`ServeOptions`,
-  `serve`) and `speculative.h` (`SpecOptions`, `SpecStats`, `speculative_generate`).
+  `serve`), `speculative.h` (`SpecOptions`, `SpecStats`, `speculative_generate`), and in `model.h`
+  `forward_hidden` and `forward_embeddings`.
 
 Interface changes go through a dedicated interface PR before any dependent work.
 
