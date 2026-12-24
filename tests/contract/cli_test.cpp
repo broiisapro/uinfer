@@ -508,6 +508,69 @@ TEST(Cli, RunTakesTheTokenizerFromItsOwnFolder) {
       << ReadAll(without.path() / "stderr");
 }
 
+TEST(Cli, ConvertedFileStopsWhereItsModelFolderStops) {
+  const TempDir dir;
+  const std::filesystem::path model = MakeTinyModelDir(dir, false);
+  const std::filesystem::path file = dir.path() / "converted" / "tiny.uinfer";
+  std::filesystem::create_directories(file.parent_path());
+  ASSERT_EQ(
+      RunWithOutput("convert --model " + model.string() + " --quant f32 --out " + file.string(),
+                    dir.path() / "out", dir.path() / "err"),
+      0)
+      << ReadAll(dir.path() / "err");
+  const auto ids_of = [&](const std::string& options) {
+    EXPECT_EQ(
+        RunWithOutput("run " + options + " --ids 1,2,3 -n 8 --print-ids --backend ref --threads 1",
+                      dir.path() / "out", dir.path() / "err"),
+        0)
+        << options << "\n"
+        << ReadAll(dir.path() / "err");
+    return ReadAll(dir.path() / "out");
+  };
+
+  // Without a tokenizer nothing stops the run.
+  const std::string all = ids_of("--model " + model.string());
+  ASSERT_EQ(ids_of("--model " + file.string()), all);
+  std::vector<int32_t> ids;
+  std::istringstream stream(all);
+  for (std::string id; std::getline(stream, id, ',');) {
+    ids.push_back(std::stoi(id));
+  }
+  ASSERT_EQ(ids.size(), 8u) << all;
+
+  // A tokenizer whose end-of-text token is one the model generates: it trades
+  // ids with the vocabulary entry that had this one.
+  const auto end = std::find_if(ids.begin(), ids.end(), [&](int32_t id) { return id != ids[0]; });
+  ASSERT_LT(end - ids.begin(), 6) << "the stop must come before the last token: " << all;
+  nlohmann::json tokenizer = nlohmann::json::parse(
+      ReadAll(std::filesystem::path(UINFER_FIXTURES_DIR) / "qwen2.5-tokenizer" / "tokenizer.json"));
+  int32_t old_end = -1;
+  for (nlohmann::json& token : tokenizer.at("added_tokens")) {
+    if (token.at("content") == "<|endoftext|>") {
+      old_end = token.at("id").get<int32_t>();
+      token["id"] = *end;
+    }
+  }
+  ASSERT_GE(old_end, 0);
+  for (auto& [text, id] : tokenizer.at("model").at("vocab").items()) {
+    if (id == *end) {
+      id = old_end;
+    }
+  }
+  const std::filesystem::path folder = dir.path() / "tokenizer";
+  std::filesystem::create_directories(folder);
+  std::ofstream(folder / "tokenizer.json") << tokenizer.dump();
+
+  const std::string option = " --tokenizer " + folder.string();
+  const std::string stopped = ids_of("--model " + model.string() + option);
+  EXPECT_LT(stopped.size(), all.size()) << stopped;
+  EXPECT_EQ(ids_of("--model " + file.string() + option), stopped);
+
+  // Next to the .uinfer file it is found without --tokenizer.
+  std::filesystem::copy_file(folder / "tokenizer.json", file.parent_path() / "tokenizer.json");
+  EXPECT_EQ(ids_of("--model " + file.string()), stopped);
+}
+
 TEST(Cli, RunPrintIdsAndSummaryLine) {
   const TempDir dir;
   const Prompt prompt = FirstPrompt();
@@ -655,19 +718,14 @@ TEST(Cli, ConvertWritesAFileOrSaysWhyNot) {
   const std::string tiny = TinyFixtureDir().string();
   const std::filesystem::path out = dir.path() / "tiny.uinfer";
   for (const std::string format : {"f32", "int8", "int8-dot"}) {
-    const int code =
+    ASSERT_EQ(
         RunWithOutput("convert --model " + tiny + " --quant " + format + " --out " + out.string(),
-                      dir.path() / "out", dir.path() / "err");
-    if (code == 0) {
-      EXPECT_EQ(ReadAll(out).substr(0, 4), "UINF");
-      EXPECT_NE(ReadAll(dir.path() / "out").find("quant=" + format), std::string::npos);
-      std::filesystem::remove(out);
-    } else {
-      EXPECT_EQ(code, 1);
-      EXPECT_NE(ReadAll(dir.path() / "err").find("not implemented"), std::string::npos)
-          << ReadAll(dir.path() / "err");
-      EXPECT_FALSE(std::filesystem::exists(out));
-    }
+                      dir.path() / "out", dir.path() / "err"),
+        0)
+        << ReadAll(dir.path() / "err");
+    EXPECT_EQ(ReadAll(out).substr(0, 4), "UINF");
+    EXPECT_NE(ReadAll(dir.path() / "out").find("quant=" + format), std::string::npos);
+    std::filesystem::remove(out);
   }
 
   EXPECT_EQ(RunWithOutput("convert --model " + tiny + " --quant int4 --out " + out.string(),
@@ -707,6 +765,13 @@ TEST(Cli, UinferFileProblemsAreNamed) {
   WriteUinferStub(file, R"({"quant": "int8"})");
   EXPECT_EQ(error_of("--quant int8-dot").find("cannot be loaded as"), std::string::npos);
   EXPECT_NE(error_of("--quant int4").find("holds int8 weights"), std::string::npos);
+
+  // The message names the file when --quant was not given.
+  EXPECT_EQ(RunWithOutput("run --model " + file.string() + " --ids 1 --backend accelerate",
+                          dir.path() / "out", dir.path() / "err"),
+            2);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("holds int8 weights"), std::string::npos);
+  EXPECT_EQ(ReadAll(dir.path() / "err").find("--quant int8"), std::string::npos);
 
   WriteUinferStub(file, R"({"quant": "int3"})");
   EXPECT_NE(error_of("").find("int3"), std::string::npos);
