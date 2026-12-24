@@ -1,0 +1,20 @@
+# Used by .github/workflows/secrets.yml and picked up by `gitleaks git` when run
+# from the repository root.
+[extend]
+useDefault = true
+
+# Public values from the Hugging Face model repositories that
+# generic-api-key mistakes for keys. All are listed in scripts/models.lock.
+# Only these exact strings are allowed, and only for that rule.
+[[allowlists]]
+description = "Public Qwen2.5-0.5B file hashes and revision"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = [
+  # SHA-256 of tokenizer.json (the same file in the base and Instruct repos)
+  '''^c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539$''',
+  # SHA-256 of the Instruct repo's tokenizer_config.json
+  '''^5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583$''',
+  # Revision of Qwen/Qwen2.5-0.5B
+  '''^060db6499f32faf8b98477b0a26969ef7d8b9987$''',
+]
