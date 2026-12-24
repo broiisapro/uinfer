@@ -50,11 +50,12 @@ struct TestServer {
   std::unique_ptr<ChatServer> server;
 
   explicit TestServer(uinfer::ServeOptions options = {},
-                      std::function<void(const Engine&)> before_step = {}, int text_tokens = 509)
+                      std::function<void(const Engine&)> before_step = {}, int text_tokens = 509,
+                      std::chrono::milliseconds request_timeout = std::chrono::seconds(30))
       : tokenizer(uinfer::test::TinyTokenizer(text_tokens)) {
     options.port = 0;
-    server =
-        std::make_unique<ChatServer>(options, *model, tokenizer, "tiny", std::move(before_step));
+    server = std::make_unique<ChatServer>(options, *model, tokenizer, "tiny",
+                                          std::move(before_step), request_timeout);
     if (!server->bind()) {
       throw std::runtime_error("cannot bind a free port");
     }
@@ -169,8 +170,25 @@ class RawClient {
     return ::send(socket_, bytes.data(), bytes.size(), 0) == static_cast<ssize_t>(bytes.size());
   }
   bool send_chat(const std::string& body, size_t announced_size) {
-    return send(std::string("POST ") + kChat + " HTTP/1.1\r\nHost: test\r\nContent-Length: " +
-                std::to_string(announced_size) + "\r\n\r\n" + body);
+    return send(ChatHeader("Content-Length: " + std::to_string(announced_size)) + body);
+  }
+  static std::string ChatHeader(const std::string& framing) {
+    return std::string("POST ") + kChat +
+           " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n" + framing +
+           "\r\n\r\n";
+  }
+
+  /// Tells the server that nothing more will come. The answer can still be read.
+  void end_sending() { ::shutdown(socket_, SHUT_WR); }
+
+  /// Everything the server sends until it closes the connection.
+  std::string receive_all() {
+    std::string received;
+    char buffer[4096];
+    for (ssize_t count; (count = ::recv(socket_, buffer, sizeof(buffer), 0)) > 0;) {
+      received.append(buffer, static_cast<size_t>(count));
+    }
+    return received;
   }
 
  private:
@@ -508,6 +526,115 @@ TEST(ChatServer, StopDoesNotWaitForAClientThatNeverFinishes) {
   slow.join();
 }
 
+// More clients than the server has threads, and each sends a byte often enough for
+// the read timeout.
+TEST(ChatServer, SlowRequestsDoNotKeepTheThreads) {
+  const TestServer server({}, {}, 509, std::chrono::milliseconds(500));
+  const std::string starts[] = {
+      RawClient::ChatHeader("Content-Length: 1000000") + "{",
+      RawClient::ChatHeader("Transfer-Encoding: chunked") + "5;a=",  // In a chunk's first line.
+      std::string("POST ") + kChat + " HTTP/1.1\r\nX: "};            // In a header.
+  std::vector<std::unique_ptr<RawClient>> clients;
+  for (size_t i = 0; i < 45; ++i) {
+    clients.push_back(std::make_unique<RawClient>(server.server->port()));
+    ASSERT_TRUE(clients.back()->send(starts[i % std::size(starts)]));
+  }
+  std::atomic<bool> stop{false};
+  std::thread sender([&] {
+    while (!stop) {
+      for (const std::unique_ptr<RawClient>& client : clients) {
+        client->send("1");
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  });
+  const httplib::Result models = server.client().Get("/v1/models");
+  EXPECT_TRUE(models && models->status == 200);
+  // Each is closed while it is still sending.
+  for (const std::unique_ptr<RawClient>& client : clients) {
+    client->receive_all();
+  }
+  stop = true;
+  sender.join();
+
+  RawClient waits(server.server->port());
+  ASSERT_TRUE(waits.send_chat("{", 1000));
+  const std::string answer = waits.receive_all();
+  EXPECT_TRUE(answer.starts_with("HTTP/1.1 408 ")) << answer;
+  EXPECT_NE(answer.find("took too long"), std::string::npos) << answer;
+}
+
+TEST(ChatServer, TheTimeLimitIsForTheRequestAndNotForTheAnswer) {
+  std::atomic<int> steps{0};
+  const TestServer server(
+      {},
+      [&](const Engine&) {
+        if (++steps == 3) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        }
+      },
+      509, std::chrono::milliseconds(200));
+  const Answer expected = AnswerAlone(server.tokenizer, "Go", 20);
+  for (const bool stream : {false, true}) {
+    steps = 0;
+    const Reply reply = Send(server, ChatBody("Go", 20, stream));
+    EXPECT_EQ(reply.status, 200);
+    EXPECT_EQ(reply.text, expected.text);
+  }
+}
+
+TEST(ChatServer, RefusesWhatAWebPageCouldSend) {
+  const TestServer server;
+  const std::string body = ChatBody("Hi", 4).dump();
+  const auto post = [&](const std::string& content_type, const std::string& text,
+                        const std::string& host = "localhost:8080") {
+    const httplib::Result result =
+        server.client().Post(kChat, {{"Host", host}}, text, content_type);
+    return result ? result->status : 0;
+  };
+  EXPECT_EQ(post("application/json", body), 200);
+  EXPECT_EQ(post("Application/JSON; charset=utf-8", body), 200);
+  EXPECT_EQ(post("text/plain", body), 415);
+  EXPECT_EQ(post("application/x-www-form-urlencoded", body), 415);
+  EXPECT_EQ(post("application/jsonp", body), 415);
+  // The answer arrives although the server never reads these.
+  EXPECT_EQ(post("application/x-www-form-urlencoded", std::string(9'000, ' ')), 415);
+  EXPECT_EQ(post("text/plain", std::string(900'000, ' ')), 415);
+
+  for (const char* host : {"127.0.0.1", "LocalHost", "[::1]:80", "127.0.0.1:1"}) {
+    EXPECT_EQ(post("application/json", body, host), 200) << host;
+  }
+  for (const char* host : {"evil.example", "evil.example:8080", "127.0.0.1.evil.example",
+                           "localhost.evil.example", "192.168.1.5"}) {
+    EXPECT_EQ(post("application/json", body, host), 403) << host;
+    const httplib::Result models =
+        server.client().Get("/v1/models", httplib::Headers{{"Host", host}});
+    ASSERT_TRUE(models);
+    EXPECT_EQ(models->status, 403) << host;
+  }
+
+  // Other machines reach this one by names it does not know.
+  uinfer::ServeOptions options;
+  options.host = "0.0.0.0";
+  const TestServer open(options);
+  const httplib::Result models =
+      open.client().Get("/v1/models", httplib::Headers{{"Host", "my-mac.example"}});
+  ASSERT_TRUE(models);
+  EXPECT_EQ(models->status, 200);
+}
+
+TEST(ChatServer, AClientThatClosesItsSendingSideGetsAnError) {
+  const TestServer server;
+  RawClient client(server.server->port());
+  const std::string body = ChatBody("Go", 400).dump();
+  ASSERT_TRUE(client.send_chat(body, body.size()));
+  client.end_sending();
+  const std::string answer = client.receive_all();
+  EXPECT_TRUE(answer.starts_with("HTTP/1.1 400 ")) << answer;
+  EXPECT_NE(answer.find("closed its side"), std::string::npos) << answer;
+  EXPECT_TRUE(WaitUntil([&] { return server.all_blocks_free(); }));
+}
+
 TEST(ChatServer, APortInUseCannotBeBound) {
   const TestServer first;
   uinfer::ServeOptions options;
@@ -543,6 +670,15 @@ TEST(ChatServer, KnowsLoopbackAddresses) {
   }
   for (const char* host : {"0.0.0.0", "::", "192.168.1.5", "example.org", "fe80::1"}) {
     EXPECT_FALSE(uinfer::serving::IsLoopback(host)) << host;
+  }
+  const std::pair<const char*, const char*> headers[] = {{"LocalHost:80", "localhost"},
+                                                         {"127.0.0.1", "127.0.0.1"},
+                                                         {"[::1]:80", "::1"},
+                                                         {"[::1]", "::1"},
+                                                         {"[", ""},
+                                                         {"", ""}};
+  for (const auto& [header, name] : headers) {
+    EXPECT_EQ(uinfer::serving::HostName(header), name) << header;
   }
   EXPECT_EQ(uinfer::serving::ServerUrl("127.0.0.1", 80), "http://127.0.0.1:80");
   EXPECT_EQ(uinfer::serving::ServerUrl("::1", 80), "http://[::1]:80");

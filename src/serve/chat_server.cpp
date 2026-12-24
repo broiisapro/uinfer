@@ -8,6 +8,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -48,8 +49,9 @@ constexpr std::chrono::seconds kStopGrace{1};
 constexpr const char* kJson = "application/json";
 
 /// Knows the connections that are open, so that stop() can end those whose
-/// client neither sends nor reads. It keeps a duplicate of every socket: httplib
-/// closes its own, and the number could then already belong to something else.
+/// client neither sends nor reads, and that a request that arrives too slowly can
+/// be ended. It keeps a duplicate of every socket: httplib closes its own, and
+/// the number could then already belong to something else.
 class Connections {
  public:
   /// Called for a new connection on the accepting thread, followed by adopt() on
@@ -69,7 +71,60 @@ class Connections {
   void remove(int key) {
     const std::lock_guard lock(mutex_);
     open_.erase(key);
+    deadlines_.erase(key);
+    late_.erase(key);
     ::close(key);
+    changed_.notify_all();
+  }
+
+  /// Called on the thread that is going to serve the connection: its request has
+  /// to arrive within `timeout`. httplib's own limit starts again with every byte.
+  void expect_request(int key, std::chrono::milliseconds timeout) {
+    served_here_ = key;
+    const std::lock_guard lock(mutex_);
+    deadlines_[key] = Clock::now() + timeout;
+    changed_.notify_all();
+  }
+
+  /// Called on the same thread when the request is there. Returns false when it
+  /// was too late.
+  bool request_arrived() {
+    const std::lock_guard lock(mutex_);
+    deadlines_.erase(served_here_);
+    return !late_.contains(served_here_);
+  }
+
+  /// Whether the request served on this thread was too late.
+  bool request_was_late() {
+    const std::lock_guard lock(mutex_);
+    return late_.contains(served_here_);
+  }
+
+  /// Ends the reading of late requests until end_watch(). The thread that waits
+  /// for the rest of such a request can still answer it.
+  void watch() {
+    std::unique_lock lock(mutex_);
+    while (watching_) {
+      const auto next =
+          std::min_element(deadlines_.begin(), deadlines_.end(),
+                           [](const auto& a, const auto& b) { return a.second < b.second; });
+      if (next == deadlines_.end()) {
+        changed_.wait(lock);
+        continue;
+      }
+      if (const Clock::time_point deadline = next->second; Clock::now() < deadline) {
+        changed_.wait_until(lock, deadline);
+        continue;
+      }
+      ::shutdown(next->first, SHUT_RD);
+      late_.insert(next->first);
+      deadlines_.erase(next);
+    }
+  }
+
+  void end_watch() {
+    const std::lock_guard lock(mutex_);
+    watching_ = false;
     changed_.notify_all();
   }
 
@@ -88,21 +143,35 @@ class Connections {
   }
 
  private:
+  using Clock = std::chrono::steady_clock;
+
   int accepted_ = -1;  // Used by the accepting thread only.
+  static thread_local int served_here_;
   std::mutex mutex_;
   std::condition_variable changed_;
   std::set<int> open_;
+  std::map<int, Clock::time_point> deadlines_;  // Of requests still arriving.
+  std::set<int> late_;
+  bool watching_ = true;
 };
 
-/// httplib's thread pool, but its shutdown does not wait for slow clients.
+thread_local int Connections::served_here_ = -1;
+
+/// httplib's thread pool, but slow clients neither keep its threads nor delay
+/// its shutdown.
 class ConnectionThreads : public httplib::TaskQueue {
  public:
-  ConnectionThreads(Connections& connections, int threads)
-      : connections_(connections), pool_(1, static_cast<size_t>(threads), kMaxWaitingConnections) {}
+  ConnectionThreads(Connections& connections, int threads,
+                    std::chrono::milliseconds request_timeout)
+      : connections_(connections),
+        request_timeout_(request_timeout),
+        pool_(1, static_cast<size_t>(threads), kMaxWaitingConnections),
+        watcher_([this] { connections_.watch(); }) {}
 
   bool enqueue(std::function<void()> serve) override {
     const int key = connections_.adopt();
     const bool accepted = pool_.enqueue([this, key, serve = std::move(serve)] {
+      connections_.expect_request(key, request_timeout_);
       serve();
       connections_.remove(key);
     });
@@ -116,11 +185,15 @@ class ConnectionThreads : public httplib::TaskQueue {
     connections_.wait_until_closed(kStopGrace);
     connections_.shut_down();
     pool_.shutdown();
+    connections_.end_watch();
+    watcher_.join();
   }
 
  private:
   Connections& connections_;
+  const std::chrono::milliseconds request_timeout_;
   httplib::ThreadPool pool_;
+  std::thread watcher_;
 };
 
 /// Cancels the request when the last owner goes, whatever the reason: the answer
@@ -163,6 +236,19 @@ ApiError EndError(Status status, const std::string& error) {
 void SetError(httplib::Response& response, const ApiError& error) {
   response.status = error.status;
   response.set_content(FormatError(error), kJson);
+}
+
+std::string LowerCase(std::string text) {
+  std::transform(text.begin(), text.end(), text.begin(), [](char c) {
+    return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+  });
+  return text;
+}
+
+bool IsJson(const std::string& content_type) {
+  std::string type = LowerCase(content_type.substr(0, content_type.find(';')));
+  type.erase(type.find_last_not_of(" \t") + 1);
+  return type == kJson;
 }
 
 void CheckOptions(const ServeOptions& options) {
@@ -268,7 +354,8 @@ struct ChatServer::Impl {
   std::thread listener;
 
   Impl(const ServeOptions& serve_options, Qwen2Model& model, const Tokenizer& chat_tokenizer,
-       std::string id, std::function<void(const Engine&)> before_step)
+       std::string id, std::function<void(const Engine&)> before_step,
+       std::chrono::milliseconds request_timeout)
       : options((CheckOptions(serve_options), serve_options)),
         tokenizer(chat_tokenizer),
         model_id(std::move(id)),
@@ -280,12 +367,29 @@ struct ChatServer::Impl {
                 std::move(before_step)}) {
     const int64_t pool_positions = int64_t{engine.total_blocks()} * kBlockTokens;
     max_positions = static_cast<int>(std::min<int64_t>(max_positions, pool_positions));
-    set_up_http();
+    set_up_http(request_timeout);
   }
 
-  void set_up_http() {
+  /// Refuses what a web page in the user's browser could send. A page may send
+  /// other content types than JSON without asking first. And it may give its own
+  /// name the address of this machine, but then that name is in the Host header.
+  /// A server that other machines can reach has names it does not know.
+  void check_origin(const httplib::Request& request) const {
+    const std::string host = HostName(request.get_header_value("Host"));
+    if (IsLoopback(options.host) && !IsLoopback(host) && host != LowerCase(options.host)) {
+      throw ApiError(403, "invalid_request_error",
+                     "the Host header must name this machine, for example localhost");
+    }
+    if (request.method == "POST" && !IsJson(request.get_header_value("Content-Type"))) {
+      throw ApiError(415, "invalid_request_error", "the Content-Type must be application/json");
+    }
+  }
+
+  void set_up_http(std::chrono::milliseconds request_timeout) {
     const int threads = std::min(options.max_batch, kMaxThreads - kExtraThreads) + kExtraThreads;
-    http.new_task_queue = [this, threads] { return new ConnectionThreads(connections, threads); };
+    http.new_task_queue = [this, threads, request_timeout] {
+      return new ConnectionThreads(connections, threads, request_timeout);
+    };
     http.set_accept_handler([this](socket_t socket) { return connections.accept(socket); });
     // httplib's default would let a second server bind the same port.
     http.set_socket_options([](socket_t socket) {
@@ -299,6 +403,17 @@ struct ChatServer::Impl {
     // One request for each connection: an idle one would keep a thread.
     http.set_keep_alive_max_count(1);
 
+    // Runs before the body is read.
+    http.set_pre_routing_handler(
+        [this](const httplib::Request& request, httplib::Response& response) {
+          try {
+            check_origin(request);
+          } catch (const ApiError& error) {
+            SetError(response, error);
+            return httplib::Server::HandlerResponse::Handled;
+          }
+          return httplib::Server::HandlerResponse::Unhandled;
+        });
     http.Post("/v1/chat/completions",
               [this](const httplib::Request& request, httplib::Response& response) {
                 try {
@@ -315,8 +430,12 @@ struct ChatServer::Impl {
           SetError(response, ApiError(500, "server_error", "internal error"));
         });
     // Errors httplib finds by itself have no body yet.
-    http.set_error_handler([](const httplib::Request& request, httplib::Response& response) {
+    http.set_error_handler([this](const httplib::Request& request, httplib::Response& response) {
       if (!response.body.empty()) {
+        return;
+      }
+      if (connections.request_was_late()) {
+        SetError(response, RequestTimeout());
         return;
       }
       std::string message = "the request is not valid HTTP";
@@ -329,7 +448,21 @@ struct ChatServer::Impl {
     });
   }
 
+  static ApiError RequestTimeout() {
+    return {408, "invalid_request_error", "the request took too long to arrive"};
+  }
+
+  /// For a client that closed the connection, or only its sending side: that looks
+  /// the same from here.
+  static ApiError ClientGone() {
+    return {400, "invalid_request_error",
+            "the client closed its side of the connection before the answer was complete"};
+  }
+
   void chat(const httplib::Request& http_request, httplib::Response& response) {
+    if (!connections.request_arrived()) {
+      throw RequestTimeout();
+    }
     const ChatRequest request = ParseChatRequest(http_request.body);
     GenRequest generation_request = MakeGenRequest(request, tokenizer, stop_ids, max_positions);
     const int prompt_tokens = static_cast<int>(generation_request.prompt.size());
@@ -342,7 +475,7 @@ struct ChatServer::Impl {
     Status status = generation.wait_until_admitted(kDisconnectCheck);
     while (status == Status::Queued) {
       if (http_request.is_connection_closed()) {
-        return;
+        throw ClientGone();
       }
       status = generation.wait_until_admitted(kDisconnectCheck);
     }
@@ -372,16 +505,17 @@ struct ChatServer::Impl {
         throw EndError(update.status, update.error);
       }
       if (http_request.is_connection_closed()) {
-        return;
+        throw ClientGone();
       }
     }
   }
 };
 
 ChatServer::ChatServer(const ServeOptions& options, Qwen2Model& model, const Tokenizer& tokenizer,
-                       std::string model_id, std::function<void(const Engine&)> before_step)
+                       std::string model_id, std::function<void(const Engine&)> before_step,
+                       std::chrono::milliseconds request_timeout)
     : impl_(std::make_unique<Impl>(options, model, tokenizer, std::move(model_id),
-                                   std::move(before_step))) {}
+                                   std::move(before_step), request_timeout)) {}
 
 ChatServer::~ChatServer() { stop(); }
 
@@ -426,6 +560,13 @@ const Engine& ChatServer::engine() const { return impl_->engine; }
 std::string ServerUrl(const std::string& host, int port) {
   const bool ipv6 = host.find(':') != std::string::npos;
   return "http://" + (ipv6 ? "[" + host + "]" : host) + ":" + std::to_string(port);
+}
+
+std::string HostName(const std::string& header) {
+  if (header.starts_with('[')) {
+    return LowerCase(header.substr(1, header.find(']') - 1));
+  }
+  return LowerCase(header.substr(0, header.find(':')));
 }
 
 bool IsLoopback(const std::string& host) {
