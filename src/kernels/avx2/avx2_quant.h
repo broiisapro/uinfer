@@ -28,4 +28,8 @@ void Avx2GemvBF16(const QMatrixBF16& w, const float* x, const float* bias, float
 void Avx2GemmBF16(const float* x, const QMatrixBF16& w, const float* bias, float* y, int n,
                   ThreadPool& pool);
 
+void Avx2GemvQ4(const QMatrix4& w, const float* x, const float* bias, float* y, ThreadPool& pool);
+void Avx2GemmQ4(const float* x, const QMatrix4& w, const float* bias, float* y, int n,
+                ThreadPool& pool);
+
 }  // namespace uinfer

@@ -412,6 +412,8 @@ const KernelTable& avx2_kernels() {
       .gemm_q8g = Avx2GemmQ8G,
       .gemv_bf16 = Avx2GemvBF16,
       .gemm_bf16 = Avx2GemmBF16,
+      .gemv_q4 = Avx2GemvQ4,
+      .gemm_q4 = Avx2GemmQ4,
       .rmsnorm_quant_q8 = Avx2RmsNormQuantQ8,
   };
   return table;
