@@ -44,8 +44,8 @@ struct GenRequest {
 class Scheduler {
  public:
   /// `max_batch` (>= 1) is the largest number of sequences in one step. Throws
-  /// Error when it is below 1 or when the pool's layers, KV heads or head_dim
-  /// are not the model's.
+  /// Error when it is below 1, when the pool's layers, KV heads or head_dim are
+  /// not the model's, or when a block of the pool is already in use.
   Scheduler(Qwen2Model& model, PagedKVPool& pool, int max_batch);
 
   /// Frees the blocks of every unfinished request.
@@ -67,8 +67,14 @@ class Scheduler {
 
   /// Fills free places in the batch with waiting requests, runs their prompts,
   /// and decodes one token for every sequence that was already in the batch.
-  /// Every sequence in the batch gets exactly one new token. Returns the number
-  /// of tokens produced; 0 only when idle().
+  /// Every sequence in the batch gets exactly one new token. The tokens of
+  /// sequences that were already in the batch go to on_token before any new
+  /// prompt runs. Returns the number of tokens produced; 0 only when idle().
+  ///
+  /// When the model or an allocation fails, the exception comes out of step()
+  /// and the scheduler stays usable: no token is lost, repeated or changed by
+  /// it, calling step() again goes on where this one stopped, and every request
+  /// can still be cancelled.
   int step();
 
   /// True when no accepted request is waiting or running.
@@ -93,6 +99,9 @@ class Scheduler {
   /// token except a stop token, in order within each request. It replaces the
   /// previous one; an empty function turns the calls off. The callback must not
   /// call the scheduler.
+  ///
+  /// When it throws, that token counts as delivered. The other calls of the step
+  /// are still made, and step() throws the first exception at its end.
   void on_token(std::function<void(uint64_t id, int32_t token)> callback);
 
  private:
