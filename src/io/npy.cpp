@@ -182,6 +182,8 @@ void write_npy_f32(const std::filesystem::path& path, std::span<const float> dat
   stream.write(header.data(), static_cast<std::streamsize>(header.size()));
   stream.write(reinterpret_cast<const char*>(data.data()),
                static_cast<std::streamsize>(data.size() * sizeof(float)));
+  // Closing writes what is still in the buffer, and that can fail too.
+  stream.close();
   if (!stream) {
     throw Error("write_npy_f32: cannot write '" + path.string() + "'");
   }
@@ -205,6 +207,9 @@ NpyF32 read_npy_f32(const std::filesystem::path& path) {
     header_len = ReadLe16(bytes.data() + 8);
   } else if (major == 2 && minor == 0) {
     header_offset = 12;
+    if (bytes.size() < header_offset) {
+      throw Error(NpyError(path, "file is cut off in the header length"));
+    }
     header_len = ReadLe32(bytes.data() + 8);
   } else {
     throw Error(NpyError(
@@ -242,8 +247,11 @@ NpyF32 read_npy_f32(const std::filesystem::path& path) {
   NpyF32 result;
   result.shape = shape;
   result.data.resize(static_cast<size_t>(numel));
-  std::memcpy(result.data.data(), bytes.data() + header_offset + header_len,
-              static_cast<size_t>(expected_bytes));
+  // memcpy takes no null pointer, not even for 0 bytes.
+  if (expected_bytes > 0) {
+    std::memcpy(result.data.data(), bytes.data() + header_offset + header_len,
+                static_cast<size_t>(expected_bytes));
+  }
   return result;
 }
 
