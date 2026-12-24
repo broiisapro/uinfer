@@ -346,10 +346,11 @@ TEST(ChatServer, EightClientsGetTheAnswersTheyGetAlone) {
 
 TEST(ChatServer, LeavingInTheMiddleOfAStreamFreesTheBlocks) {
   std::atomic<int> steps{0};
+  std::atomic<bool> has_left{false};
   const TestServer server({}, [&](const Engine& engine) {
     // The client leaves after the first text. If the engine gets this far first,
-    // it waits for that here.
-    if (++steps == 20) {
+    // it waits for that here, but not in a step of the request after it.
+    if (++steps == 20 && !has_left) {
       EXPECT_TRUE(WaitUntil([&] { return engine.cancel_pending(); }))
           << "the engine was not told that the client has left";
     }
@@ -370,6 +371,7 @@ TEST(ChatServer, LeavingInTheMiddleOfAStreamFreesTheBlocks) {
                   });
   EXPECT_FALSE(result);
   EXPECT_TRUE(WaitUntil([&] { return server.all_blocks_free(); }));
+  has_left = true;
   EXPECT_GT(steps, 0);
   EXPECT_LE(steps, 20) << "the engine went on for nobody";
   EXPECT_EQ(Send(server, ChatBody("Still there?", 2)).status, 200);
@@ -465,9 +467,42 @@ TEST(ChatServer, ATokenWithoutTextFailsOnlyItsOwnRequest) {
   const Reply whole = Send(server, ChatBody("Hi", 100));
   EXPECT_EQ(whole.status, 500);
   EXPECT_EQ(whole.body.at("error").at("type"), "server_error");
+  // The first token already fails. Whether the stream has begun by then is a
+  // matter of time; if not, the error has a status of its own.
   const Reply streamed = Send(server, ChatBody("Hi", 100, true));
-  EXPECT_EQ(streamed.status, 200);
+  if (streamed.status == 200) {
+    EXPECT_FALSE(streamed.done);
+    ASSERT_FALSE(streamed.chunks.empty());
+    EXPECT_TRUE(streamed.chunks.back().contains("error"));
+  } else {
+    EXPECT_EQ(streamed.status, 500);
+    ASSERT_TRUE(streamed.body.contains("error"));
+    EXPECT_EQ(streamed.body.at("error").at("type"), "server_error");
+  }
+  EXPECT_TRUE(server.all_blocks_free());
+}
+
+TEST(ChatServer, AnErrorAfterTheStreamBeganIsItsLastEvent) {
+  std::atomic<bool> began{false};
+  const TestServer server(
+      {}, [&](const Engine&) { EXPECT_TRUE(WaitUntil([&] { return began.load(); })); }, 300);
+  httplib::Request request;
+  request.method = "POST";
+  request.path = kChat;
+  request.set_header("Content-Type", "application/json");
+  request.body = ChatBody("Hi", 100, true).dump();
+  request.response_handler = [&](const httplib::Response& response) {
+    EXPECT_EQ(response.status, 200);
+    began = true;
+    return true;
+  };
+  httplib::Client client = server.client();
+  const httplib::Result result = client.send(request);
+  ASSERT_TRUE(result);
+  Reply streamed;
+  ReadStream(result->body, streamed);
   EXPECT_FALSE(streamed.done);
+  ASSERT_FALSE(streamed.chunks.empty());
   EXPECT_TRUE(streamed.chunks.back().contains("error"));
   EXPECT_TRUE(server.all_blocks_free());
 }
