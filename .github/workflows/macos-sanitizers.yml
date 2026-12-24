@@ -2,8 +2,10 @@ name: macos-sanitizers
 
 # The sanitizer builds on macOS, every night and by hand. Pull requests run them
 # on Linux instead; only this workflow sees the code that exists on macOS alone,
-# such as Accelerate and the thread priorities. Not required on main: a red run
-# blocks no pull request, but it is a real bug until shown otherwise.
+# such as Accelerate and the thread priorities. The metal job builds the Metal
+# backend, which no pull request builds, and fails if this Mac could not run any
+# of its device tests. Not required on main: a red run blocks no pull request,
+# but it is a real bug until shown otherwise.
 on:
   schedule:
     - cron: "43 7 * * *"
@@ -24,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [sanitizers, tsan]
+        job: [sanitizers, tsan, metal]
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,7 +41,7 @@ jobs:
       - name: Say what a red run means
         if: failure()
         run: |
-          echo "::error::This check is optional: it blocks no pull request. It is the only sanitizer run on macOS, so look at the report before the next release."
+          echo "::error::This check is optional: it blocks no pull request. Nothing else runs the sanitizers on macOS or builds the Metal backend, so look at the report before the next release."
       - name: Show ccache statistics
         if: always()
         run: ccache -s
