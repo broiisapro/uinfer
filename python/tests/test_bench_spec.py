@@ -21,17 +21,18 @@ options = dict(zip(arguments[1:-1], arguments[2:]))
 with open(LOG, "a") as log:
     log.write(json.dumps({**options, "prompt_lines": open(options["--prompts"]).read().splitlines()}) + "\\n")
 k = int(options.get("--spec-k", 0))
-assert bool(k) == ("--draft" in options)
+assert bool(k) == ("--draft" in options) == ("--draft-quant" in options)
+assert "--pp" not in options  # an error together with --prompts
 speed = 40.0 * (json.loads(os.environ["SPEEDUPS"])[str(k)] if k else 1.0)
 rate = {"median": speed, "min": speed, "max": speed}
 record = {
     "schema": 1, "engine": "uinfer", "variant": options["--quant"], "backend": options["--backend"],
-    "threads": int(options["--threads"]), "pp": 128, "tg": int(options["--tg"]),
+    "threads": int(options["--threads"]), "pp": 23, "tg": int(options["--tg"]),
     "pp_tps": rate, "tg_tps": rate, "engine_version": "fake", "machine": {}, "timestamp": "now",
-    "spec_k": k,
+    "spec_k": k, "prompts": int(os.environ.get("PROMPT_COUNT", 8)),
 }
 if k:
-    record.update(acceptance_rate=float(os.environ.get("ACCEPT", 0.75)), draft="int8")
+    record.update(acceptance_rate=float(os.environ.get("ACCEPT", 0.75)), draft=options["--draft-quant"])
 if os.environ.get("DROP"):
     del record[os.environ["DROP"]]
 print(json.dumps(record))
@@ -76,6 +77,7 @@ def test_spec_suite_runs_the_target_and_every_k(workspace, capsys):
     calls = [json.loads(line) for line in workspace.log.read_text(encoding="utf-8").splitlines()]
     assert "--draft" not in calls[0]
     assert all(call["--draft"] == str(workspace.draft) for call in calls[1:])
+    assert all(call["--draft-quant"] == "int8" for call in calls[1:])
     # The same work everywhere, or the speedup means nothing.
     for key in ("--model", "--quant", "--backend", "--threads", "--tg", "--reps", "prompt_lines"):
         assert len({str(call[key]) for call in calls}) == 1, key
@@ -118,6 +120,13 @@ def test_acceptance_rate_must_be_a_rate(workspace, capsys, monkeypatch):
     monkeypatch.setenv("ACCEPT", "75")
     assert run(workspace) == 2
     assert "acceptance_rate" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("count", [0, 7])
+def test_every_prompt_must_have_run(workspace, capsys, monkeypatch, count):
+    monkeypatch.setenv("PROMPT_COUNT", str(count))
+    assert run(workspace) == 2
+    assert f"prompts={count}, expected 8" in capsys.readouterr().err
 
 
 def test_missing_draft_is_a_usage_error(workspace, capsys):

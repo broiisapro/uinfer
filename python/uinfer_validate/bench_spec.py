@@ -4,13 +4,14 @@ A small draft model proposes ``k`` tokens and the target model checks them in on
 pass. This suite measures what that gains on fixed chat prompts, for k from 2 to
 8, against the target model decoding the same prompts alone. Engine contract::
 
-    uinfer bench --model TARGET [--draft DRAFT --spec-k K] --prompts FILE
+    uinfer bench --model TARGET [--draft DRAFT --draft-quant int8 --spec-k K] --prompts FILE
                  --backend neon --quant int8 --threads 4 --tg 128 --reps R --json
 
 ``FILE`` has one user message per line; the engine applies the chat template.
-The record is the usual one plus ``spec_k`` (0 without a draft) and, with a
-draft, ``acceptance_rate`` (accepted over proposed draft tokens, 0 to 1) and
-``draft`` (its weight format). Printed per k, and for the best k with
+The record is the usual one, with the average prompt length as ``pp``, plus
+``spec_k`` (0 without a draft), ``prompts`` (how many ran) and, with a draft,
+``acceptance_rate`` (accepted over proposed draft tokens, 0 to 1) and ``draft``
+(its weight format). Printed per k, and for the best k with
 ``--check-gates``::
 
     SPEC k=4 acceptance=<p>% speedup=<x>
@@ -54,6 +55,8 @@ def is_spec(record: dict) -> bool:
 def check_record(record: dict, k: int) -> None:
     if record.get("spec_k") != k:
         raise ValueError(f"uinfer bench reported spec_k={record.get('spec_k')}, expected {k}")
+    if record.get("prompts") != len(PROMPTS):
+        raise ValueError(f"uinfer bench reported prompts={record.get('prompts')}, expected {len(PROMPTS)}")
     if k:
         rate = record.get("acceptance_rate")
         if not isinstance(rate, (int, float)) or not 0.0 <= rate <= 1.0:
@@ -69,7 +72,7 @@ def run(engine: Path, target: Path, draft: Path, repetitions: int, timeout: floa
         for k in (0, *SPEC_KS):
             command = [
                 str(engine), "bench", "--model", str(target),
-                *(["--draft", str(draft), "--spec-k", str(k)] if k else []),
+                *(["--draft", str(draft), "--draft-quant", QUANT, "--spec-k", str(k)] if k else []),
                 "--prompts", str(prompts), "--backend", BACKEND, "--quant", QUANT,
                 "--threads", str(THREADS), "--tg", str(TG), "--reps", str(repetitions), "--json",
             ]
