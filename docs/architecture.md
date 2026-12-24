@@ -124,8 +124,9 @@ utf8proc); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedanti
 exceptions in `cmake/Warnings.cmake`); formatting: `clang-format` from the pinned PyPI wheel.
 
 CI checks (required on `main`): `build-test`, `sanitizers`, `tsan`, `avx2-x86_64`, `linux-arm64`,
-`python`, `lint`. Benchmarks and real-model downloads never run in required CI; `model-parity` is a
-separate manual/nightly workflow.
+`python`, `lint`, all on GitHub's hosted runners, and `required`, which is green only when the other
+seven succeeded. Benchmarks and real-model downloads never run in required CI; `model-parity` is a
+separate workflow that runs every night and by hand.
 
 ### 10. Interface contracts
 
