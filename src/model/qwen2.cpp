@@ -574,10 +574,11 @@ Qwen2Model::~Qwen2Model() = default;
 std::unique_ptr<Qwen2Model> Qwen2Model::load(const std::filesystem::path& dir,
                                              const LoadOptions& options) {
   detail::ValidateLoadOptions(options);
-  detail::RequireSource(dir, options.quant);
   if (options.backend == Backend::Metal) {
     detail::RequireMetal();
-  } else {
+  }
+  detail::RequireSource(dir, options.quant);
+  if (options.backend != Backend::Metal) {
     detail::RequireQuant(*detail::RequireKernels(options.backend), options.quant);
   }
   return from_weights(detail::LoadWeights(dir, options.quant), options);
