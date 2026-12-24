@@ -58,6 +58,11 @@ namespace uinfer {
 // int8-g32, int8-g64 and int8-g128; bf16 for bf16; q4_group, with the same group
 // everywhere, for int4 and int4-rtn.
 //
+// One exception: in an int4 or int4-rtn file the embedding is either q4_group,
+// with the group of the linears, or q8_row, quantized like the embedding of an
+// int8 file (quantize_rows_q8). Its "kind" says which, and a reader accepts
+// both. The linears are q4_group either way.
+//
 // Offsets count from D and are multiples of 64. In the order of "tensors", each
 // tensor's data block and then its scale block follow each other without
 // overlap; the gap up to the next multiple of 64 is zero bytes. The file ends
@@ -77,6 +82,8 @@ inline constexpr size_t kUinferAlignment = 64;
 /// "quant" is quant_name(quant). Nothing is converted: `weights` must already be
 /// stored the way `quant` needs (see LoadOptions::Quant), so Int8 weights can be
 /// written as Int8 or Int8Dot, and Int4Rtn weights as Int4Rtn but not as Int4.
+/// For Int4 and Int4Rtn the embedding is written from whichever of `q_embed`
+/// (group 0) and `q4_embed` is filled; both or neither is an Error.
 ///
 /// Throws Error when the storage does not match `quant`, when a matrix does not
 /// have the shape that `weights.config` implies, or when writing fails. The file
@@ -86,8 +93,9 @@ void write_uinfer(const std::filesystem::path& out, const Weights& weights,
                   LoadOptions::Quant quant);
 
 /// Reads a `.uinfer` file and copies its blocks into the returned Weights, bit
-/// for bit, with `config`, `quant` and `is_q8` set. The file is not needed
-/// afterwards.
+/// for bit, with `config`, `quant` and `is_q8` set. For Int4 and Int4Rtn exactly
+/// one of `q_embed` and `q4_embed` is filled, as the file says. The file is not
+/// needed afterwards.
 ///
 /// Throws Error, naming the file and the tensor or header field, when the file
 /// cannot be opened or read, the magic is wrong, the version is not
