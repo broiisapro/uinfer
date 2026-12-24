@@ -113,6 +113,7 @@ int RunDumpHidden(std::span<const std::string> arguments);
 int RunPpl(std::span<const std::string> arguments);
 int RunRun(std::span<const std::string> arguments);
 int RunChat(std::span<const std::string> arguments);
+int RunServe(std::span<const std::string> arguments);
 int RunBench(std::span<const std::string> arguments);
 int RunConvert(std::span<const std::string> arguments);
 
