@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
+from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from uinfer_validate import gptq
 
@@ -420,3 +423,166 @@ def test_copied_test_text_is_refused_by_content():
     excerpt = EXCERPT.read_text(encoding="utf-8")
     with pytest.raises(ValueError, match="test split"):
         gptq.sample_sequences(train_like_text() + excerpt[5000:20000], letters, 2, 10, seed=0)
+
+
+# The layer-by-layer driver.
+
+LINEARS = [
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+]
+
+
+def tiny_model(tied: bool = True, layers: int = 3) -> Qwen2ForCausalLM:
+    """A random model whose embedding has a few strong directions, like real ones."""
+    config = Qwen2Config(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=layers,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+        tie_word_embeddings=tied,
+        attn_implementation="eager",
+    )
+    model = Qwen2ForCausalLM(config).float().eval()
+    rng = np.random.Generator(np.random.PCG64(13))
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "norm" not in name:
+                values = rng.normal(0.0, 0.1, tuple(parameter.shape))
+                parameter.copy_(torch.from_numpy(values))
+        embedding = model.model.embed_tokens.weight
+        embedding.copy_(correlated_inputs(256, 64, seed=13) * 0.05)
+    return model
+
+
+def token_ids(count: int, length: int, seed: int) -> torch.Tensor:
+    rng = np.random.Generator(np.random.PCG64(seed))
+    return torch.from_numpy(rng.integers(0, 256, (count, length)))
+
+
+def logits_of(model, ids: torch.Tensor) -> torch.Tensor:
+    with torch.no_grad():
+        return model(ids, use_cache=False).logits
+
+
+def test_driver_quantizes_every_linear_and_the_embedding():
+    model = tiny_model()
+    biases = {k: v.clone() for k, v in model.state_dict().items() if "bias" in k or "norm" in k}
+    embedding = model.model.embed_tokens.weight.detach().clone()
+    result = gptq.quantize_model(model, token_ids(6, 32, seed=14), group=32, batch_size=4)
+
+    expected = {f"model.layers.{i}.{name}.weight" for i in range(3) for name in LINEARS}
+    assert set(result.errors) == expected
+    assert set(result.matrices) == expected | {"model.embed_tokens.weight"}
+    # The embedding has no calibration step.
+    rounded = gptq.quantize_rtn(embedding, 32)
+    assert torch.equal(result.matrices["model.embed_tokens.weight"].codes, rounded.codes)
+    # The model now computes with the quantized weights; the rest is untouched.
+    state = model.state_dict()
+    for name, matrix in result.matrices.items():
+        assert torch.equal(state[name], matrix.dequantize())
+    for name, before in biases.items():
+        assert torch.equal(state[name], before)
+
+
+def test_each_layer_is_calibrated_behind_quantized_layers():
+    original = tiny_model()
+    ids = token_ids(6, 32, seed=15)
+    result = gptq.quantize_model(copy.deepcopy(original), ids, group=32, batch_size=4)
+
+    # Rebuild every Hessian with ordinary forward passes of a model in which the
+    # embedding and the layers before this one are quantized.
+    reference = copy.deepcopy(original)
+    modules = dict(reference.named_modules())
+
+    def install(name: str) -> None:
+        weight = result.matrices[f"{name}.weight"].dequantize()
+        modules[name].weight.data.copy_(weight)
+
+    install("model.embed_tokens")
+    for index in range(3):
+        names = [f"model.layers.{index}.{name}" for name in LINEARS]
+        for name in names:
+            linear = modules[name]
+            seen = gptq.HessianAccumulator(linear.in_features)
+            handle = linear.register_forward_pre_hook(lambda _, args, seen=seen: seen.add(args[0]))
+            for batch in ids.split(4):
+                logits_of(reference, batch)
+            handle.remove()
+            expected = gptq.quantize_gptq(linear.weight.detach(), seen.hessian(), 32)
+            assert torch.equal(result.matrices[f"{name}.weight"].codes, expected.codes), name
+        for name in names:
+            install(name)
+
+
+def test_driver_beats_rtn_layer_by_layer_and_on_the_logits():
+    original = tiny_model()
+    calibrated = copy.deepcopy(original)
+    result = gptq.quantize_model(calibrated, token_ids(32, 32, seed=16), group=32)
+    ratios = {name: gptq_rms / rtn_rms for name, (gptq_rms, rtn_rms) in result.errors.items()}
+    print(f"layer gptq/rtn: min={min(ratios.values()):.4f} max={max(ratios.values()):.4f}")
+    assert max(ratios.values()) < 0.9
+
+    rounded = copy.deepcopy(original)
+    with torch.no_grad():
+        for name, parameter in rounded.named_parameters():
+            if name in result.matrices:
+                parameter.copy_(gptq.quantize_rtn(parameter, 32).dequantize())
+    unseen = token_ids(16, 32, seed=17)
+    exact = logits_of(original, unseen)
+    gptq_error = torch.linalg.norm(logits_of(calibrated, unseen) - exact).item()
+    rtn_error = torch.linalg.norm(logits_of(rounded, unseen) - exact).item()
+    print(f"logits gptq/rtn={gptq_error / rtn_error:.4f}")
+    assert gptq_error < 0.9 * rtn_error
+
+
+def test_driver_holds_the_hessians_of_one_layer_only(monkeypatch):
+    alive = weakref.WeakSet()
+    most = 0
+
+    class Counted(gptq.HessianAccumulator):
+        def __init__(self, *args, **kwargs):
+            nonlocal most
+            super().__init__(*args, **kwargs)
+            alive.add(self)
+            most = max(most, len(alive))
+
+    monkeypatch.setattr(gptq, "HessianAccumulator", Counted)
+    gptq.quantize_model(tiny_model(), token_ids(2, 16, seed=18), group=32)
+    assert most == len(LINEARS)
+    assert len(alive) == 0
+
+
+def test_driver_stores_an_untied_head_in_place_of_the_embedding():
+    model = tiny_model(tied=False, layers=1)
+    head = model.lm_head.weight.detach().clone()
+    result = gptq.quantize_model(model, token_ids(2, 16, seed=19), group=32)
+    assert "model.embed_tokens.weight" not in result.matrices
+    expected = gptq.quantize_rtn(head, 32)
+    assert torch.equal(result.matrices["lm_head.weight"].codes, expected.codes)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
+def test_driver_runs_on_mps():
+    model = tiny_model(layers=1).to("mps")
+    result = gptq.quantize_model(model, token_ids(8, 32, seed=20), group=32)
+    assert all(matrix.codes.device.type == "cpu" for matrix in result.matrices.values())
+    assert all(gptq_rms < rtn_rms for gptq_rms, rtn_rms in result.errors.values())
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
+def test_an_mps_weight_gives_the_same_codes_as_a_cpu_weight():
+    weight = random_weight(16, 64, seed=21)
+    hessian = hessian_of(correlated_inputs(256, 64, seed=21))
+    on_cpu = gptq.quantize_gptq(weight, hessian, 32)
+    on_mps = gptq.quantize_gptq(weight.to("mps"), hessian, 32)
+    assert torch.equal(on_cpu.codes, on_mps.codes)
+    assert torch.equal(on_cpu.scales, on_mps.scales)

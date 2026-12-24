@@ -63,6 +63,15 @@ def round_half_away(values: torch.Tensor) -> torch.Tensor:
     return torch.copysign(whole + (magnitude - whole >= 0.5), values)
 
 
+def _cpu_double_copy(values: torch.Tensor) -> torch.Tensor:
+    """A new float64 CPU tensor.
+
+    Moving and widening are separate steps on purpose: doing both in one ``to()``
+    reads wrong values from an MPS tensor, because MPS has no float64.
+    """
+    return values.detach().cpu().to(torch.float64, copy=True)
+
+
 def _group_scale(block: torch.Tensor) -> torch.Tensor:
     """The float16 scale of each group in float32 ``block [..., group]``."""
     scale = (block.abs().amax(dim=-1) / 7.0).to(torch.float16)
@@ -94,7 +103,7 @@ def quantize_rtn(weight: torch.Tensor, group: int) -> Q4Matrix:
     """Round every weight of ``[out, in]`` to the nearest code, with no calibration."""
     _check_weight(weight, group)
     rows, cols = weight.shape
-    blocks = weight.detach().to("cpu", torch.float32).reshape(rows, cols // group, group)
+    blocks = weight.detach().cpu().float().reshape(rows, cols // group, group)
     scales = _group_scale(blocks)
     codes = _encode(blocks, scales).to(torch.int8).reshape(rows, cols)
     return Q4Matrix(codes, scales, group)
@@ -131,7 +140,7 @@ class HessianAccumulator:
             raise ValueError("no activations were added")
         if not torch.isfinite(self._sum).all():
             raise ValueError("the activations gave a non-finite Hessian")
-        return self._sum.to("cpu").double() * (2.0 / self.count)
+        return _cpu_double_copy(self._sum) * (2.0 / self.count)
 
 
 def inverse_factor(hessian: torch.Tensor, percdamp: float = PERCDAMP) -> torch.Tensor:
@@ -142,7 +151,7 @@ def inverse_factor(hessian: torch.Tensor, percdamp: float = PERCDAMP) -> torch.T
     ``U[j, j:] / U[j, j]`` is the correction of the later columns for one unit of
     error in column ``j``. Dead columns are cut off from all others.
     """
-    h = hessian.detach().to("cpu", torch.float64, copy=True)
+    h = _cpu_double_copy(hessian)
     diagonal = h.diagonal()
     dead = diagonal == 0
     damp = percdamp * diagonal.mean().item()
@@ -185,7 +194,7 @@ def quantize_gptq(
         raise ValueError("the Hessian has no active input: its diagonal is all zeros")
 
     factor = inverse_factor(hessian, percdamp)
-    w = weight.detach().to("cpu", torch.float64, copy=True)
+    w = _cpu_double_copy(weight)
     w[:, dead] = 0.0
     codes = torch.zeros(rows, cols, dtype=torch.int8)
     scales = torch.zeros(rows, cols // group, dtype=torch.float16)
@@ -282,3 +291,127 @@ def sample_sequences(
     rng = np.random.Generator(np.random.PCG64(seed))
     starts = rng.choice(n_starts, size=nsamples, replace=False)
     return torch.from_numpy(np.stack([ids[start : start + seqlen] for start in starts]))
+
+
+@dataclass(frozen=True)
+class QuantizedModel:
+    """What :func:`quantize_model` produced, under Hugging Face tensor names."""
+
+    matrices: dict[str, Q4Matrix]
+    # Per linear layer, output_rms() of the GPTQ matrix and of plain rounding.
+    errors: dict[str, tuple[float, float]]
+
+
+class _InputsCaught(Exception):
+    """Stops a forward pass once the first decoder layer's inputs are known."""
+
+
+def output_rms(weight: torch.Tensor, matrix: Q4Matrix, hessian: torch.Tensor) -> float:
+    """``||(W - Q) X|| / sqrt(n)`` from the averaged Hessian of ``n`` inputs ``X``."""
+    delta = _cpu_double_copy(weight) - matrix.dequantize().double()
+    return (((delta @ hessian) * delta).sum() / 2.0).sqrt().item()
+
+
+def _first_layer_inputs(model, batches: list[torch.Tensor]) -> tuple[list, list[dict]]:
+    """Each batch's hidden states and keyword arguments for decoder layer 0."""
+    hidden_states, keywords = [], []
+
+    def catch(_module, args, kwargs):
+        hidden_states.append(args[0])
+        keywords.append(kwargs)
+        raise _InputsCaught
+
+    handle = model.model.layers[0].register_forward_pre_hook(catch, with_kwargs=True)
+    try:
+        for batch in batches:
+            try:
+                model.model(batch, use_cache=False)
+            except _InputsCaught:
+                pass
+    finally:
+        handle.remove()
+    return hidden_states, keywords
+
+
+def _collect_hessians(
+    layer: torch.nn.Module, linears: dict[str, torch.nn.Linear], hidden_states: list, keywords: list
+) -> dict[str, torch.Tensor]:
+    """Run one decoder layer on every batch and return each linear's Hessian."""
+    accumulators = {}
+    handles = []
+    for name, linear in linears.items():
+        accumulator = HessianAccumulator(linear.in_features, linear.weight.device)
+        accumulators[name] = accumulator
+        handles.append(
+            linear.register_forward_pre_hook(
+                lambda _module, args, accumulator=accumulator: accumulator.add(args[0])
+            )
+        )
+    try:
+        for hidden, kwargs in zip(hidden_states, keywords, strict=True):
+            layer(hidden, **kwargs)
+    finally:
+        for handle in handles:
+            handle.remove()
+    return {name: accumulator.hessian() for name, accumulator in accumulators.items()}
+
+
+@torch.no_grad()
+def quantize_model(
+    model,
+    calibration_ids: torch.Tensor,
+    group: int,
+    percdamp: float = PERCDAMP,
+    batch_size: int = 8,
+    log: Callable[[str], None] | None = None,
+) -> QuantizedModel:
+    """Quantize a float32 ``Qwen2ForCausalLM`` in place, one decoder layer at a time.
+
+    For each layer: run the calibration batches through it and accumulate the
+    Hessians of its seven linears, quantize them, then run the layer again with
+    the quantized weights to get the next layer's inputs. Later layers are thus
+    calibrated on the inputs they will see in the quantized model. Only one
+    layer's Hessians exist at any time. The forward passes run on the model's
+    device, the quantization itself in float64 on the CPU.
+
+    The embedding, which is also the LM head when the two are tied, has no
+    calibration step: it is rounded to nearest. This happens first, because the
+    engine looks tokens up in the quantized matrix. A model with a separate head
+    gets ``lm_head.weight`` rounded instead, the one matrix the engine keeps.
+    """
+    config = model.config
+    if len(set(config.layer_types)) != 1:
+        raise ValueError("models that mix attention types are not supported")
+
+    tied = config.tie_word_embeddings
+    embedding_name = "model.embed_tokens.weight" if tied else "lm_head.weight"
+    embedding = model.model.embed_tokens.weight if tied else model.lm_head.weight
+    matrices = {embedding_name: quantize_rtn(embedding, group)}
+    embedding.copy_(matrices[embedding_name].dequantize())
+    errors = {}
+
+    batches = list(calibration_ids.to(embedding.device).split(batch_size))
+    hidden_states, keywords = _first_layer_inputs(model, batches)
+    for index, layer in enumerate(model.model.layers):
+        linears = {
+            name: module
+            for name, module in layer.named_modules()
+            if isinstance(module, torch.nn.Linear)
+        }
+        hessians = _collect_hessians(layer, linears, hidden_states, keywords)
+        for name, linear in linears.items():
+            hessian = hessians.pop(name)
+            matrix = quantize_gptq(linear.weight, hessian, group, percdamp)
+            rounded = quantize_rtn(linear.weight, group)
+            pair = (
+                output_rms(linear.weight, matrix, hessian),
+                output_rms(linear.weight, rounded, hessian),
+            )
+            full_name = f"model.layers.{index}.{name}.weight"
+            matrices[full_name], errors[full_name] = matrix, pair
+            linear.weight.copy_(matrix.dequantize())
+            if log is not None:
+                log(f"{full_name}: output rms {pair[0]:.6g} (round-to-nearest {pair[1]:.6g})")
+        for i, kwargs in enumerate(keywords):
+            hidden_states[i] = layer(hidden_states[i], **kwargs)
+    return QuantizedModel(matrices, errors)
