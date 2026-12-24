@@ -408,6 +408,8 @@ const KernelTable& avx2_kernels() {
       .quantize_act_q8 = Avx2QuantizeActQ8,
       .gemv_q8_dot = Avx2GemvQ8Dot,
       .gemm_q8_dot = Avx2GemmQ8Dot,
+      .gemv_q8g = Avx2GemvQ8G,
+      .gemm_q8g = Avx2GemmQ8G,
       .rmsnorm_quant_q8 = Avx2RmsNormQuantQ8,
   };
   return table;

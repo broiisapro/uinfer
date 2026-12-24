@@ -19,4 +19,8 @@ void Avx2GemvQ8Dot(const QMatrix8& w, const int8_t* xq, float x_scale, const flo
 void Avx2GemmQ8Dot(const int8_t* xq, const float* x_scales, const QMatrix8& w, const float* bias,
                    float* y, int n, ThreadPool& pool);
 
+void Avx2GemvQ8G(const QMatrix8& w, const float* x, const float* bias, float* y, ThreadPool& pool);
+void Avx2GemmQ8G(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
+                 ThreadPool& pool);
+
 }  // namespace uinfer
