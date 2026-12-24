@@ -34,7 +34,8 @@ Engine contracts (fixed here; the engines implement them):
   section. PyTorch is never used for goldens here.
 
 Suites: ``full`` = threads {1, 4, 10}, 5 repetitions, 10 s gap; ``quick`` =
-thread {4}, 1 repetition, no gap (the <30 s demo run). Default engines are
+thread {4}, 1 repetition, no gap (the <30 s demo run). ``--repetitions``
+replaces the number of a suite. Default engines are
 ``uinfer,llama.cpp,pytorch`` for ``full`` and ``uinfer`` for ``quick``.
 
 ``--phase 1`` (the default) runs f32 and int8 as above. ``--phase 2`` also runs
@@ -653,6 +654,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--int4-model", type=Path, default=None, help="GPTQ .uinfer file for --phase 3 (default: model-int4.uinfer in --model)")
     parser.add_argument("--bandwidth", type=Path, default=None, help="bandwidth microbenchmark JSON for the roofline gate")
     parser.add_argument("--allow-noisy", action="store_true", help="run even when other processes are busy")
+    parser.add_argument("--repetitions", type=int, default=None, help="measured repetitions per point (default: suite)")
     parser.add_argument("--gap-seconds", type=float, default=None, help="idle gap between engines (default: suite)")
     parser.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)
     parser.add_argument("--timeout", type=float, default=3600.0, help="per-invocation timeout in seconds")
@@ -663,6 +665,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     suite = SUITES[args.suite]
     gap = suite["gap_seconds"] if args.gap_seconds is None else args.gap_seconds
+    repetitions = suite["repetitions"] if args.repetitions is None else args.repetitions
+    if repetitions < 1:
+        print("uinfer-bench: --repetitions must be at least 1", file=sys.stderr)
+        return 2
     engines = (
         [engine.strip() for engine in args.engines.split(",") if engine.strip()]
         if args.engines
@@ -725,12 +731,12 @@ def main(argv: list[str] | None = None) -> int:
             if index > 0 and gap > 0:
                 time.sleep(gap)
             if spec:
-                records += bench_spec.run(args.engine, args.model, draft, suite["repetitions"])
+                records += bench_spec.run(args.engine, args.model, draft, repetitions)
                 for record in records:
                     validate_record(record)
             elif engine == "uinfer":
                 records += uinfer_records(
-                    args.engine, args.model, suite["threads"], suite["repetitions"], args.phase,
+                    args.engine, args.model, suite["threads"], repetitions, args.phase,
                     int4_model, metal,
                 )
             elif engine == "llama.cpp":
@@ -738,12 +744,12 @@ def main(argv: list[str] | None = None) -> int:
                     print("uinfer-bench: --llama-bench PATH is required for the llama.cpp engine", file=sys.stderr)
                     return 2
                 records += llamacpp_records(
-                    args.llama_bench, args.gguf_dir, suite["threads"], suite["repetitions"],
+                    args.llama_bench, args.gguf_dir, suite["threads"], repetitions,
                     gpu_layers=METAL_GPU_LAYERS if metal else 0,
                 )
             elif engine == "pytorch":
                 variants = ("mps-bf16",) if metal else PYTORCH_VARIANTS
-                records += pytorch_records(args.model, suite["threads"], suite["repetitions"], variants)
+                records += pytorch_records(args.model, suite["threads"], repetitions, variants)
     except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError) as error:
         print(f"uinfer-bench: engine run failed: {error}", file=sys.stderr)
         return 2

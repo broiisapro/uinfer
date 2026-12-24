@@ -603,6 +603,20 @@ def test_metal_suite_writes_the_three_engines(metal):
     assert all("-ngl 99" in line for line in metal.llama_log.read_text().splitlines())
 
 
+@pytest.mark.parametrize("suite", ["quick", "metal"])
+def test_repetitions_replace_those_of_the_suite(metal, suite):
+    options = ("--gap-seconds", "0", "--llama-bench", str(metal.llama_bench), "--engines", "uinfer,llama.cpp")
+    assert run_bench(metal, "--suite", suite, "--repetitions", "3", *options) == 0
+    assert all("--reps 3" in line for line in metal.uinfer_log.read_text().splitlines())
+    assert all("-r 3" in line for line in metal.llama_log.read_text().splitlines())
+
+
+def test_repetitions_must_be_positive(metal, capsys):
+    assert run_bench(metal, "--repetitions", "0") == 2
+    assert "--repetitions must be at least 1" in capsys.readouterr().err
+    assert not metal.uinfer_log.exists()
+
+
 def test_metal_suite_refuses_a_cpu_only_llama_bench(metal, capsys, monkeypatch):
     # Such a build ignores -ngl, so its numbers would be labelled wrongly.
     monkeypatch.setenv("FAKE_LLAMA_BACKENDS", "CPU")
