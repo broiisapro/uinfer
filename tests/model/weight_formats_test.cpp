@@ -11,7 +11,6 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
-#include <random>
 #include <span>
 #include <string>
 #include <utility>
@@ -34,49 +33,6 @@ using Quant = uinfer::LoadOptions::Quant;
 using uinfer::detail::MatrixSlot;
 
 constexpr int kPrompt = 21;
-
-std::vector<float> Random(std::mt19937& generator, int64_t count, float scale) {
-  std::normal_distribution<float> normal(0.0f, scale);
-  std::vector<float> values(static_cast<size_t>(count));
-  for (float& value : values) {
-    value = normal(generator);
-  }
-  return values;
-}
-
-// A random model whose matrices all have a multiple of 128 columns, which the
-// tiny fixture (64 wide) does not.
-uinfer::Weights WideWeights() {
-  std::mt19937 generator(20240607);
-  uinfer::Weights weights;
-  uinfer::ModelConfig& config = weights.config;
-  config.hidden = 128;
-  config.intermediate = 256;
-  config.n_layers = 2;
-  config.n_heads = 4;
-  config.n_kv_heads = 2;
-  config.head_dim = 32;
-  config.vocab = 97;
-  config.max_pos = 64;
-  config.rms_eps = 1e-6f;
-  config.rope_theta = 1e6;
-  config.tied_embeddings = true;
-  weights.layers.resize(2);
-  *uinfer::detail::EmbeddingSlot(weights).f32 = Random(generator, 97 * 128, 0.5f);
-  weights.final_norm.assign(128, 1.0f);
-  for (int layer = 0; layer < 2; ++layer) {
-    uinfer::LayerWeights& lw = weights.layers[static_cast<size_t>(layer)];
-    lw.attn_norm.assign(128, 1.0f);
-    lw.mlp_norm.assign(128, 0.9f);
-    lw.bq = Random(generator, 128, 0.1f);
-    lw.bk = Random(generator, 64, 0.1f);
-    lw.bv = Random(generator, 64, 0.1f);
-    for (const MatrixSlot& slot : uinfer::detail::LayerSlots(weights, layer)) {
-      *slot.f32 = Random(generator, static_cast<int64_t>(slot.rows) * slot.cols, 0.08f);
-    }
-  }
-  return weights;
-}
 
 std::vector<MatrixSlot> AllSlots(uinfer::Weights& weights) {
   std::vector<MatrixSlot> slots = {uinfer::detail::EmbeddingSlot(weights)};
@@ -172,7 +128,7 @@ TEST(WeightFormats, MatchTheF32ModelWithTheirDequantizedWeights) {
   // Rounding only: a compiler may fuse the multiply and add in one reference
   // loop and not in another, so the last bits can differ.
   constexpr double kRounding = 1e-5;
-  const uinfer::Weights wide = WideWeights();
+  const uinfer::Weights wide = uinfer::test::WideWeights();
   const Logits original = LogitsOf(wide, Quant::F32);
   for (const Quant quant : kComputed) {
     if (quant == Quant::Int8Dot) {
@@ -192,7 +148,7 @@ TEST(WeightFormats, MatchTheF32ModelWithTheirDequantizedWeights) {
 TEST(WeightFormats, ErrorAgainstF32StaysWithinTheFormatsLimit) {
   // Relative error of all logits against the f32 model, for random weights. The
   // limits are about twice what the reference kernels give.
-  const uinfer::Weights wide = WideWeights();
+  const uinfer::Weights wide = uinfer::test::WideWeights();
   const Logits f32 = LogitsOf(wide, Quant::F32);
   const std::pair<Quant, double> limits[] = {
       {Quant::Int8, 0.03},    {Quant::Int8Dot, 0.05},  {Quant::Int8G32, 0.03},
@@ -211,7 +167,7 @@ TEST(WeightFormats, ErrorAgainstF32StaysWithinTheFormatsLimit) {
 }
 
 TEST(WeightFormats, IdenticalForOneAndFourThreads) {
-  const uinfer::Weights wide = WideWeights();
+  const uinfer::Weights wide = uinfer::test::WideWeights();
   for (const Quant quant : kComputed) {
     EXPECT_TRUE(SameBits(LogitsOf(wide, quant, 1), LogitsOf(wide, quant, 4)))
         << uinfer::quant_name(quant);
@@ -226,7 +182,7 @@ TEST(WeightFormats, OneTokenAtATimeMatchesTheWholePrompt) {
     options.backend = uinfer::Backend::Ref;
     options.quant = quant;
     options.threads = 1;
-    const auto model = uinfer::Qwen2Model::from_weights(WideWeights(), options);
+    const auto model = uinfer::Qwen2Model::from_weights(uinfer::test::WideWeights(), options);
     const size_t vocab = static_cast<size_t>(model->config().vocab);
     const std::vector<int32_t> tokens = {5, 80, 13, 13, 42, 7, 0, 96, 31};
     uinfer::KVCache whole(model->config(), 16);
@@ -269,21 +225,24 @@ TEST(WeightFormats, GroupsThatDoNotFitAreNamed) {
 }
 
 TEST(WeightFormats, StoredWeightsAreOnlyUsedAsWhatTheyAre) {
-  uinfer::Weights int8 = WideWeights();
+  uinfer::Weights int8 = uinfer::test::WideWeights();
   uinfer::detail::ConvertWeights(int8, Quant::Int8);
   // Same storage, other kernels.
-  EXPECT_TRUE(SameBits(LogitsOf(int8, Quant::Int8Dot), LogitsOf(WideWeights(), Quant::Int8Dot)));
+  EXPECT_TRUE(SameBits(LogitsOf(int8, Quant::Int8Dot),
+                       LogitsOf(uinfer::test::WideWeights(), Quant::Int8Dot)));
   for (const Quant quant : {Quant::F32, Quant::Int8G32, Quant::Bf16, Quant::Int4Rtn}) {
     const std::string message = ErrorOf([&] { LogitsOf(int8, quant); });
     EXPECT_NE(message.find("int8 weights cannot be used as"), std::string::npos) << message;
   }
 
   // Int4 weights cannot be computed, but ready ones run.
-  EXPECT_NE(ErrorOf([] { LogitsOf(WideWeights(), Quant::Int4); }).find("int4"), std::string::npos);
-  uinfer::Weights int4 = WideWeights();
+  EXPECT_NE(ErrorOf([] { LogitsOf(uinfer::test::WideWeights(), Quant::Int4); }).find("int4"),
+            std::string::npos);
+  uinfer::Weights int4 = uinfer::test::WideWeights();
   uinfer::detail::ConvertWeights(int4, Quant::Int4Rtn);
   int4.quant = Quant::Int4;
-  EXPECT_TRUE(SameBits(LogitsOf(int4, Quant::Int4), LogitsOf(WideWeights(), Quant::Int4Rtn)));
+  EXPECT_TRUE(
+      SameBits(LogitsOf(int4, Quant::Int4), LogitsOf(uinfer::test::WideWeights(), Quant::Int4Rtn)));
 
   // Damaged or doubled storage is refused.
   uinfer::Weights damaged = int8;
@@ -299,7 +258,7 @@ TEST(WeightFormats, StoredWeightsAreOnlyUsedAsWhatTheyAre) {
 
 // Int4 linears come with an int8 or an int4 embedding, whichever is filled.
 TEST(WeightFormats, Int4RunsWithEitherEmbedding) {
-  const uinfer::Weights wide = WideWeights();
+  const uinfer::Weights wide = uinfer::test::WideWeights();
   uinfer::Weights int8_embedding = wide;
   uinfer::detail::ConvertWeights(int8_embedding, Quant::Int4Rtn);
   EXPECT_FALSE(int8_embedding.q_embed.q.empty());
@@ -358,7 +317,7 @@ TEST(WeightFormats, ValuesThatAreNotFiniteAreRefused) {
       if (quant == Quant::Bf16) {
         continue;  // Stores them.
       }
-      uinfer::Weights weights = WideWeights();
+      uinfer::Weights weights = uinfer::test::WideWeights();
       weights.layers[1].w_up[777] = value;
       const std::string message = ErrorOf([&] { LogitsOf(std::move(weights), quant); });
       EXPECT_NE(message.find("model.layers.1.mlp.up_proj.weight"), std::string::npos) << message;
@@ -366,7 +325,7 @@ TEST(WeightFormats, ValuesThatAreNotFiniteAreRefused) {
     }
   }
   // The largest and smallest numbers are fine.
-  uinfer::Weights weights = WideWeights();
+  uinfer::Weights weights = uinfer::test::WideWeights();
   weights.layers[1].w_up[777] = std::numeric_limits<float>::max();
   weights.layers[1].w_up[778] = std::numeric_limits<float>::denorm_min();
   EXPECT_NO_THROW(uinfer::detail::ConvertWeights(weights, Quant::Int8));
@@ -392,7 +351,7 @@ TEST(WeightFormats, LimitsAreCheckedBeforeTheFirstPass) {
 }
 
 TEST(WeightFormats, EveryBackendRunsWhatItClaims) {
-  const Logits expected = LogitsOf(WideWeights(), Quant::F32);
+  const Logits expected = LogitsOf(uinfer::test::WideWeights(), Quant::F32);
   for (const uinfer::Backend backend :
        {uinfer::Backend::Neon, uinfer::Backend::Avx2, uinfer::Backend::Accelerate}) {
     const uinfer::KernelTable* table = uinfer::kernels_for(backend);
@@ -405,14 +364,14 @@ TEST(WeightFormats, EveryBackendRunsWhatItClaims) {
       options.quant = quant;
       options.threads = 2;
       if (!uinfer::detail::SupportsQuant(*table, quant)) {
-        const std::string message =
-            ErrorOf([&] { uinfer::Qwen2Model::from_weights(WideWeights(), options); });
+        const std::string message = ErrorOf(
+            [&] { uinfer::Qwen2Model::from_weights(uinfer::test::WideWeights(), options); });
         EXPECT_NE(message.find(table->name), std::string::npos) << message;
         EXPECT_NE(message.find(uinfer::quant_name(quant)), std::string::npos) << message;
         continue;
       }
-      const auto model = uinfer::Qwen2Model::from_weights(WideWeights(), options);
-      const Logits reference = LogitsOf(WideWeights(), quant);
+      const auto model = uinfer::Qwen2Model::from_weights(uinfer::test::WideWeights(), options);
+      const Logits reference = LogitsOf(uinfer::test::WideWeights(), quant);
       const std::vector<int32_t> token = {3};
       uinfer::KVCache cache(model->config(), 4);
       std::vector<float> logits(static_cast<size_t>(model->config().vocab));

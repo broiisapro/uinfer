@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "uinfer/model.h"
+#include "uinfer/paged_kv.h"
 
 namespace uinfer::detail {
 
@@ -33,6 +34,18 @@ std::shared_ptr<ForwardState> BuildForwardState(Weights weights, const LoadOptio
 /// tie_last_hidden_states behaviour).
 void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, KVCache& cache,
                 std::span<float> logits, bool all_logits, std::vector<float>* hidden_states);
+
+/// The same pass with the keys and values in blocks of `pool` listed in `table`.
+/// `pos0` must equal `table.size`. On any error the table and the pool are left
+/// as they were.
+void RunForwardPaged(ForwardState& state, std::span<const int32_t> tokens, int pos0,
+                     PagedKVPool& pool, BlockTable& table, std::span<float> logits,
+                     bool all_logits);
+
+/// One token of each sequence in `items` in one pass; row b of `logits` belongs
+/// to `items[b]`. On any error no table and no block has changed.
+void RunForwardBatch(ForwardState& state, std::span<const BatchItem> items, PagedKVPool& pool,
+                     std::span<float> logits);
 
 /// Accessors for the state's config, kernel table and pool (the same values
 /// Qwen2Model exposes publicly).

@@ -100,6 +100,19 @@
       "cacheVariables": { "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread -shared-libsan" }
     },
     {
+      "name": "linux-fuzz",
+      "displayName": "Linux fuzzing",
+      "description": "Linux-only: the libFuzzer programs of tests/fuzz with ASan and UBSan",
+      "inherits": "linux-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS": "-O1 -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS": "-O1 -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "UINFER_FUZZ": "ON"
+      }
+    },
+    {
       "name": "x86_64-rosetta",
       "displayName": "macOS x86_64 under Rosetta",
       "description": "Darwin only: cross-build the x86_64 binary and run its tests under Rosetta 2",
@@ -142,6 +155,7 @@
     { "name": "linux-asan", "configurePreset": "linux-asan" },
     { "name": "tsan", "configurePreset": "tsan" },
     { "name": "linux-tsan", "configurePreset": "linux-tsan" },
+    { "name": "linux-fuzz", "configurePreset": "linux-fuzz", "targets": "uinfer_fuzzers" },
     { "name": "x86_64-rosetta", "configurePreset": "x86_64-rosetta" },
     { "name": "openmp", "configurePreset": "openmp" },
     { "name": "linux-arm64", "configurePreset": "linux-arm64" },

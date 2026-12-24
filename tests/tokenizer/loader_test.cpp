@@ -117,3 +117,25 @@ TEST(Tokenizer, AcceptsAMinimalValidTokenizer) {
   EXPECT_EQ(tokenizer.encode("ba"), (std::vector<std::int32_t>{1, 0}));
   EXPECT_FALSE(tokenizer.special_id("<|endoftext|>").has_value());
 }
+
+// One entry with a huge id must not decide how much memory is taken, nor turn
+// into another id when it is cut to 32 bits.
+TEST(Tokenizer, RejectsIdsFarAboveTheNumberOfEntries) {
+  TempTokenizerFile files;
+  const auto load = [&](const std::string& vocab_id, const std::string& added_id) {
+    std::string json =
+        MakeJson("{\"type\":\"NFC\"}", CorrectPreTokenizer(),
+                 "{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":" + vocab_id + "},\"merges\":[]}");
+    json.insert(json.size() - 1,
+                ",\"added_tokens\":[{\"id\":" + added_id + ",\"content\":\"<|end|>\"}]");
+    return uinfer::Tokenizer::from_file(files.Write(json));
+  };
+  for (const std::string id : {"-1", "65539", "2000000000", "2147483647", "4294967301",
+                               "1099511627776", "9223372036854775807", "18446744073709551615"}) {
+    EXPECT_THROW(load(id, "2"), uinfer::Error) << id;
+    EXPECT_THROW(load("1", id), uinfer::Error) << id;
+  }
+  // Gaps are allowed up to 65536 ids above the three entries.
+  EXPECT_EQ(load("65538", "2").encode("b"), (std::vector<std::int32_t>{65538}));
+  EXPECT_EQ(load("1", "65538").special_id("<|end|>"), 65538);
+}

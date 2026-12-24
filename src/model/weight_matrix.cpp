@@ -10,6 +10,11 @@
 
 #include <uinfer/error.h>
 
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace uinfer::detail {
 namespace {
 
@@ -19,6 +24,31 @@ using Quant = LoadOptions::Quant;
 constexpr int kMaxInt8DotCols = 133144;
 
 size_t Elements(int rows, int cols) { return static_cast<size_t>(rows) * cols; }
+
+// Frees `buffer` and gives its pages back to the system at once. The allocator
+// keeps large freed blocks for later, so moving a model's matrices one by one
+// would otherwise need memory for most of them twice.
+template <class T>
+void FreeNow(std::vector<T>& buffer) {
+#if defined(__APPLE__) || defined(__linux__)
+  // Only whole pages inside the buffer: its contents are no longer needed, and
+  // nothing else lies on them.
+  const uintptr_t page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+  const uintptr_t start = reinterpret_cast<uintptr_t>(buffer.data());
+  const uintptr_t first = (start + page - 1) / page * page;
+  const uintptr_t last = (start + buffer.capacity() * sizeof(T)) / page * page;
+  if (last > first) {
+#if defined(__APPLE__)
+    constexpr int kAdvice = MADV_FREE_REUSABLE;
+#else
+    constexpr int kAdvice = MADV_DONTNEED;
+#endif
+    // Only saves memory, so a failure doesn't matter.
+    (void)::madvise(reinterpret_cast<void*>(first), last - first, kAdvice);
+  }
+#endif
+  std::vector<T>().swap(buffer);
+}
 
 // Without branches, so that it costs little for a whole model.
 bool AllFinite(std::span<const float> values) {
@@ -215,7 +245,7 @@ void ConvertWeights(Weights& weights, Quant quant) {
     }
     PrepareSlot(slot, target);
     StoreRows(slot, target, slot.f32->data(), 0, slot.rows);
-    std::vector<float>().swap(*slot.f32);
+    FreeNow(*slot.f32);
   };
   convert(EmbeddingSlot(weights), EmbeddingTarget(quant));
   for (int layer = 0; layer < weights.config.n_layers; ++layer) {
@@ -225,6 +255,62 @@ void ConvertWeights(Weights& weights, Quant quant) {
   }
   weights.quant = quant;
   weights.is_q8 = IsInt8Storage(quant);
+}
+
+MatrixSlot MatrixStorage::slot(std::string name, int rows, int cols) {
+  return {std::move(name), rows, cols, &f32, &q8, &q4, &bf16};
+}
+
+MatrixSlot StackRows(std::string name, const std::vector<MatrixSlot>& parts, Quant quant,
+                     MatrixStorage& out) {
+  const bool is_int8 = IsInt8Storage(quant);
+  const bool is_int4 = quant == Quant::Int4 || quant == Quant::Int4Rtn;
+  const auto group = [&](const MatrixSlot& part) {
+    return is_int8 ? part.q8->group : is_int4 ? part.q4->group : 0;
+  };
+  int rows = 0;
+  for (const MatrixSlot& part : parts) {
+    CheckSlot(part, quant);
+    if (part.cols != parts.front().cols || group(part) != group(parts.front())) {
+      throw Error("Qwen2Model: " + part.name + " and " + parts.front().name +
+                  " must have the same number of columns and the same scale groups");
+    }
+    rows += part.rows;
+  }
+  const int cols = parts.front().cols;
+  const size_t elements = Elements(rows, cols);
+  // Appends one buffer to `to`, whose final size is known, and frees it.
+  const auto append = [](auto& to, auto& from, size_t final_size) {
+    to.reserve(final_size);
+    to.insert(to.end(), from.begin(), from.end());
+    FreeNow(from);
+  };
+
+  out = MatrixStorage{};
+  for (const MatrixSlot& part : parts) {
+    if (is_int8) {
+      const size_t scales = part.q8->scale.size() / static_cast<size_t>(part.rows);
+      out.q8.rows = rows;
+      out.q8.cols = cols;
+      out.q8.group = part.q8->group;
+      append(out.q8.q, part.q8->q, elements);
+      append(out.q8.scale, part.q8->scale, scales * static_cast<size_t>(rows));
+    } else if (is_int4) {
+      const size_t scales = part.q4->scale_f16.size() / static_cast<size_t>(part.rows);
+      out.q4.rows = rows;
+      out.q4.cols = cols;
+      out.q4.group = part.q4->group;
+      append(out.q4.q, part.q4->q, elements / 2);
+      append(out.q4.scale_f16, part.q4->scale_f16, scales * static_cast<size_t>(rows));
+    } else if (quant == Quant::Bf16) {
+      out.bf16.rows = rows;
+      out.bf16.cols = cols;
+      append(out.bf16.w, part.bf16->w, elements);
+    } else {
+      append(out.f32, *part.f32, elements);
+    }
+  }
+  return out.slot(std::move(name), rows, cols);
 }
 
 Linear MakeLinear(const MatrixSlot& slot, Quant quant) {
@@ -243,22 +329,43 @@ Linear MakeLinear(const MatrixSlot& slot, Quant quant) {
   return linear;
 }
 
-LinearInput PrepareInput(const KernelTable& kernels, Quant quant, const float* x, int n, int cols,
-                         InputBuffer& buffer) {
-  LinearInput input;
-  input.x = x;
+LinearInput ReserveInput(Quant quant, const float* x, int n, int cols, InputBuffer& buffer) {
   if (quant != Quant::Int8Dot) {
-    return input;
+    return {.x = x};
   }
   buffer.xq.resize(Elements(n, cols));
   buffer.scales.resize(static_cast<size_t>(n));
-  for (int i = 0; i < n; ++i) {
-    const size_t offset = Elements(i, cols);
+  return {.x = x, .xq = buffer.xq.data(), .scales = buffer.scales.data()};
+}
+
+void PrepareRow(const KernelTable& kernels, Quant quant, const float* x, int row, int cols,
+                InputBuffer& buffer) {
+  if (quant == Quant::Int8Dot) {
+    const size_t offset = Elements(row, cols);
     kernels.quantize_act_q8(x + offset, cols, buffer.xq.data() + offset,
-                            &buffer.scales[static_cast<size_t>(i)]);
+                            &buffer.scales[static_cast<size_t>(row)]);
   }
-  input.xq = buffer.xq.data();
-  input.scales = buffer.scales.data();
+}
+
+void PrepareNormalizedRow(const KernelTable& kernels, Quant quant, const float* x,
+                          const float* norm, float eps, int row, int cols, float* xn,
+                          InputBuffer& buffer) {
+  const size_t offset = Elements(row, cols);
+  if (quant == Quant::Int8Dot && kernels.rmsnorm_quant_q8 != nullptr) {
+    kernels.rmsnorm_quant_q8(x + offset, norm, eps, cols, buffer.xq.data() + offset,
+                             &buffer.scales[static_cast<size_t>(row)]);
+    return;
+  }
+  kernels.rmsnorm(x + offset, norm, xn + offset, cols, eps);
+  PrepareRow(kernels, quant, xn, row, cols, buffer);
+}
+
+LinearInput PrepareInput(const KernelTable& kernels, Quant quant, const float* x, int n, int cols,
+                         InputBuffer& buffer) {
+  const LinearInput input = ReserveInput(quant, x, n, cols, buffer);
+  for (int row = 0; row < n; ++row) {
+    PrepareRow(kernels, quant, x, row, cols, buffer);
+  }
   return input;
 }
 
