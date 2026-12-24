@@ -28,6 +28,9 @@ the kernels' own format). It also adds the measurements that show how close deco
 | #125 | Reader and writer for `.uinfer` files |
 | #127 | Quality checks and speed gates for the new formats, and the bandwidth report |
 | #128 | Packed, cache-blocked f32 GEMM for AVX2 |
+| #142 | Tests that run every NEON code path by name |
+| #144 | `uinfer convert` replaces nothing but `.uinfer` files |
+| #145 | NEON packs the tokens once under the dynamic schedule |
 
 ## How it works
 
@@ -77,7 +80,9 @@ now copy ("pack") their inputs into small panels and work through them tile by t
 
 On NEON a tile is 8 tokens by 12 weight rows. Its 24 running sums, three weight vectors and two token vectors
 use 29 of the 32 registers, and 24 independent sums keep four multiply-add units busy. Tokens and weights are
-both packed, in blocks of 512 columns and 128 tokens. It is used from 8 tokens on.
+both packed, in blocks of 512 columns and 128 tokens. It is used from 8 tokens on. Under `Schedule::Dynamic`
+the packed tokens are shared by all chunks, because up to four chunks per thread would otherwise pack the same
+tokens again; under the static schedule each chunk still packs its own (#145).
 
 On AVX2 `avx2_gemm_f32.cpp` copies the tokens once into panels of 16 and works through them with a kernel of 6 rows
 by 16 tokens: 12 running sums, two registers of tokens and one broadcast weight, 15 of the 16 registers.
@@ -113,7 +118,8 @@ at the end, so a failed write leaves the old file as it was.
 
 `uinfer convert --model DIR --quant Q --out FILE` makes such a file, and every command takes it as `--model`
 (#114). The file says which format it holds, and asking for another one is an error. It has no tokenizer;
-`run`, `chat` and `ppl` look for `tokenizer.json` next to it or in `--tokenizer DIR`.
+`run`, `chat` and `ppl` look for `tokenizer.json` next to it or in `--tokenizer DIR`. `convert` refuses to
+replace an existing file that is not a `.uinfer` file, so it cannot destroy the model it reads (#144).
 
 ### Measuring against the memory limit (#122, #127)
 
@@ -133,6 +139,8 @@ low, which would make the share look better than it is.
 - **Every backend runs the same tests**, `CompiledBackends/QuantKernels.*`. An entry that a backend does not
   have is reported as skipped. The shapes combine wide rows with many tokens, which tiled kernels treat
   separately (#132).
+- **Every NEON path runs by name,** `NeonPaths.*`. A CPU picks only its best path, so a mistake in the others
+  would show up only on an older machine (#142).
 - **Thread pool tests force the order** instead of waiting for it: `ThreadPool.FreeThreadTakesTheRemainingChunks`
   and `ThreadPool.SlowWorkerIsWaitedForAndHoldsOnlyOneChunk` (#113).
 - **`Convert.RoundTripBitExact`** covers every kind of tensor in a `.uinfer` file, and damaged files are
@@ -181,7 +189,7 @@ low, which would make the share look better than it is.
 <!--
 To add, once each is on main (nothing below is described above as if it existed):
 - Every format through the model, fused projections (joined q/k/v and gate/up).
-- NEON int8 decoding with integer digits; minimum of 131072 weights per chunk; packing once per block under the dynamic queue.
+- NEON int8 decoding with integer digits; minimum of 131072 weights per chunk.
 - #120 experimental SME backend, or a note that it was dropped.
 - Results: the idle benchmark, the three gate lines, the bandwidth chart, INT8DOT and BF16 parity lines, load time.
 -->
