@@ -1,4 +1,5 @@
 #include "neon_kernels.h"
+#include "neon_split_gemv.h"
 #include "neon_widen.h"
 
 #include <cstdint>
@@ -22,11 +23,17 @@ void CheckGroups(const QMatrix8& w, const char* kernel) {
 
 }  // namespace
 
-// y[r] = sum_j q[r,j] * scale[r, j / group] * x[j] + bias[r]. Four accumulators
+// y[r] = sum_j q[r,j] * scale[r, j / group] * x[j] + bias[r]. CPUs with
+// SDOT use the digit sums of neon_split_gemv.h. Otherwise four accumulators
 // sum one group, and the group's scale is applied when they join the row's four
 // totals. The order is fixed; rows are partitioned with grain 16.
 void NeonGemvQ8g(const QMatrix8& w, const float* x, const float* bias, float* y, ThreadPool& pool) {
   CheckGroups(w, "gemv_q8g");
+  if (SplitGemv<Int8Codes>(
+          w.q, w.cols, w.scale, w.rows, w.cols, w.group, x, bias, y, [](float s) { return s; },
+          pool)) {
+    return;
+  }
   const int groups = w.cols / w.group;
   pool.parallel_for(0, w.rows, kRowGrain, [&](int64_t begin, int64_t end) {
     for (int64_t r = begin; r < end; ++r) {

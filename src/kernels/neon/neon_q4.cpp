@@ -1,4 +1,5 @@
 #include "neon_kernels.h"
+#include "neon_split_gemv.h"
 #include "neon_widen.h"
 
 #include <cstdint>
@@ -31,14 +32,34 @@ inline int8x16x2_t UnpackCodes(const uint8_t* q) {
   return {{vzip1q_s8(even, odd), vzip2q_s8(even, odd)}};
 }
 
+struct Int4Codes {
+  using Type = uint8_t;
+  static int8x16_t Load(const uint8_t* row, int j) {
+    const uint8x8_t bytes = vld1_u8(row + j / 2);
+    const uint8x8_t low = vand_u8(bytes, vdup_n_u8(15));
+    const uint8x8_t high = vshr_n_u8(bytes, 4);
+    return vsubq_s8(vreinterpretq_s8_u8(vcombine_u8(vzip1_u8(low, high), vzip2_u8(low, high))),
+                    vdupq_n_s8(8));
+  }
+  // Rows are whole groups of at least 32 columns, so there never is a tail.
+  static int8x16_t LoadTail(const uint8_t* /*row*/, int /*j*/, int /*count*/) {
+    return vdupq_n_s8(0);
+  }
+};
+
 }  // namespace
 
-// y[r] = sum_j code[r,j] * scale[r, j / group] * x[j] + bias[r]. x stays f32,
-// so nothing is lost beyond f32 rounding. Eight accumulators sum one group, and
+// y[r] = sum_j code[r,j] * scale[r, j / group] * x[j] + bias[r]. CPUs
+// with SDOT use the digit sums of neon_split_gemv.h. Otherwise x stays f32, so
+// nothing is lost beyond f32 rounding: eight accumulators sum one group, and
 // the group's scale is applied when they join the row's totals. The order is
 // fixed; rows are partitioned with grain 16.
 void NeonGemvQ4(const QMatrix4& w, const float* x, const float* bias, float* y, ThreadPool& pool) {
   CheckGroups(w, "gemv_q4");
+  if (SplitGemv<Int4Codes>(w.q, w.cols / 2, w.scale_f16, w.rows, w.cols, w.group, x, bias, y,
+                           &f16_to_f32, pool)) {
+    return;
+  }
   const int groups = w.cols / w.group;
   pool.parallel_for(0, w.rows, kRowGrain, [&](int64_t begin, int64_t end) {
     for (int64_t r = begin; r < end; ++r) {

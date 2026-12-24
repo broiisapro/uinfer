@@ -13,11 +13,11 @@
 // W * x for integer weights and f32 activations without widening the weights.
 // Internal to src/kernels/neon.
 //
-// x is written as unit * (d0 * 2^21 + d1 * 2^14 + d2 * 2^7 + d3) with digits
-// from -64 to 64 and `unit` a power of two. That is a 27-bit fixed-point copy of
-// x relative to its largest element, finer than the 24 bits of an f32 there. Each
-// digit then takes one SDOT against the raw int8 weights: 4 instructions for 16
-// weights, where widening the weights to f32 takes 14.
+// x is written as unit * (d0 * 2^24 + d1 * 2^16 + d2 * 2^8 + d3) with int8 digits
+// and `unit` a power of two: a 30-bit fixed-point copy of x relative to its
+// largest element, where an f32 keeps 24 bits of each element. Each digit then
+// takes one SDOT against the raw int8 weights: 4 instructions for 16 weights,
+// where widening the weights to f32 takes 14.
 //
 // The sums of digits are exact in int32, so only the last few f32 operations of
 // a row round, always in the same order.
@@ -31,27 +31,37 @@ constexpr int kSplitMaxCols = 8192;
 constexpr int kSplitRows = 4;
 
 // Writes the digits of x as [n / 16 rounded up][4 digits][16], zero padded.
-// Returns false, and leaves the caller to widen, when x is not finite.
+// Returns false, and leaves the caller to widen, when x is not finite or when one
+// element is so much larger than the rest that 30 bits would lose precision in
+// them.
 inline bool SplitActivations(const float* x, int n, int8_t* digits, float* unit) {
   float32x4_t max_v = vdupq_n_f32(0.0f);
+  float64x2_t sum_v = vdupq_n_f64(0.0);
   int j = 0;
   for (; j + 4 <= n; j += 4) {
-    max_v = vmaxq_f32(max_v, vabsq_f32(vld1q_f32(x + j)));
+    const float32x4_t v = vabsq_f32(vld1q_f32(x + j));
+    max_v = vmaxq_f32(max_v, v);
+    sum_v = vaddq_f64(sum_v, vaddq_f64(vcvt_f64_f32(vget_low_f32(v)), vcvt_high_f64_f32(v)));
   }
   float max_abs = vmaxvq_f32(max_v);
+  double sum = vaddvq_f64(sum_v);
   bool finite = std::isfinite(max_abs);
   for (; j < n; ++j) {
     finite = finite && std::isfinite(x[j]);
     max_abs = std::max(max_abs, std::fabs(x[j]));
+    sum += std::fabs(x[j]);
   }
-  if (!finite) {
+  // The rounding error is at most max_abs * 2^-30 per element. It stays below
+  // 1e-6 of the average element, even if the largest one meets a zero weight.
+  constexpr double kMinMeanOverMax = 1e6 * 0x1p-30;
+  if (!finite || (sum - max_abs < kMinMeanOverMax * max_abs * (n - 1))) {
     return false;
   }
   int exponent = 0;
   std::frexp(max_abs, &exponent);  // max_abs < 2^exponent
   exponent = std::max(exponent, -90);
-  const float to_fixed = std::ldexp(1.0f, 27 - exponent);
-  *unit = std::ldexp(1.0f, exponent - 27);
+  const float to_fixed = std::ldexp(1.0f, 30 - exponent);
+  *unit = std::ldexp(1.0f, exponent - 30);
 
   for (j = 0; j < n; j += 16) {
     float padded[16] = {};
@@ -67,9 +77,9 @@ inline bool SplitActivations(const float* x, int n, int8_t* digits, float* unit)
     for (int d = 3; d >= 0; --d) {
       int32x4_t digit[4];
       for (int v = 0; v < 4; ++v) {
-        // The low 7 bits, sign extended; the first digit takes what is left.
-        digit[v] = (d > 0) ? vshrq_n_s32(vshlq_n_s32(rest[v], 25), 25) : rest[v];
-        rest[v] = vshrq_n_s32(vsubq_s32(rest[v], digit[v]), 7);
+        // The low 8 bits, sign extended; the first digit takes what is left.
+        digit[v] = (d > 0) ? vshrq_n_s32(vshlq_n_s32(rest[v], 24), 24) : rest[v];
+        rest[v] = vshrq_n_s32(vsubq_s32(rest[v], digit[v]), 8);
       }
       const int16x8_t low = vcombine_s16(vmovn_s32(digit[0]), vmovn_s32(digit[1]));
       const int16x8_t high = vcombine_s16(vmovn_s32(digit[2]), vmovn_s32(digit[3]));
@@ -139,7 +149,7 @@ bool SplitGemv(const typename Codes::Type* w, int64_t stride, const Scale* scale
     return false;
   }
   const int64_t scales_per_row = (group == cols) ? 1 : cols / group;
-  const float place[4] = {unit * 0x1p21f, unit * 0x1p14f, unit * 0x1p7f, unit};
+  const float place[4] = {unit * 0x1p24f, unit * 0x1p16f, unit * 0x1p8f, unit};
   pool.parallel_for(0, rows, kRowGrain, [&](int64_t begin, int64_t end) {
     const float32x4_t place_v = vld1q_f32(place);
     const auto run = [&]<int Rows>(int64_t r) {
