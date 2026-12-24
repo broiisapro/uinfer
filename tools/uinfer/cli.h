@@ -36,6 +36,8 @@ struct ModelOptions {
   Backend backend = Backend::Auto;
   LoadOptions::Quant quant = LoadOptions::Quant::F32;
   int threads = 0;
+  int efficiency_threads = 0;
+  Schedule schedule = Schedule::Static;
   int max_seq = 2048;
 };
 
@@ -58,8 +60,9 @@ class CommandLine {
   std::set<std::string> flags_;
 };
 
-/// Parses --model/--backend/--quant/--threads/--max-seq. Throws UsageError for
-/// bad values or (when require_model) a missing --model.
+/// Parses --model/--backend/--quant/--threads/--threads-e/--schedule/--max-seq.
+/// Without --schedule, any --threads-e above 0 selects the dynamic schedule.
+/// Throws UsageError for bad values or (when require_model) a missing --model.
 ModelOptions ParseModelOptions(const CommandLine& command_line, bool require_model);
 
 /// Comma-separated token ids, e.g. "1,2,3"; whitespace around ids is ignored.
@@ -71,6 +74,9 @@ double ParseTopP(std::string_view text);
 int ParseCount(std::string_view text, std::string_view name, int minimum);
 uint64_t ParseSeedOption(std::string_view text);
 
+/// The options that load() and from_weights() take.
+LoadOptions ToLoadOptions(const ModelOptions& options);
+
 /// Loads the model directory with the parsed options.
 std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options);
 
@@ -79,6 +85,9 @@ Tokenizer LoadTokenizer(const ModelOptions& options);
 
 /// "f32" or "int8", matching the CLI values and the benchmark record.
 const char* QuantName(LoadOptions::Quant quant);
+
+/// "static" or "dynamic", matching the CLI values and the benchmark record.
+const char* ScheduleName(Schedule schedule);
 
 /// Resolved backend name of a loaded model ("ref", "neon", ...).
 std::string ResolvedBackend(const Qwen2Model& model);
