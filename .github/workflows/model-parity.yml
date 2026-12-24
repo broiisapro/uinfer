@@ -1,10 +1,16 @@
 name: model-parity
 
-# Not required on main. Epic 3 adds the nightly schedule; for now this runs on
-# demand only and exercises the download-and-verify path plus the parity entry
-# point, which exits 2 until its implementation lands.
+# Compares the engine with PyTorch on the real Qwen2.5-0.5B checkpoint, every
+# night and by hand. Not required on main: it downloads about 2 GB when the
+# cache is cold.
 on:
+  schedule:
+    - cron: "17 7 * * *"
   workflow_dispatch:
+
+concurrency:
+  group: model-parity-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -12,33 +18,58 @@ permissions:
 jobs:
   model-parity:
     name: model-parity
-    runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 60
+    runs-on: macos-latest
+    timeout-minutes: 120
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install uv
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "0.13.1"
           enable-cache: false
-      - name: Configure runner environment
+      - name: Set up the build
+        uses: ./.github/actions/native-setup
+        with:
+          cache-name: model-parity
+      - name: Configure the model directories
         run: |
-          echo "/opt/homebrew/bin:/usr/local/bin" >> "$GITHUB_PATH"
-          echo "UINFER_MODEL_DIR=$RUNNER_TEMP/uinfer-models" >> "$GITHUB_ENV"
-      - name: Fetch pinned models
+          {
+            echo "UINFER_MODEL_DIR=$HOME/.cache/uinfer-models"
+            echo "UINFER_GOLDENS_DIR=$RUNNER_TEMP/uinfer-goldens"
+          } >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          cmake --preset release
+          cmake --build --preset release --target uinfer
+          build/release/bin/uinfer info
+      - name: Cache pinned models
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uinfer-models
+          key: models-${{ hashFiles('scripts/models.lock') }}
+      # Also checks the sha256 of every file that came from the cache.
+      - name: Fetch and verify pinned models
         run: ./scripts/fetch_model.sh
-      - name: Run the parity entry point
+      # The full logits are too large to commit, so PyTorch produces them here.
+      # The generator also rewrites the committed summary; put that back, because
+      # it is the reference for the greedy check.
+      - name: Produce the PyTorch reference logits
         run: |
-          set +e
           uv sync --project python --frozen
+          uv run --project python python python/uinfer_validate/golden_logits.py \
+            --model "$UINFER_MODEL_DIR/Qwen2.5-0.5B" --out-dir "$UINFER_GOLDENS_DIR"
+          git checkout -- tests/fixtures/qwen-parity/goldens_summary.json
+      # The first backend also runs the greedy, perplexity and int8 checks.
+      - name: Compare the engine with the reference
+        run: |
           uv run --project python uinfer-parity --check logits,greedy,ppl,int8 \
+            --backends neon,ref,accelerate \
             --model "$UINFER_MODEL_DIR/Qwen2.5-0.5B" \
+            --goldens-dir "$UINFER_GOLDENS_DIR" \
             --engine build/release/bin/uinfer
-          status=$?
-          set -e
-          if [ "$status" -eq 2 ]; then
-            echo "uinfer-parity is not implemented yet (exit 2); this job becomes a real gate when it lands"
-            exit 0
-          fi
-          exit "$status"
+      - name: Show ccache statistics
+        if: always()
+        run: ccache -s
