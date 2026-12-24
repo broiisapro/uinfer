@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <set>
 #include <span>
@@ -281,4 +282,8 @@ TEST(PagedKVPool, RejectsBadSizes) {
   const uinfer::ModelConfig config = uinfer::test::LoadTinyFixture().weights.config;
   EXPECT_THROW(PagedKVPool(config, 0, 16), uinfer::Error);
   EXPECT_THROW(PagedKVPool(config, 1, 0), uinfer::Error);
+  // The size would wrap around to a small one.
+  constexpr int kMost = std::numeric_limits<int>::max();
+  EXPECT_THROW(PagedKVPool(config, kMost, kMost), uinfer::Error);
+  EXPECT_THROW(PagedKVPool(config, 1 << 30, 1 << 30), uinfer::Error);
 }

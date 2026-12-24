@@ -1,6 +1,7 @@
 #include <uinfer/paged_kv.h>
 
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -32,8 +33,15 @@ PagedKVPool::PagedKVPool(const ModelConfig& config, int n_blocks, int block_toke
   RequirePositive(config.head_dim, "config.head_dim");
   RequirePositive(n_blocks, "n_blocks");
   RequirePositive(block_tokens, "block_tokens");
-  const size_t count = static_cast<size_t>(n_blocks) * config.n_layers * config.n_kv_heads *
-                       block_tokens * config.head_dim;
+  size_t count = 1;
+  for (const int factor :
+       {n_blocks, config.n_layers, config.n_kv_heads, block_tokens, config.head_dim}) {
+    if (count > std::numeric_limits<size_t>::max() / sizeof(float) / static_cast<size_t>(factor)) {
+      throw Error("PagedKVPool: " + std::to_string(n_blocks) + " blocks of " +
+                  std::to_string(block_tokens) + " tokens are more than memory can address");
+    }
+    count *= static_cast<size_t>(factor);
+  }
   // Left uninitialised, so a large pool costs memory only for the blocks used.
   k_ = std::make_unique_for_overwrite<float[]>(count);
   v_ = std::make_unique_for_overwrite<float[]>(count);

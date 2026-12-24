@@ -8,6 +8,7 @@
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -202,6 +203,98 @@ TEST(Scheduler, RequestsThatCanNeverRunAreErrors) {
   other.n_kv_heads = 1;
   PagedKVPool wrong(other, 4, 8);
   EXPECT_THROW(Scheduler(*model, wrong, 1), uinfer::Error);
+  // submit() counts on every block of the pool.
+  PagedKVPool used(model->config(), 4, 8);
+  const int block = used.alloc_block();
+  EXPECT_THROW(Scheduler(*model, used, 1), uinfer::Error);
+  used.free_block(block);
+  EXPECT_NO_THROW(Scheduler(*model, used, 1));
+}
+
+TEST(Scheduler, FailingCallbackCostsNobodyElseATokenAndNothingIsRepeated) {
+  const std::unique_ptr<uinfer::Qwen2Model> model = TinyModel();
+  PagedKVPool pool(model->config(), 16, 8);
+  Scheduler scheduler(*model, pool, 3);
+  const std::vector<GenRequest> requests = {Request({3, 1, 4}, 6), Request({2, 7, 1}, 6),
+                                            Request({5}, 4)};
+  std::vector<uint64_t> ids;
+  for (const GenRequest& request : requests) {
+    ids.push_back(scheduler.submit(request).value());
+  }
+  std::map<uint64_t, std::vector<int32_t>> streamed;
+  scheduler.on_token([&](uint64_t id, int32_t token) {
+    streamed[id].push_back(token);
+    if (id != ids[2]) {
+      throw std::runtime_error(id == ids[0] ? "first" : "second");
+    }
+  });
+  int failures = 0;
+  while (!scheduler.idle()) {
+    try {
+      scheduler.step();
+    } catch (const std::runtime_error& error) {
+      EXPECT_STREQ(error.what(), "first");
+      ++failures;
+    }
+  }
+  EXPECT_EQ(failures, 6);
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const std::vector<int32_t> output = scheduler.take_output(ids[i]);
+    EXPECT_EQ(output, Alone(*model, requests[i]));
+    EXPECT_EQ(streamed[ids[i]], output);
+  }
+  EXPECT_EQ(pool.free_blocks(), pool.total_blocks());
+}
+
+// Something else takes the pool's blocks, which is not allowed, but makes the
+// model fail at a known place.
+TEST(Scheduler, StepCanBeRepeatedAfterThePromptOfAnotherRequestFailed) {
+  const std::unique_ptr<uinfer::Qwen2Model> model = TinyModel();
+  PagedKVPool pool(model->config(), 6, 8);
+  Scheduler scheduler(*model, pool, 3);
+  std::map<uint64_t, std::vector<int32_t>> streamed;
+  scheduler.on_token([&](uint64_t id, int32_t token) { streamed[id].push_back(token); });
+  const GenRequest ends = Request({3, 1, 4}, 2);
+  const GenRequest fails = Request(std::vector<int32_t>(33, 5), 3);
+  const uint64_t a = scheduler.submit(ends).value();
+  EXPECT_EQ(scheduler.step(), 1);
+  const uint64_t b = scheduler.submit(fails).value();
+  std::vector<int> taken = {pool.alloc_block(), pool.alloc_block()};
+
+  // `a` gets its last token in the step that fails, and only that one.
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_THROW(scheduler.step(), uinfer::Error);
+    EXPECT_TRUE(scheduler.finished(a));
+    EXPECT_FALSE(scheduler.finished(b));
+    EXPECT_EQ(pool.free_blocks(), 4);
+  }
+  EXPECT_EQ(streamed[a], Alone(*model, ends));
+  EXPECT_EQ(scheduler.take_output(a), Alone(*model, ends));
+
+  for (const int block : taken) {
+    pool.free_block(block);
+  }
+  RunToEnd(scheduler);
+  EXPECT_EQ(streamed[b], Alone(*model, fails));
+  EXPECT_EQ(scheduler.take_output(b), Alone(*model, fails));
+  EXPECT_EQ(pool.free_blocks(), pool.total_blocks());
+}
+
+TEST(Scheduler, RunningRequestsGetTheirTokensBeforeNewPromptsRun) {
+  const std::unique_ptr<uinfer::Qwen2Model> model = TinyModel();
+  PagedKVPool pool(model->config(), 32, 8);
+  Scheduler scheduler(*model, pool, 3);
+  const uint64_t running = scheduler.submit(Request({3, 1, 4}, 8)).value();
+  scheduler.step();
+  ASSERT_TRUE(scheduler.submit(Request(std::vector<int32_t>(40, 5), 2)).has_value());
+  ASSERT_TRUE(scheduler.submit(Request(std::vector<int32_t>(40, 6), 2)).has_value());
+  const int before = pool.free_blocks();
+  std::vector<std::pair<uint64_t, int>> calls;  // With the blocks taken by then.
+  scheduler.on_token(
+      [&](uint64_t id, int32_t) { calls.emplace_back(id, before - pool.free_blocks()); });
+  EXPECT_EQ(scheduler.step(), 3);
+  EXPECT_EQ(calls, (std::vector<std::pair<uint64_t, int>>{
+                       {running, 0}, {running + 1, 5}, {running + 2, 10}}));
 }
 
 TEST(Scheduler, DestructorAndFailingCallbackLoseNoBlocks) {

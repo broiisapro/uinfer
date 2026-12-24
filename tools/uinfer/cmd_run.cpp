@@ -86,7 +86,10 @@ int RunRun(std::span<const std::string> arguments) {
   const bool print_ids = command_line.Has("print-ids");
 
   std::unique_ptr<Qwen2Model> model = LoadModel(options);
-  const bool has_tokenizer = std::filesystem::is_regular_file(TokenizerFile(options));
+  // One that was asked for has to be there. Without it the run would not stop at
+  // the end-of-text token.
+  const bool has_tokenizer =
+      !options.tokenizer.empty() || std::filesystem::is_regular_file(TokenizerFile(options));
   std::optional<Tokenizer> tokenizer;
   std::vector<int32_t> ids;
   if (prompt_text.has_value()) {
