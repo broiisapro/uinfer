@@ -43,6 +43,9 @@ void PrintBenchHelp() {
       "  --backend B      ref, neon, accelerate, avx2 or auto (default: auto)\n"
       "  --quant Q        f32 or int8 (default: f32)\n"
       "  --threads K      worker threads, 0 = performance cores (default: 0)\n"
+      "  --threads-e N    extra threads for efficiency cores (default: 0)\n"
+      "  --schedule S     static or dynamic (default: dynamic with --threads-e,\n"
+      "                   else static); never changes any result\n"
       "  --max-seq L      KV cache capacity in positions (default: 2048)\n");
 }
 
@@ -118,9 +121,10 @@ std::string CompilerDescription() {
 }  // namespace
 
 int RunBench(std::span<const std::string> arguments) {
-  const CommandLine command_line(
-      arguments, {"model", "pp", "tg", "reps", "backend", "quant", "threads", "max-seq"},
-      {"json", "help"});
+  const CommandLine command_line(arguments,
+                                 {"model", "pp", "tg", "reps", "backend", "quant", "threads",
+                                  "threads-e", "schedule", "max-seq"},
+                                 {"json", "help"});
   if (command_line.Has("help")) {
     PrintBenchHelp();
     return 0;
@@ -182,6 +186,8 @@ int RunBench(std::span<const std::string> arguments) {
     record["variant"] = QuantName(options.quant);
     record["backend"] = backend;
     record["threads"] = threads;
+    record["threads_e"] = model->pool().efficiency_threads();
+    record["schedule"] = ScheduleName(model->pool().schedule());
     record["pp"] = pp;
     record["tg"] = tg;
     record["pp_tps"] = {
@@ -204,8 +210,10 @@ int RunBench(std::span<const std::string> arguments) {
     return 0;
   }
 
-  std::printf("uinfer bench backend=%s quant=%s threads=%d pp=%d tg=%d reps=%d\n", backend.c_str(),
-              QuantName(options.quant), threads, pp, tg, reps);
+  std::printf(
+      "uinfer bench backend=%s quant=%s threads=%d (%d efficiency, %s) pp=%d tg=%d reps=%d\n",
+      backend.c_str(), QuantName(options.quant), threads, model->pool().efficiency_threads(),
+      ScheduleName(model->pool().schedule()), pp, tg, reps);
   std::printf("pp tok/s: median=%.2f min=%.2f max=%.2f\n", pp_stats.median, pp_stats.minimum,
               pp_stats.maximum);
   std::printf("tg tok/s: median=%.2f min=%.2f max=%.2f (first generated token excluded)\n",
