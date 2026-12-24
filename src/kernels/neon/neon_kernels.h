@@ -30,6 +30,9 @@ void NeonGemmQ8(const float* x, const QMatrix8& w, const float* bias, float* y, 
 void NeonGemvQ8g(const QMatrix8& w, const float* x, const float* bias, float* y, ThreadPool& pool);
 void NeonGemmQ8g(const float* x, const QMatrix8& w, const float* bias, float* y, int n,
                  ThreadPool& pool);
+void NeonGemvQ4(const QMatrix4& w, const float* x, const float* bias, float* y, ThreadPool& pool);
+void NeonGemmQ4(const float* x, const QMatrix4& w, const float* bias, float* y, int n,
+                ThreadPool& pool);
 
 // Integer dot products. The best implementation this CPU has is chosen once.
 void NeonQuantizeActQ8(const float* x, int n, int8_t* q, float* scale);
