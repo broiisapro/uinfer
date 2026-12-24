@@ -16,6 +16,8 @@
 #include <uinfer/safetensors.h>
 #include <uinfer/tensor.h>
 
+#include "weight_matrix.h"
+
 namespace uinfer {
 namespace {
 
@@ -209,74 +211,38 @@ std::vector<float> LoadF32(const SafetensorsFile& file, const std::string& name,
   return values;
 }
 
-void LoadMatrixQ8(const SafetensorsFile& file, const TensorView& tensor, int rows, int cols,
-                  Q8Matrix& out, SourceBuffer& scratch) {
+// Converts and stores a matrix in blocks of rows straight from the source, so
+// the f32 values in memory never exceed one block.
+void LoadMatrix(const SafetensorsFile& file, const detail::MatrixSlot& slot,
+                const std::vector<int64_t>& shape, LoadOptions::Quant quant,
+                SourceBuffer& scratch) {
+  const TensorView& tensor = RequireTensor(file, slot.name, shape);
+  if (quant == LoadOptions::Quant::F32) {
+    LoadF32(file, tensor, *slot.f32, scratch);
+    return;
+  }
   if (tensor.dtype != DType::F32 && tensor.dtype != DType::BF16) {
     ThrowUnsupportedDtype(tensor);
   }
-  const size_t element_size = dtype_size(tensor.dtype);
-  const size_t bytes_per_row = std::max<size_t>(static_cast<size_t>(cols) * element_size, 1);
-  size_t block_rows = kSourceBlockBytes / bytes_per_row;
-  if (block_rows == 0) {
-    block_rows = 1;
-  }
-
-  Q8Matrix matrix;
-  matrix.rows = rows;
-  matrix.cols = cols;
-  matrix.group = 0;
-  matrix.q.assign(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0);
-  matrix.scale.assign(static_cast<size_t>(rows), 0.0f);
-
-  // Convert and quantize row blocks straight from the source. quantize_rows_q8
-  // derives one scale per row and codes each row independently, so splitting
-  // the matrix gives bit-identical codes and scales to quantizing it whole.
+  detail::PrepareSlot(slot, quant);
+  const size_t cols = static_cast<size_t>(slot.cols);
+  const size_t bytes_per_row = std::max<size_t>(cols * dtype_size(tensor.dtype), 1);
+  const int block_rows = static_cast<int>(std::max<size_t>(kSourceBlockBytes / bytes_per_row, 1));
   std::vector<float>& block = scratch.block;
-  for (size_t first = 0; first < static_cast<size_t>(rows); first += block_rows) {
-    const size_t batch = std::min(block_rows, static_cast<size_t>(rows) - first);
-    const size_t batch_elements = batch * static_cast<size_t>(cols);
-    block.resize(batch_elements);
-    ReadF32Elements(file, tensor, first * static_cast<size_t>(cols), batch_elements, block.data(),
+  for (int first = 0; first < slot.rows; first += block_rows) {
+    const int count = std::min(block_rows, slot.rows - first);
+    const size_t elements = static_cast<size_t>(count) * cols;
+    block.resize(elements);
+    ReadF32Elements(file, tensor, static_cast<size_t>(first) * cols, elements, block.data(),
                     scratch);
-    const Q8Matrix quantized = quantize_rows_q8(block.data(), static_cast<int>(batch), cols);
-    std::copy(quantized.q.begin(), quantized.q.end(), matrix.q.begin() + first * cols);
-    std::copy(quantized.scale.begin(), quantized.scale.end(), matrix.scale.begin() + first);
+    detail::StoreRows(slot, quant, block.data(), first, count);
   }
-  out = std::move(matrix);
-}
-
-void LoadMatrix(const SafetensorsFile& file, const std::string& name,
-                const std::vector<int64_t>& shape, bool quantize, std::vector<float>& out,
-                Q8Matrix& qout, SourceBuffer& scratch) {
-  const TensorView& tensor = RequireTensor(file, name, shape);
-  if (!quantize) {
-    LoadF32(file, tensor, out, scratch);
-    return;
-  }
-  if (shape.size() != 2) {
-    throw Error("Weights::from_safetensors: tensor '" + name + "' is not a matrix");
-  }
-  if (shape[0] > std::numeric_limits<int>::max() || shape[1] > std::numeric_limits<int>::max()) {
-    throw Error("Weights::from_safetensors: tensor '" + name +
-                "' is too large for row-wise quantization");
-  }
-  LoadMatrixQ8(file, tensor, static_cast<int>(shape[0]), static_cast<int>(shape[1]), qout, scratch);
-}
-
-Q8Matrix QuantizeVector(std::vector<float>& values, int rows, int cols, const std::string& name) {
-  if (static_cast<int64_t>(values.size()) != static_cast<int64_t>(rows) * cols) {
-    throw Error("Weights::quantize_q8: " + name + " has " + std::to_string(values.size()) +
-                " elements, expected " + std::to_string(static_cast<int64_t>(rows) * cols));
-  }
-  Q8Matrix matrix = quantize_rows_q8(values.data(), rows, cols);
-  std::vector<float>().swap(values);
-  return matrix;
 }
 
 }  // namespace
 
-Weights Weights::from_safetensors(const SafetensorsFile& file, const ModelConfig& config,
-                                  bool quantize_q8) {
+Weights detail::WeightsFromSafetensors(const SafetensorsFile& file, const ModelConfig& config,
+                                       LoadOptions::Quant quant) {
   ValidateConfig(config);
   const ExpectedShapes expected = ExpectedTensorShapes(config);
   CheckTensorSet(file, expected);
@@ -284,44 +250,40 @@ Weights Weights::from_safetensors(const SafetensorsFile& file, const ModelConfig
   Weights weights;
   weights.config = config;
   SourceBuffer scratch;
-  const auto shape_of = [&expected](const std::string& name) -> const std::vector<int64_t>& {
-    return expected.at(name);
+  const auto load_vector = [&](const std::string& name) {
+    return LoadF32(file, name, expected.at(name), scratch);
+  };
+  const auto load_matrix = [&](const MatrixSlot& slot) {
+    LoadMatrix(file, slot, expected.at(slot.name), quant, scratch);
   };
 
-  const std::string embed_name =
-      config.tied_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
   if (!config.tied_embeddings) {
-    RequireTensor(file, "model.embed_tokens.weight", shape_of("model.embed_tokens.weight"));
+    RequireTensor(file, "model.embed_tokens.weight", expected.at("model.embed_tokens.weight"));
   }
-  LoadMatrix(file, embed_name, shape_of(embed_name), quantize_q8, weights.embed, weights.q_embed,
-             scratch);
-  weights.final_norm = LoadF32(file, "model.norm.weight", shape_of("model.norm.weight"), scratch);
+  load_matrix(EmbeddingSlot(weights));
+  weights.final_norm = load_vector("model.norm.weight");
   weights.layers.resize(static_cast<size_t>(config.n_layers));
   for (int layer = 0; layer < config.n_layers; ++layer) {
     const std::string prefix = "model.layers." + std::to_string(layer) + ".";
     LayerWeights& lw = weights.layers[static_cast<size_t>(layer)];
-    const auto load_vector = [&file, &shape_of, &scratch](const std::string& name) {
-      return LoadF32(file, name, shape_of(name), scratch);
-    };
-    const auto load_matrix = [&file, &shape_of, &scratch, quantize_q8](
-                                 const std::string& name, std::vector<float>& out, Q8Matrix& qout) {
-      LoadMatrix(file, name, shape_of(name), quantize_q8, out, qout, scratch);
-    };
     lw.attn_norm = load_vector(prefix + "input_layernorm.weight");
-    load_matrix(prefix + "self_attn.q_proj.weight", lw.wq, lw.q_wq);
     lw.bq = load_vector(prefix + "self_attn.q_proj.bias");
-    load_matrix(prefix + "self_attn.k_proj.weight", lw.wk, lw.q_wk);
     lw.bk = load_vector(prefix + "self_attn.k_proj.bias");
-    load_matrix(prefix + "self_attn.v_proj.weight", lw.wv, lw.q_wv);
     lw.bv = load_vector(prefix + "self_attn.v_proj.bias");
-    load_matrix(prefix + "self_attn.o_proj.weight", lw.wo, lw.q_wo);
     lw.mlp_norm = load_vector(prefix + "post_attention_layernorm.weight");
-    load_matrix(prefix + "mlp.gate_proj.weight", lw.w_gate, lw.q_gate);
-    load_matrix(prefix + "mlp.up_proj.weight", lw.w_up, lw.q_up);
-    load_matrix(prefix + "mlp.down_proj.weight", lw.w_down, lw.q_down);
+    for (const MatrixSlot& slot : LayerSlots(weights, layer)) {
+      load_matrix(slot);
+    }
   }
-  weights.is_q8 = quantize_q8;
+  weights.quant = quant;
+  weights.is_q8 = IsInt8Storage(quant);
   return weights;
+}
+
+Weights Weights::from_safetensors(const SafetensorsFile& file, const ModelConfig& config,
+                                  bool quantize_q8) {
+  return detail::WeightsFromSafetensors(
+      file, config, quantize_q8 ? LoadOptions::Quant::Int8 : LoadOptions::Quant::F32);
 }
 
 void Weights::quantize_q8() {
@@ -329,27 +291,7 @@ void Weights::quantize_q8() {
     return;
   }
   ValidateConfig(config);
-  const int hidden = config.hidden;
-  const int intermediate = config.intermediate;
-  const int q_dim = config.n_heads * config.head_dim;
-  const int kv_dim = config.n_kv_heads * config.head_dim;
-  if (static_cast<int>(layers.size()) != config.n_layers) {
-    throw Error("Weights::quantize_q8: expected " + std::to_string(config.n_layers) +
-                " layers, got " + std::to_string(layers.size()));
-  }
-  q_embed = QuantizeVector(embed, config.vocab, hidden, "model.embed_tokens.weight");
-  for (int layer = 0; layer < config.n_layers; ++layer) {
-    LayerWeights& lw = layers[static_cast<size_t>(layer)];
-    const std::string prefix = "model.layers." + std::to_string(layer) + ".";
-    lw.q_wq = QuantizeVector(lw.wq, q_dim, hidden, prefix + "self_attn.q_proj.weight");
-    lw.q_wk = QuantizeVector(lw.wk, kv_dim, hidden, prefix + "self_attn.k_proj.weight");
-    lw.q_wv = QuantizeVector(lw.wv, kv_dim, hidden, prefix + "self_attn.v_proj.weight");
-    lw.q_wo = QuantizeVector(lw.wo, hidden, q_dim, prefix + "self_attn.o_proj.weight");
-    lw.q_gate = QuantizeVector(lw.w_gate, intermediate, hidden, prefix + "mlp.gate_proj.weight");
-    lw.q_up = QuantizeVector(lw.w_up, intermediate, hidden, prefix + "mlp.up_proj.weight");
-    lw.q_down = QuantizeVector(lw.w_down, hidden, intermediate, prefix + "mlp.down_proj.weight");
-  }
-  is_q8 = true;
+  detail::ConvertWeights(*this, LoadOptions::Quant::Int8);
 }
 
 }  // namespace uinfer
