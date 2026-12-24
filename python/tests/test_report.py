@@ -234,3 +234,16 @@ def test_readme_without_markers_is_an_error(tmp_path, results_file):
                 str(readme),
             ]
         )
+
+
+def test_mixed_core_rows_are_named_and_left_out_of_the_comparison():
+    plain = make_record("uinfer", "int8", "neon", 10, 1200.0, 80.0)
+    static = {**plain, "threads_e": 6, "schedule": "static"}
+    dynamic = {**plain, "threads_e": 6, "schedule": "dynamic"}
+    table = report.render_table([plain, static, dynamic])
+    assert "| uinfer | int8 | neon | 10 |" in table
+    assert "| uinfer | int8 (6 E-core, static) | neon | 10 |" in table
+    assert "| uinfer | int8 (6 E-core, dynamic) | neon | 10 |" in table
+    mixed = {**static, "threads": 4, "threads_e": 2}
+    q8 = make_record("llama.cpp", "q8_0", "cpu", 4, 500.0, 60.0)
+    assert report.llamacpp_line([mixed, q8]) is None

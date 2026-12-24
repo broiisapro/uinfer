@@ -226,3 +226,140 @@ def test_console_scripts_are_wired():
             pytest.skip(f"{name} console script is not on PATH")
         result = subprocess.run([executable, "--help"], capture_output=True, text=True)
         assert result.returncode == 0
+
+
+# Phase 2 ------------------------------------------------------------------
+
+# The shared stand-in does not know the thread options; this one answers like an
+# engine that does: threads is the total, with threads_e and schedule added.
+MIX_ENGINE = '''
+import json, os, subprocess, sys
+
+arguments = sys.argv[1:]
+result = subprocess.run([sys.executable, FAKE, *arguments], capture_output=True, text=True)
+sys.stderr.write(result.stderr)
+if result.returncode:
+    sys.exit(result.returncode)
+record = json.loads(result.stdout)
+options = dict(zip(arguments[1:], arguments[2:]))
+extra = int(options.get("--threads-e", 0))
+if extra and not os.environ.get("MIX_UNREPORTED"):
+    record["threads"] += extra
+    record["threads_e"] = extra
+    record["schedule"] = options.get("--schedule", "dynamic")
+print(json.dumps(record))
+'''
+
+
+@pytest.fixture()
+def phase2(workspace, monkeypatch):
+    script = workspace.tmp / "mix_engine.py"
+    script.write_text(f"FAKE = {str(FAKE_UINFER)!r}\n{MIX_ENGINE}", encoding="utf-8")
+    make_executable(workspace.engine, script)
+    monkeypatch.setattr(
+        bench_runner, "machine", lambda: {"cpu": "Fake CPU", "p_cores": 3, "e_cores": 5}
+    )
+    monkeypatch.setenv("FAKE_BENCH_LOG", str(workspace.uinfer_log))
+    return workspace
+
+
+def make_record(variant="f32", threads=4, pp=1000.0, tg=30.0, **extra) -> dict:
+    return {
+        "schema": 1,
+        "engine": "uinfer",
+        "variant": variant,
+        "backend": "neon",
+        "threads": threads,
+        "pp": 128,
+        "tg": 128,
+        "pp_tps": {"median": pp, "min": pp, "max": pp},
+        "tg_tps": {"median": tg, "min": tg, "max": tg},
+        "engine_version": "test",
+        "machine": {"cpu": "Fake CPU"},
+        "timestamp": "2026-12-01T00:00:00+00:00",
+        **extra,
+    }
+
+
+def test_phase1_is_the_default_and_adds_nothing(phase2, capsys):
+    assert run_bench(phase2, "--suite", "quick", "--check-gates") == 0
+    output = capsys.readouterr().out
+    assert [line.split("=")[0] for line in output.splitlines() if line.startswith("GATE")] == [
+        "GATE PASS int8_tg128_t4",
+        "GATE PASS int8_over_f32",
+    ]
+    assert len(records_in(phase2)) == 3
+    log = phase2.uinfer_log.read_text(encoding="utf-8")
+    for option in ("--threads-e", "--schedule", "int8-dot", "int8-g32", "bf16"):
+        assert option not in log
+
+
+def test_phase2_adds_quant_rows_and_thread_mixes(phase2):
+    assert run_bench(phase2, "--suite", "quick", "--phase", "2") == 0
+    records = records_in(phase2)
+    assert [(r["variant"], r["threads"]) for r in records[3:6]] == [
+        ("int8-dot", 4),
+        ("int8-g32", 4),
+        ("bf16", 4),
+    ]
+    assert [
+        (r["variant"], r["threads"], r.get("threads_e"), r.get("schedule")) for r in records[6:]
+    ] == [("int8", 3, None, None), ("int8", 8, 5, "static"), ("int8", 8, 5, "dynamic")]
+    log = phase2.uinfer_log.read_text(encoding="utf-8").splitlines()
+    assert [line.split("--threads ")[1].split(" --pp")[0] for line in log[6:]] == [
+        "3",
+        "3 --threads-e 5 --schedule static",
+        "3 --threads-e 5",
+    ]
+
+
+def test_performance_core_row_is_not_run_twice(phase2, monkeypatch):
+    monkeypatch.setattr(bench_runner, "machine", lambda: {"p_cores": 4, "e_cores": 6})
+    assert run_bench(phase2, "--suite", "quick", "--phase", "2") == 0
+    keys = [
+        (r["variant"], r["backend"], r["threads"], r.get("schedule")) for r in records_in(phase2)
+    ]
+    assert len(keys) == len(set(keys)) == 8
+
+
+def test_unknown_core_counts_skip_the_mixes(phase2, capsys, monkeypatch):
+    monkeypatch.setattr(bench_runner, "machine", lambda: {"p_cores": 0, "e_cores": 0})
+    assert run_bench(phase2, "--suite", "quick", "--phase", "2") == 0
+    assert "thread mixes skipped" in capsys.readouterr().out
+    assert len(records_in(phase2)) == 6
+
+
+def test_engine_that_does_not_report_the_mix_is_refused(phase2, capsys, monkeypatch):
+    monkeypatch.setenv("MIX_UNREPORTED", "1")
+    assert run_bench(phase2, "--suite", "quick", "--phase", "2") == 2
+    assert "thread mix" in capsys.readouterr().err
+
+
+def test_records_differing_only_in_schedule_are_told_apart():
+    static = make_record("int8", 10, tg=1.0, threads_e=6, schedule="static")
+    dynamic = make_record("int8", 10, tg=2.0, threads_e=6, schedule="dynamic")
+    plain = make_record("int8", 10, tg=3.0)
+    records = [static, dynamic, plain]
+    find = bench_runner.find_record
+    assert find(records, "int8", "neon", 10, schedule="static") is static
+    assert find(records, "int8", "neon", 10, schedule="dynamic") is dynamic
+    assert find(records, "int8", "neon", 10) is plain
+    assert find([static, dynamic], "int8", "neon", 10) is None
+
+
+def test_gates_never_take_a_mixed_core_record():
+    mixed = [
+        make_record(quant, 4, tg=999.0, threads_e=2, schedule=schedule)
+        for quant in ("int8", "f32")
+        for schedule in ("static", "dynamic")
+    ]
+    llama = {**make_record("q8_0", 4, tg=100.0), "engine": "llama.cpp", "backend": "cpu"}
+    assert bench_runner.percent_of_llamacpp([*mixed, llama]) is None
+    ok, lines = bench_runner.evaluate_gates([*mixed, llama])
+    assert not ok and all("=missing" in line for line in lines)
+    plain = [make_record("int8", 4, tg=80.0), make_record("f32", 4, tg=30.0)]
+    assert bench_runner.percent_of_llamacpp([*mixed, *plain, llama]) == pytest.approx(80.0)
+    assert bench_runner.evaluate_gates([*mixed, *plain])[1] == [
+        "GATE PASS int8_tg128_t4=80.0 tok/s (>=50)",
+        "GATE PASS int8_over_f32=2.67 (>=2.0)",
+    ]

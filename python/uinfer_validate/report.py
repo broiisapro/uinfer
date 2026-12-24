@@ -35,7 +35,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-from uinfer_validate.bench_runner import GATE_THREADS, percent_of_llamacpp  # noqa: E402
+from uinfer_validate.bench_runner import (  # noqa: E402
+    GATE_THREADS,
+    mix_label,
+    percent_of_llamacpp,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RESULTS_DIR = REPO_ROOT / "bench" / "results"
@@ -82,7 +86,7 @@ def render_table(records: list[dict]) -> str:
     lines = [TABLE_HEADER, TABLE_RULE]
     for record in records:
         lines.append(
-            f"| {record['engine']} | {record['variant']} | {record['backend']} | "
+            f"| {record['engine']} | {record['variant']}{mix_label(record)} | {record['backend']} | "
             f"{record['threads']} | {record['pp_tps']['median']:.1f} | "
             f"{record['tg_tps']['median']:.1f} | {record['tg_tps']['min']:.1f} | "
             f"{record['tg_tps']['max']:.1f} |"
@@ -138,7 +142,7 @@ def render_readme_block(records: list[dict], source: Path) -> str:
 def render_png(records: list[dict], path: Path) -> None:
     threads = GATE_THREADS if any(record["threads"] == GATE_THREADS for record in records) else records[0]["threads"]
     selected = [record for record in records if record["threads"] == threads]
-    labels = [f"{record['engine']}\n{record['variant']}" for record in selected]
+    labels = [f"{record['engine']}\n{record['variant']}{mix_label(record)}" for record in selected]
     positions = list(range(len(selected)))
 
     figure, axes = plt.subplots(1, 2, figsize=(10, 4.5))
