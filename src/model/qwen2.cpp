@@ -11,6 +11,7 @@
 
 #include <uinfer/error.h>
 
+#include "kv_view.h"
 #include "qwen2_internal.h"
 #include "rope_table.h"
 
@@ -214,10 +215,13 @@ std::shared_ptr<ForwardState> BuildForwardState(Weights weights, const LoadOptio
   return std::make_shared<ForwardState>(std::move(weights), kernels, options.threads);
 }
 
-void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, KVCache& cache,
-                std::span<float> logits, bool all_logits, std::vector<float>* hidden_states) {
-  const ModelConfig& config = state.config;
-  const KernelTable& kernels = *state.kernels;
+namespace {
+
+// Checks everything about a call that does not depend on where the keys and
+// values are stored, before anything is written.
+void ValidateForwardCall(const ModelConfig& config, std::span<const int32_t> tokens, int pos0,
+                         int max_seq, const ModelConfig& cache_config, size_t logits_size,
+                         bool all_logits) {
   const int n = static_cast<int>(tokens.size());
   if (n < 1) {
     throw Error("Qwen2Model::forward: n must be >= 1, got " + std::to_string(n));
@@ -225,10 +229,9 @@ void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, 
   if (pos0 < 0) {
     throw Error("Qwen2Model::forward: pos0 must be >= 0, got " + std::to_string(pos0));
   }
-  if (pos0 + n > cache.max_seq()) {
+  if (pos0 + n > max_seq) {
     throw Error("Qwen2Model::forward: positions [" + std::to_string(pos0) + ", " +
-                std::to_string(pos0 + n) + ") exceed cache.max_seq() " +
-                std::to_string(cache.max_seq()));
+                std::to_string(pos0 + n) + ") exceed cache.max_seq() " + std::to_string(max_seq));
   }
   if (pos0 + n > config.max_pos) {
     throw Error("Qwen2Model::forward: positions [" + std::to_string(pos0) + ", " +
@@ -236,11 +239,10 @@ void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, 
                 std::to_string(config.max_pos));
   }
   const int64_t logits_needed = all_logits ? static_cast<int64_t>(n) * config.vocab : config.vocab;
-  if (static_cast<int64_t>(logits.size()) < logits_needed) {
-    throw Error("Qwen2Model::forward: logits buffer has " + std::to_string(logits.size()) +
+  if (static_cast<int64_t>(logits_size) < logits_needed) {
+    throw Error("Qwen2Model::forward: logits buffer has " + std::to_string(logits_size) +
                 " elements, expected at least " + std::to_string(logits_needed));
   }
-  const ModelConfig& cache_config = cache.config();
   if (cache_config.n_layers != config.n_layers || cache_config.n_kv_heads != config.n_kv_heads ||
       cache_config.head_dim != config.head_dim) {
     throw Error("Qwen2Model::forward: cache config does not match the model");
@@ -250,7 +252,15 @@ void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, 
       throw Error("Qwen2Model::forward: token id " + std::to_string(token) + " outside [0, vocab)");
     }
   }
+}
 
+// The forward pass over validated input. Reads and writes keys and values only
+// through `kv`; the caller records the new sequence length.
+void RunLayers(ForwardState& state, std::span<const int32_t> tokens, int pos0, const KvView& kv,
+               std::span<float> logits, bool all_logits, std::vector<float>* hidden_states) {
+  const ModelConfig& config = state.config;
+  const KernelTable& kernels = *state.kernels;
+  const int n = static_cast<int>(tokens.size());
   const int hidden = config.hidden;
   const int intermediate = config.intermediate;
   const int n_heads = config.n_heads;
@@ -329,10 +339,10 @@ void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, 
       kernels.rope(q_row, n_heads, head_dim, pos, cos, sin);
       kernels.rope(k_row, n_kv_heads, head_dim, pos, cos, sin);
       for (int h = 0; h < n_kv_heads; ++h) {
-        std::copy(k_row + h * head_dim, k_row + (h + 1) * head_dim, cache.k(layer, h, pos));
+        std::copy(k_row + h * head_dim, k_row + (h + 1) * head_dim, kv.k(layer, h, pos));
         std::copy(state.v.data() + static_cast<int64_t>(i) * kv_dim + h * head_dim,
                   state.v.data() + static_cast<int64_t>(i) * kv_dim + (h + 1) * head_dim,
-                  cache.v(layer, h, pos));
+                  kv.v(layer, h, pos));
       }
     }
 
@@ -342,18 +352,27 @@ void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, 
       float* attn_row = state.attn.data() + static_cast<int64_t>(i) * q_dim;
       const int kv_head = h / groups;
       float* scores = state.scores.data() + static_cast<int64_t>(h) * config.max_pos;
-      const float* k_base = cache.k(layer, kv_head, 0);
-      for (int t = 0; t <= last; ++t) {
-        scores[t] = kernels.dot(q_row + h * head_dim, k_base + static_cast<int64_t>(t) * head_dim,
-                                head_dim) *
-                    attn_scale;
+      for (int begin = 0; begin <= last;) {
+        const int end = kv.run_end(begin, last + 1);
+        const float* k_run = kv.k(layer, kv_head, begin);
+        for (int t = begin; t < end; ++t) {
+          scores[t] = kernels.dot(q_row + h * head_dim,
+                                  k_run + static_cast<int64_t>(t - begin) * head_dim, head_dim) *
+                      attn_scale;
+        }
+        begin = end;
       }
       kernels.softmax(scores, last + 1);
       float* out = attn_row + h * head_dim;
       std::fill(out, out + head_dim, 0.0f);
-      const float* v_base = cache.v(layer, kv_head, 0);
-      for (int t = 0; t <= last; ++t) {
-        kernels.axpy(scores[t], v_base + static_cast<int64_t>(t) * head_dim, out, head_dim);
+      for (int begin = 0; begin <= last;) {
+        const int end = kv.run_end(begin, last + 1);
+        const float* v_run = kv.v(layer, kv_head, begin);
+        for (int t = begin; t < end; ++t) {
+          kernels.axpy(scores[t], v_run + static_cast<int64_t>(t - begin) * head_dim, out,
+                       head_dim);
+        }
+        begin = end;
       }
     };
     if (n == 1) {
@@ -425,8 +444,73 @@ void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, 
                        config.vocab, hidden, state.pool);
     }
   }
+}
 
-  cache.set_size(cache.size() + n);
+// Extends a sequence's block table to `positions` positions. Unless commit() is
+// called, the destructor gives the new blocks back, so any error leaves both
+// the table and the pool as they were.
+class TableGrowth {
+ public:
+  TableGrowth(PagedKVPool& pool, BlockTable& table, int positions)
+      : pool_(pool), table_(table), old_count_(table.blocks.size()) {
+    const size_t needed =
+        (static_cast<size_t>(positions) + pool.block_tokens() - 1) / pool.block_tokens();
+    const size_t missing = needed > old_count_ ? needed - old_count_ : 0;
+    if (missing > static_cast<size_t>(pool.free_blocks())) {
+      throw Error("Qwen2Model::forward_paged: the KV pool is exhausted (" +
+                  std::to_string(missing) + " blocks needed, " +
+                  std::to_string(pool.free_blocks()) + " free)");
+    }
+    table_.blocks.reserve(old_count_ + missing);
+    for (size_t i = 0; i < missing; ++i) {
+      table_.blocks.push_back(pool_.alloc_block());
+    }
+  }
+  ~TableGrowth() {
+    if (committed_) {
+      return;
+    }
+    while (table_.blocks.size() > old_count_) {
+      pool_.free_block(table_.blocks.back());
+      table_.blocks.pop_back();
+    }
+  }
+  TableGrowth(const TableGrowth&) = delete;
+  TableGrowth& operator=(const TableGrowth&) = delete;
+
+  void commit() { committed_ = true; }
+
+ private:
+  PagedKVPool& pool_;
+  BlockTable& table_;
+  size_t old_count_;
+  bool committed_ = false;
+};
+
+}  // namespace
+
+void RunForward(ForwardState& state, std::span<const int32_t> tokens, int pos0, KVCache& cache,
+                std::span<float> logits, bool all_logits, std::vector<float>* hidden_states) {
+  ValidateForwardCall(state.config, tokens, pos0, cache.max_seq(), cache.config(), logits.size(),
+                      all_logits);
+  RunLayers(state, tokens, pos0, KvView(cache), logits, all_logits, hidden_states);
+  cache.set_size(cache.size() + static_cast<int>(tokens.size()));
+}
+
+void RunForwardPaged(ForwardState& state, std::span<const int32_t> tokens, int pos0,
+                     PagedKVPool& pool, BlockTable& table, std::span<float> logits,
+                     bool all_logits) {
+  ValidateForwardCall(state.config, tokens, pos0, state.config.max_pos, pool.config(),
+                      logits.size(), all_logits);
+  if (pos0 != table.size) {
+    throw Error("Qwen2Model::forward_paged: pos0 " + std::to_string(pos0) +
+                " must equal the table's size " + std::to_string(table.size));
+  }
+  const int new_size = pos0 + static_cast<int>(tokens.size());
+  TableGrowth growth(pool, table, new_size);
+  RunLayers(state, tokens, pos0, KvView(pool, table), logits, all_logits, nullptr);
+  growth.commit();
+  table.size = new_size;
 }
 
 const ModelConfig& ForwardStateConfig(const ForwardState& state) { return state.config; }
@@ -477,6 +561,11 @@ ThreadPool& Qwen2Model::pool() { return detail::ForwardStatePool(*impl_->state);
 void Qwen2Model::forward(std::span<const int32_t> tokens, int pos0, KVCache& cache,
                          std::span<float> logits, bool all_logits) {
   detail::RunForward(*impl_->state, tokens, pos0, cache, logits, all_logits, nullptr);
+}
+
+void Qwen2Model::forward_paged(std::span<const int32_t> tokens, int pos0, PagedKVPool& pool,
+                               BlockTable& table, std::span<float> logits, bool all_logits) {
+  detail::RunForwardPaged(*impl_->state, tokens, pos0, pool, table, logits, all_logits);
 }
 
 }  // namespace uinfer
