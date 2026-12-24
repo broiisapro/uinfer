@@ -104,14 +104,14 @@ validated against NumPy-produced goldens.
 
 `ThreadPool(n)` is persistent (n includes the calling thread; workers spin briefly then park on a
 condition variable). `parallel_for(begin, end, grain, fn)` splits `[begin, end)` into at most n contiguous
-chunks whose sizes (except possibly the last) are multiples of `grain`; the partition depends only on (range, grain, n), never on
-timing. The `ref`, `neon` and `avx2` GEMV/GEMM pass `grain = 16` rows so no two threads write the same
+chunks whose sizes (except possibly the last) are multiples of `grain`; the partition depends only on
+(range, grain, n), never on timing. The `ref`, `neon` and `avx2` GEMV/GEMM pass `grain = 16` rows so no two threads write the same
 64-byte cache line of the output; decode attention splits the query heads (`grain = 1`). Reductions are
 never split across threads in Phase 1, so with these backends a given thread count + binary produces
 bit-identical logits run to run (`Determinism.SameOutputTwice` requires bit equality for `ref` and
 `DETERMINISM_NEON_LOGITS_TOL` for `neon` and `avx2`). `accelerate` ignores the pool, leaves GEMV/GEMM
-threading to the vendor library, and is not covered by that test. The default thread count is the number of performance cores
-(`hw.perflevel0.physicalcpu`), else `std::thread::hardware_concurrency()`. `-DUINFER_OPENMP=ON` swaps the
+threading to the vendor library, and is not covered by that test. The default thread count is the number
+of performance cores (`hw.perflevel0.physicalcpu`), else `std::thread::hardware_concurrency()`. `-DUINFER_OPENMP=ON` swaps the
 implementation for `#pragma omp parallel for` behind the same interface.
 
 ### 8. Correctness harness
@@ -131,8 +131,8 @@ Real-model checks (`uinfer-parity --check logits,greedy,ppl,int8`) talk to the e
 CMake ≥ 3.28 + Ninja + `CMakePresets.json`. Presets (configure, build and test share names): `debug`,
 `release`, `asan` (ASan+UBSan), `tsan`, `x86_64-rosetta` (`CMAKE_OSX_ARCHITECTURES=x86_64`, AVX2 backend,
 tests run under Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` so CPUID reports AVX/AVX2), `linux-arm64`, `linux-x64`, `openmp`. Dependencies come from `FetchContent`
-pinned to tag + commit SHA, with a SHA256 of each downloaded archive, in `cmake/Dependencies.cmake` (GoogleTest, Google Benchmark, nlohmann/json,
-utf8proc); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedantic`, plus `-Werror` in every
+pinned to tag + commit SHA, with a SHA256 of each downloaded archive, in `cmake/Dependencies.cmake`
+(GoogleTest, Google Benchmark, nlohmann/json, utf8proc); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedantic`, plus `-Werror` in every
 preset (`cmake/Warnings.cmake` lists exceptions; there are none); formatting: `clang-format` from the pinned PyPI wheel.
 
 CI checks (required on `main`): `build-test`, `sanitizers`, `tsan`, `avx2-x86_64`, `linux-arm64`,
@@ -166,7 +166,7 @@ Interface changes go through a dedicated interface PR before any dependent work.
 
 | Decision | Chosen | Alternatives considered | Why |
 |---|---|---|---|
-| Tokenizer | Own byte-level BPE + utf8proc tables | `tokenizers-cpp` (Rust FFI); `std::regex` pre-tokenizer | Rust toolchain on every target (incl. x86_64/Rosetta and Linux Docker) and a weaker from-scratch claim; `std::regex` lacks `\p{L}`/lookahead and is slow. Fallback documented if exact parity fails. |
+| Tokenizer | Own byte-level BPE + utf8proc tables | `tokenizers-cpp` (Rust FFI); `std::regex` pre-tokenizer | Rust toolchain on every target (incl. x86_64/Rosetta and Linux Docker) and a weaker from-scratch claim; `std::regex` lacks `\p{L}`/lookahead and is slow. |
 | Threading | Own persistent `std::thread` pool, static contiguous row chunks | OpenMP (Homebrew libomp); GCD `dispatch_apply` | Apple clang ships no OpenMP and arm64 libomp cannot link into the x86_64 build; GCD is Apple-only and hides partitioning. Static chunks give determinism and cache-line-safe output writes. OpenMP stays an optional comparison build. |
 | Kernel dispatch | Function-pointer table per backend, chosen once at load | Virtual interface; templates/compile-time backend | One indirect call per kernel is negligible against 0.5–2 GB of weight traffic per token; lets one binary hold several backends for runtime selection and parameterized tests. |
 | Weight precision at rest | f32 copy, or int8 + f32 per-row scales | Keep bf16 mmap and widen on the fly | Phase 1 measures a clean f32 baseline and the int8 speedup; bf16 compute is Phase 2 (FR-2.3). |
