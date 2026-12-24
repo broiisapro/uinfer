@@ -257,7 +257,7 @@ TEST(WeightFormats, StoredWeightsAreOnlyUsedAsWhatTheyAre) {
 
 // Int4 linears come with an int8 or an int4 embedding, whichever is filled.
 TEST(WeightFormats, Int4RunsWithEitherEmbedding) {
-  const uinfer::Weights wide = WideWeights();
+  const uinfer::Weights wide = uinfer::test::WideWeights();
   uinfer::Weights int8_embedding = wide;
   uinfer::detail::ConvertWeights(int8_embedding, Quant::Int4Rtn);
   EXPECT_FALSE(int8_embedding.q_embed.q.empty());
