@@ -7,5 +7,11 @@ endif()
 if(UINFER_HAVE_AVX2)
   add_subdirectory(avx2)
 endif()
+if(UINFER_HAVE_SME)
+  add_subdirectory(sme)
+endif()
+if(UINFER_HAVE_METAL)
+  add_subdirectory(metal)  # uinfer_kernels_metal, links metal_cpp
+endif()
 
 add_subdirectory(ref)
