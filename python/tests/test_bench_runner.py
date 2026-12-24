@@ -569,3 +569,61 @@ def test_phase3_gate_decides_the_exit_code(phase3, capsys, monkeypatch):
     output = capsys.readouterr().out
     assert "GATE PASS int8_tg128_t4=" in output and "GATE FAIL int4" in output
     assert "pp128_f32_speedup" not in output
+
+
+# Metal suite --------------------------------------------------------------
+
+
+@pytest.fixture()
+def metal(workspace, monkeypatch):
+    monkeypatch.setenv("FAKE_LLAMA_BACKENDS", "MTL,CPU")
+    monkeypatch.setenv("FAKE_LLAMA_LOG", str(workspace.llama_log))
+    monkeypatch.setenv("FAKE_BENCH_LOG", str(workspace.uinfer_log))
+
+    def fake_pytorch(model, variant, threads, repetitions, **_):
+        return make_record(variant, threads=0, engine="pytorch", backend="mps"), []
+
+    monkeypatch.setattr(bench_runner, "run_pytorch", fake_pytorch)
+    return workspace
+
+
+def test_metal_suite_writes_the_three_engines(metal):
+    assert run_bench(
+        metal, "--suite", "metal", "--gap-seconds", "0", "--llama-bench", str(metal.llama_bench)
+    ) == 0
+    rows = [(r["engine"], r["variant"], r["backend"]) for r in records_in(metal)]
+    assert rows == [
+        ("uinfer", "f32", "metal"),
+        ("uinfer", "int8", "metal"),
+        ("llama.cpp", "f32-gguf", "metal"),
+        ("llama.cpp", "q8_0", "metal"),
+        ("pytorch", "mps-bf16", "mps"),
+    ]
+    assert all("--backend metal" in line for line in metal.uinfer_log.read_text().splitlines())
+    assert all("-ngl 99" in line for line in metal.llama_log.read_text().splitlines())
+
+
+def test_metal_suite_refuses_a_cpu_only_llama_bench(metal, capsys, monkeypatch):
+    # Such a build ignores -ngl, so its numbers would be labelled wrongly.
+    monkeypatch.setenv("FAKE_LLAMA_BACKENDS", "CPU")
+    assert run_bench(
+        metal, "--suite", "metal", "--gap-seconds", "0", "--llama-bench", str(metal.llama_bench)
+    ) == 2
+    assert "built without Metal" in capsys.readouterr().err
+    assert list(metal.results.iterdir()) == []
+
+
+def test_metal_suite_has_no_gates_and_no_phases(metal, capsys):
+    for option in (("--check-gates",), ("--phase", "2")):
+        assert run_bench(metal, "--suite", "metal", *option) == 2
+        assert "--suite metal" in capsys.readouterr().err
+
+
+def test_llamacpp_percentage_ignores_metal_rows():
+    records = [
+        make_record("int8", tg=40.0),
+        make_record("q8_0", tg=200.0, engine="llama.cpp", backend="metal"),
+        make_record("q8_0", tg=80.0, engine="llama.cpp", backend="cpu"),
+    ]
+    assert bench_runner.percent_of_llamacpp(records) == pytest.approx(50.0)
+    assert bench_runner.percent_of_llamacpp(records[:2]) is None

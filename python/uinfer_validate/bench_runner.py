@@ -59,6 +59,10 @@ The fraction needs ``--bandwidth``, the JSON of the bandwidth microbenchmark,
 and the model's ``config.json`` (see ``bench/roofline.py``). Records from mixed
 cores (``threads_e`` above 0) never count towards a gate.
 
+``--suite metal`` compares the GPU: μInfer f32 and int8 on ``metal``, llama.cpp
+with every layer on the GPU (``--llama-bench`` must be the Metal build of
+``scripts/build_llamacpp.sh --metal``) and PyTorch bf16 on MPS. It has no gates.
+
 ``--phase 3`` instead adds int4/neon from ``--int4-model`` (default
 ``model-int4.uinfer`` in the model directory, written by ``uinfer-gptq``) and::
 
@@ -109,11 +113,14 @@ GATE_THREADS = 4
 SUITES = {
     "full": {"threads": [1, 4, 10], "repetitions": 5, "gap_seconds": 10},
     "quick": {"threads": [4], "repetitions": 1, "gap_seconds": 0},
+    "metal": {"threads": [4], "repetitions": 5, "gap_seconds": 10},
 }
 
 UINFER_VARIANTS = (("f32", "neon"), ("int8", "neon"), ("f32", "accelerate"))
 PHASE2_VARIANTS = (("int8-dot", "neon"), ("int8-g32", "neon"), ("bf16", "neon"))
 INT4_VARIANT = ("int4", "neon")
+METAL_VARIANTS = (("f32", "metal"), ("int8", "metal"))
+METAL_GPU_LAYERS = 99  # more than the model has: all of them
 THREAD_MIX_VARIANT = ("int8", "neon")
 LLAMACPP_VARIANTS = (("f32-gguf", "Qwen2.5-0.5B-f32.gguf"), ("q8_0", "Qwen2.5-0.5B-q8_0.gguf"))
 PYTORCH_VARIANTS = ("cpu-f32", "mps-bf16")
@@ -359,9 +366,12 @@ def uinfer_records(
     repetitions: int,
     phase: int = 1,
     int4_model: Path | None = None,
+    metal: bool = False,
 ) -> list[dict]:
     records = []
     variants = UINFER_VARIANTS + (PHASE2_VARIANTS if phase == 2 else ())
+    if metal:
+        variants = METAL_VARIANTS
     if phase == 3:
         variants += (INT4_VARIANT,)
     for quant, backend in variants:
@@ -376,7 +386,7 @@ def uinfer_records(
 
 
 def llamacpp_records(
-    binary: Path, gguf_dir: Path, threads: list[int], repetitions: int
+    binary: Path, gguf_dir: Path, threads: list[int], repetitions: int, gpu_layers: int = 0
 ) -> list[dict]:
     records = []
     for variant, filename in LLAMACPP_VARIANTS:
@@ -387,22 +397,28 @@ def llamacpp_records(
             )
         for thread_count in threads:
             variant_records, _ = bench_llamacpp.run_llama_bench(
-                binary, model_path, thread_count, pp=PP, tg=TG, repetitions=repetitions
+                binary, model_path, thread_count, pp=PP, tg=TG, repetitions=repetitions,
+                gpu_layers=gpu_layers,
             )
             for record in variant_records:
                 record["variant"] = variant
                 validate_record(record)
                 records.append(record)
                 print(
-                    f"BENCH llama.cpp {variant} t{thread_count}: "
+                    f"BENCH llama.cpp {variant}/{record['backend']} t{thread_count}: "
                     f"pp={record['pp_tps']['median']:.1f} tg={record['tg_tps']['median']:.1f} tok/s"
                 )
     return records
 
 
-def pytorch_records(model: Path, threads: list[int], repetitions: int) -> list[dict]:
+def pytorch_records(
+    model: Path,
+    threads: list[int],
+    repetitions: int,
+    variants: tuple[str, ...] = PYTORCH_VARIANTS,
+) -> list[dict]:
     records = []
-    for variant in PYTORCH_VARIANTS:
+    for variant in variants:
         for thread_count in threads:
             record, _ = run_pytorch(model, variant, thread_count, repetitions)
             validate_record(record)
@@ -444,6 +460,7 @@ def percent_of_llamacpp(records: list[dict]) -> float | None:
         if (
             record["engine"] == "llama.cpp"
             and record["variant"] == "q8_0"
+            and record["backend"] == "cpu"
             and record["threads"] == GATE_THREADS
         ):
             baseline = record["tg_tps"]["median"]
@@ -621,7 +638,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--engines",
         default=None,
-        help="comma-separated uinfer,llama.cpp,pytorch (default: full=all, quick=uinfer)",
+        help="comma-separated uinfer,llama.cpp,pytorch (default: full and metal=all, quick=uinfer)",
     )
     parser.add_argument("--check-gates", action="store_true", help="evaluate the gates and exit 1 on failure")
     parser.add_argument("--phase", type=int, choices=(1, 2, 3), default=1, help="rows to run and gates to check (default: %(default)s)")
@@ -642,11 +659,15 @@ def main(argv: list[str] | None = None) -> int:
     engines = (
         [engine.strip() for engine in args.engines.split(",") if engine.strip()]
         if args.engines
-        else (["uinfer", "llama.cpp", "pytorch"] if args.suite == "full" else ["uinfer"])
+        else (["uinfer", "llama.cpp", "pytorch"] if args.suite in ("full", "metal") else ["uinfer"])
     )
     unknown = [engine for engine in engines if engine not in ("uinfer", "llama.cpp", "pytorch")]
     if unknown:
         print(f"uinfer-bench: unknown engine(s) {unknown}", file=sys.stderr)
+        return 2
+    metal = args.suite == "metal"
+    if metal and (args.check_gates or args.phase != 1):
+        print("uinfer-bench: --suite metal has no gates and no phases", file=sys.stderr)
         return 2
     if args.check_gates and "uinfer" not in engines:
         print("uinfer-bench: --check-gates needs uinfer records; add uinfer to --engines", file=sys.stderr)
@@ -688,15 +709,19 @@ def main(argv: list[str] | None = None) -> int:
             if engine == "uinfer":
                 records += uinfer_records(
                     args.engine, args.model, suite["threads"], suite["repetitions"], args.phase,
-                    int4_model,
+                    int4_model, metal,
                 )
             elif engine == "llama.cpp":
                 if args.llama_bench is None:
                     print("uinfer-bench: --llama-bench PATH is required for the llama.cpp engine", file=sys.stderr)
                     return 2
-                records += llamacpp_records(args.llama_bench, args.gguf_dir, suite["threads"], suite["repetitions"])
+                records += llamacpp_records(
+                    args.llama_bench, args.gguf_dir, suite["threads"], suite["repetitions"],
+                    gpu_layers=METAL_GPU_LAYERS if metal else 0,
+                )
             elif engine == "pytorch":
-                records += pytorch_records(args.model, suite["threads"], suite["repetitions"])
+                variants = ("mps-bf16",) if metal else PYTORCH_VARIANTS
+                records += pytorch_records(args.model, suite["threads"], suite["repetitions"], variants)
     except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError) as error:
         print(f"uinfer-bench: engine run failed: {error}", file=sys.stderr)
         return 2

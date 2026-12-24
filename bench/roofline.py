@@ -154,7 +154,9 @@ def decode_points(
         threads = record["threads"]
         label = f"{record['variant']} {record['backend']} t{threads}{mix_label(record)}"
         size = weight_bytes_per_token(config, record["variant"])
-        if size is None:
+        if record["backend"] == "metal":
+            skipped.append(f"{label}: the bandwidth is the CPU's")
+        elif size is None:
             skipped.append(f"{label}: no byte count for this format")
         elif threads not in bandwidth:
             skipped.append(f"{label}: no bandwidth for {threads} threads")

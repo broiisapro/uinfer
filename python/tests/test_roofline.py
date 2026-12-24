@@ -92,6 +92,13 @@ def test_bandwidth_prefers_the_reported_median(tmp_path):
     assert roofline.read_bandwidth(path) == {4: 30.0}
 
 
+def test_gpu_rows_have_no_place_under_a_cpu_roof():
+    config = roofline.read_model_config(CONFIG_DIR)
+    points, skipped = roofline.decode_points([make_record(backend="metal")], {4: 1e11}, config)
+    assert points == []
+    assert skipped == ["int8 metal t4: the bandwidth is the CPU's"]
+
+
 @pytest.mark.parametrize("rate", [float("nan"), float("inf"), 0.0, -1.0, None])
 def test_bad_bandwidth_is_not_hidden_by_a_good_one(tmp_path, rate):
     bad = bench_entry("bandwidth_a/t4", rate)
