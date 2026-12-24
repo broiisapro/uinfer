@@ -73,12 +73,8 @@ int RunDumpLogits(std::span<const std::string> arguments) {
     SafetensorsFile file = SafetensorsFile::open(options.model / "model.safetensors");
     weights = Weights::from_safetensors(file, config, options.quant == LoadOptions::Quant::Int8);
   }
-  LoadOptions load;
-  load.backend = options.backend;
-  load.quant = options.quant;
-  load.threads = options.threads;
-  load.max_seq = options.max_seq;
-  std::shared_ptr<detail::ForwardState> state = detail::BuildForwardState(std::move(weights), load);
+  std::shared_ptr<detail::ForwardState> state =
+      detail::BuildForwardState(std::move(weights), ToLoadOptions(options));
 
   const int n = static_cast<int>(ids.size());
   const int vocab = config.vocab;

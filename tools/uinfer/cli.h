@@ -74,6 +74,9 @@ double ParseTopP(std::string_view text);
 int ParseCount(std::string_view text, std::string_view name, int minimum);
 uint64_t ParseSeedOption(std::string_view text);
 
+/// The options that load() and from_weights() take.
+LoadOptions ToLoadOptions(const ModelOptions& options);
+
 /// Loads the model directory with the parsed options.
 std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options);
 
