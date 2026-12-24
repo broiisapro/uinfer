@@ -77,6 +77,14 @@ bool SameStorage(Quant a, Quant b) {
   return storage(a) == storage(b);
 }
 
+void RequireTiedEmbeddings(const ModelConfig& config) {
+  if (!config.tied_embeddings) {
+    throw Error(
+        "Qwen2Model: models with a separate output matrix (tie_word_embeddings false in "
+        "config.json) are not supported");
+  }
+}
+
 bool IsUinferFile(const std::filesystem::path& path) {
   std::error_code ignored;
   if (!std::filesystem::is_regular_file(path, ignored)) {
@@ -156,6 +164,7 @@ Weights LoadWeights(const std::filesystem::path& model, Quant quant) {
     return weights;
   }
   const ModelConfig config = ModelConfig::from_json(model / "config.json");
+  RequireTiedEmbeddings(config);
   const SafetensorsFile file = SafetensorsFile::open(model / "model.safetensors");
   return WeightsFromSafetensors(file, config, quant);
 }

@@ -22,6 +22,11 @@ void RequireQuant(const KernelTable& table, LoadOptions::Quant quant);
 /// differ only in the kernels.
 bool SameStorage(LoadOptions::Quant a, LoadOptions::Quant b);
 
+/// Throws Error when the model has a separate output matrix. Weights holds only
+/// one matrix for the token lookup and the output, so such a model would run
+/// with the wrong one and give wrong text without any warning.
+void RequireTiedEmbeddings(const ModelConfig& config);
+
 /// Whether `path` is a regular file that starts with the `.uinfer` magic.
 bool IsUinferFile(const std::filesystem::path& path);
 

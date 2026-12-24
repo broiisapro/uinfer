@@ -66,6 +66,7 @@ void ValidateConfigGeometry(const ModelConfig& config) {
   if (!(config.rope_theta > 0.0)) {
     throw Error("Qwen2Model: rope_theta must be positive");
   }
+  RequireTiedEmbeddings(config);
 }
 
 void ValidateWeights(Weights& weights) {

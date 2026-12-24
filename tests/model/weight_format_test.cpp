@@ -1,10 +1,15 @@
 #include "../../src/model/weight_format.h"
 
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <unistd.h>
+
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <uinfer/error.h>
 #include <uinfer/kernels.h>
@@ -68,4 +73,27 @@ TEST(WeightFormat, Int4FromAModelFolderExplainsItself) {
       ErrorOf([&] { uinfer::Qwen2Model::load(uinfer::test::TinyFixturePath(""), options); });
   EXPECT_NE(message.find("GPTQ"), std::string::npos) << message;
   EXPECT_NE(message.find("int4-rtn"), std::string::npos) << message;
+}
+
+// The one matrix in Weights serves the token lookup and the output, so a model
+// with two different ones must be refused, not run with the wrong one.
+TEST(WeightFormat, SeparateOutputMatrixIsRefused) {
+  uinfer::LoadOptions options;
+  options.backend = uinfer::Backend::Ref;
+  uinfer::Weights untied = uinfer::test::LoadTinyFixture().weights;
+  untied.config.tied_embeddings = false;
+  const std::string message =
+      ErrorOf([&] { uinfer::Qwen2Model::from_weights(std::move(untied), options); });
+  EXPECT_NE(message.find("tie_word_embeddings"), std::string::npos) << message;
+
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("uinfer_untied_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  std::ifstream source(uinfer::test::TinyFixturePath("config.json"));
+  nlohmann::json config = nlohmann::json::parse(source);
+  config["tie_word_embeddings"] = false;
+  std::ofstream(dir / "config.json") << config.dump();
+  const std::string load_message = ErrorOf([&] { uinfer::Qwen2Model::load(dir, options); });
+  std::filesystem::remove_all(dir);
+  EXPECT_NE(load_message.find("tie_word_embeddings"), std::string::npos) << load_message;
 }
