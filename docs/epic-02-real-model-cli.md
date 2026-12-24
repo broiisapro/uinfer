@@ -84,12 +84,22 @@ maximum |Δlogit| of `3.709e-02` and 98.93% teacher-forced top-1 agreement with 
 ### Real-model parity (#93)
 
 `uinfer-parity --model $UINFER_MODEL_DIR/Qwen2.5-0.5B --engine build/release/bin/uinfer
---check logits,greedy,ppl,int8 --backends ref,neon,accelerate` compares the engine with the committed
-Hugging Face fp32 references over the three fixed prompts and the WikiText-2 excerpt, and talks to the
-engine only through the CLI (`dump-logits` → `.npy`, `ppl`, the `run` summary line) (#93). It reports
+--check logits,greedy,ppl,int8 --backends ref,neon,accelerate` compares the engine with Hugging Face
+fp32 references over the three fixed prompts and the WikiText-2 excerpt, and talks to the engine only
+through the CLI (`dump-logits` → `.npy`, `ppl`, the `run` summary line) (#93). It reports
 `PARITY PASS` per backend, `GREEDY PASS`, `PPL PASS` and `INT8 PASS`; the AVX2 backend is checked
 separately under Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` and is informational because Rosetta timings
 are emulated (#93).
+
+The reference logits are too large to commit: the repository holds only their hashes and a summary
+(`tests/fixtures/qwen-parity/goldens_summary.json`). Create them once, after downloading the model and
+before the first `uinfer-parity`. The script also rewrites the summary, which records the thread count and
+the Python version of the machine, so restore the committed one afterwards:
+
+```
+uv run --project python python python/uinfer_validate/golden_logits.py --model "$UINFER_MODEL_DIR/Qwen2.5-0.5B"
+git checkout -- tests/fixtures/qwen-parity/goldens_summary.json
+```
 
 ```
 $ uv run --project python uinfer-parity --model ~/.cache/uinfer-models/Qwen2.5-0.5B \

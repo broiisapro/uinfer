@@ -26,7 +26,8 @@ void PrintConvertHelp() {
       "  --model DIR      model folder\n"
       "  --quant Q        %s\n"
       "                   (int4 files come from uinfer-gptq)\n"
-      "  --out FILE       file to write; replaced only when writing succeeds\n",
+      "  --out FILE       file to write; an older .uinfer file is replaced when\n"
+      "                   writing succeeds, any other file is an error\n",
       QuantChoices().c_str());
 }
 
@@ -43,6 +44,11 @@ int RunConvert(std::span<const std::string> arguments) {
   const std::filesystem::path out = command_line.Require("out");
   if (detail::IsUinferFile(model)) {
     throw Error("'" + model.string() + "' is already a .uinfer file; convert reads a model folder");
+  }
+
+  // The model's own weights could be meant, and nothing else has a copy of them.
+  if (std::filesystem::exists(out) && !detail::IsUinferFile(out)) {
+    throw Error("'" + out.string() + "' exists and is not a .uinfer file, so it is not replaced");
   }
 
   const Weights weights = detail::LoadWeights(model, quant);
