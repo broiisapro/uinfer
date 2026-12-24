@@ -239,7 +239,7 @@ std::vector<int32_t> ParseIds(std::string_view text) {
   return ids;
 }
 
-std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options) {
+LoadOptions ToLoadOptions(const ModelOptions& options) {
   LoadOptions load;
   load.backend = options.backend;
   load.quant = options.quant;
@@ -247,7 +247,11 @@ std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options) {
   load.efficiency_threads = options.efficiency_threads;
   load.schedule = options.schedule;
   load.max_seq = options.max_seq;
-  return Qwen2Model::load(options.model, load);
+  return load;
+}
+
+std::unique_ptr<Qwen2Model> LoadModel(const ModelOptions& options) {
+  return Qwen2Model::load(options.model, ToLoadOptions(options));
 }
 
 Tokenizer LoadTokenizer(const ModelOptions& options) {
