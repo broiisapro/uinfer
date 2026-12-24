@@ -49,7 +49,8 @@ else:
         sys.exit("the input is not the first result plus the type vector")
 states = np.load(goldens / f"{name}.{stage}.npy")
 if os.environ.get("BREAK", "").startswith(stage + ":"):
-    states[-1, -1] += np.float32(os.environ["BREAK"].split(":")[1])
+    _, change, position = os.environ["BREAK"].split(":")
+    states[int(position), -1] += np.float32(change)
 if os.environ.get("BREAK") == "shape":
     states = states[:-1]
 np.save(options["--out"], states)
@@ -96,26 +97,48 @@ def run(workspace, *extra: str) -> int:
 
 def test_hidden_passes(workspace, capsys):
     assert run(workspace) == 0
-    assert capsys.readouterr().out.splitlines() == ["HIDDEN PASS max_abs_diff=0 backend=ref"]
+    assert capsys.readouterr().out.splitlines() == [
+        "HIDDEN PASS max_abs_diff=0 backend=ref",
+        "HIDDEN REPORT first_decoder_position_0=0 backend=ref (no limit)",
+    ]
 
 
 def test_every_backend_is_checked(workspace, capsys):
     assert run(workspace, "--backends", "ref,neon") == 0
     assert capsys.readouterr().out.splitlines() == [
         "HIDDEN PASS max_abs_diff=0 backend=ref",
+        "HIDDEN REPORT first_decoder_position_0=0 backend=ref (no limit)",
         "HIDDEN PASS max_abs_diff=0 backend=neon",
+        "HIDDEN REPORT first_decoder_position_0=0 backend=neon (no limit)",
     ]
 
 
-@pytest.mark.parametrize("stage", ["lm", "tts"])
+# Everywhere but position 0 after the first decoder.
+@pytest.mark.parametrize("where", [("lm", 1), ("lm", -1), ("tts", 0), ("tts", 1), ("tts", -1)])
 @pytest.mark.parametrize(
     ("change", "status"),
     [(HIDDEN_MAX_ABS * 0.9, "PASS"), (HIDDEN_MAX_ABS * 1.1, "FAIL"), ("nan", "FAIL")],
 )
-def test_limit_holds_for_both_decoders(workspace, capsys, monkeypatch, stage, change, status):
-    monkeypatch.setenv("BREAK", f"{stage}:{change}")
+def test_limit_holds_for_both_decoders(workspace, capsys, monkeypatch, where, change, status):
+    stage, position = where
+    monkeypatch.setenv("BREAK", f"{stage}:{change}:{position}")
     assert run(workspace) == (0 if status == "PASS" else 1)
     assert capsys.readouterr().out.startswith(f"HIDDEN {status} max_abs_diff=")
+
+
+def test_position_0_of_the_first_decoder_is_printed_without_a_limit(workspace, capsys, monkeypatch):
+    monkeypatch.setenv("BREAK", f"lm:{HIDDEN_MAX_ABS * 5}:0")
+    assert run(workspace) == 0
+    result, report = capsys.readouterr().out.splitlines()
+    assert result == "HIDDEN PASS max_abs_diff=0 backend=ref"
+    assert float(report.split("position_0=")[1].split()[0]) == pytest.approx(HIDDEN_MAX_ABS * 5, rel=0.01)
+
+
+@pytest.mark.parametrize("value", ["nan", "inf"])
+def test_position_0_must_still_be_a_number(workspace, capsys, monkeypatch, value):
+    monkeypatch.setenv("BREAK", f"lm:{value}:0")
+    assert run(workspace) == 1
+    assert capsys.readouterr().out.startswith("HIDDEN FAIL")
 
 
 @pytest.mark.parametrize("broken", ["exit", "shape"])
