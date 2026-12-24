@@ -230,13 +230,17 @@ void MetalForward::Impl::run(std::span<const int32_t> tokens, int n_logits) {
     const size_t cache_at = l * kv_heads * head_stride;
     pass.rmsnorm(x.get(), layer.attn_norm.get(), xn.get(), n, norm);
     pass.matmul(layer.wq, xn.get(), 0, layer.bq.get(), q.get(), n);
+    pass.independent();
     pass.matmul(layer.wk, xn.get(), 0, layer.bk.get(), k.get(), n);
+    pass.independent();
     pass.matmul(layer.wv, xn.get(), 0, layer.bv.get(), v.get(), n);
     pass.rope(q.get(), q.get(), 0, cos.get(), sin.get(), n,
               {heads, head_dim, pos0, 1, head_dim, heads * head_dim});
     const size_t cache_offset = cache_at + size_t{pos0} * head_dim;
+    pass.independent();
     pass.rope(k.get(), cache_k.get(), cache_offset, cos.get(), sin.get(), n,
               {kv_heads, head_dim, pos0, 1, head_stride, head_dim});
+    pass.independent();
     pass.rope(v.get(), cache_v.get(), cache_offset, cos.get(), sin.get(), n,
               {kv_heads, head_dim, pos0, 0, head_stride, head_dim});
     pass.attention(q.get(), cache_k.get(), cache_v.get(), cache_at, attn.get(), n,
@@ -246,6 +250,7 @@ void MetalForward::Impl::run(std::span<const int32_t> tokens, int n_logits) {
 
     pass.rmsnorm(x.get(), layer.mlp_norm.get(), xn.get(), n, norm);
     pass.matmul(layer.gate, xn.get(), 0, nullptr, gate.get(), n);
+    pass.independent();
     pass.matmul(layer.up, xn.get(), 0, nullptr, up.get(), n);
     pass.silu_mul(gate.get(), up.get(), gate.get(), size_t{n} * U32(config.intermediate));
     pass.matmul(layer.down, gate.get(), 0, nullptr, hidden.get(), n);

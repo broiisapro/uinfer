@@ -277,6 +277,28 @@ TEST_F(MetalDevice, MatmulMatchesRefInEveryFormat) {
   }
 }
 
+// A long product followed by a tiny sum that reads it: without a barrier the sum
+// runs first and sees zeros.
+TEST_F(MetalDevice, CallsSeeTheResultsBeforeThem) {
+  Engine& engine = uinfer::metal::require_engine();
+  constexpr uint32_t kCols = 1 << 20;
+  const std::vector<float> ones(size_t{4} * kCols, 1.0f), zeros(4, 0.0f);
+  uinfer::metal::Matrix w;
+  w.w = engine.make_buffer(ones.data(), ones.size() * 4);
+  w.rows = 4;
+  w.cols = kCols;
+  const Buffer x = engine.make_buffer(ones.data(), size_t{kCols} * 4);
+  const Buffer y = engine.make_buffer(zeros.data(), zeros.size() * 4);
+  const Buffer sum = engine.make_buffer(zeros.data(), zeros.size() * 4);
+  Engine::Pass pass(engine);
+  pass.matmul(w, x.get(), 0, nullptr, y.get(), 1);
+  pass.add(sum.get(), y.get(), 4);
+  pass.finish();
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(static_cast<const float*>(sum->contents())[i], static_cast<float>(kCols)) << i;
+  }
+}
+
 class MetalModel : public MetalDevice {
  protected:
   static uinfer::Weights Load(bool q8) {
