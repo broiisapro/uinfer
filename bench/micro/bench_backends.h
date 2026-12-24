@@ -13,19 +13,22 @@
 #include <uinfer/kernels.h>
 
 #include "../../src/kernels/backends.h"
+#include "gemm_baseline.h"
 
 namespace uinfer::bench {
 
 struct BenchBackend {
   const char* name;
   const KernelTable* table;
+  /// The plain loop to compare this backend's gemm_f32 with, or nullptr.
+  decltype(KernelTable::gemm_f32) gemm_f32_baseline = nullptr;
 };
 
 inline std::vector<BenchBackend> CompiledBackends() {
   std::vector<BenchBackend> backends;
   backends.push_back({"ref", &ref_kernels()});
 #if UINFER_HAVE_NEON
-  backends.push_back({"neon", &neon_kernels()});
+  backends.push_back({"neon", &neon_kernels(), NeonBaselineGemmF32});
 #endif
 #if UINFER_HAVE_ACCELERATE
   backends.push_back({"accelerate", &accelerate_kernels()});
@@ -34,7 +37,13 @@ inline std::vector<BenchBackend> CompiledBackends() {
   // The AVX2 table must only be exercised on a CPU that actually supports
   // AVX2+FMA; kernels_for() performs that CPUID check.
   if (kernels_for(Backend::Avx2) != nullptr) {
-    backends.push_back({"avx2", &avx2_kernels()});
+    backends.push_back({"avx2", &avx2_kernels(), Avx2BaselineGemmF32});
+  }
+#endif
+#if UINFER_HAVE_SME
+  // Same for SME, which not every arm64 CPU has.
+  if (kernels_for(Backend::Sme) != nullptr) {
+    backends.push_back({"sme", &sme_kernels()});
   }
 #endif
   return backends;
