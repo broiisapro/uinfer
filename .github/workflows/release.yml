@@ -59,8 +59,8 @@ jobs:
       PLATFORM: ${{ matrix.platform }}
       PRESET: ${{ matrix.preset }}
       MACHINE: ${{ matrix.machine }}
-      # Compile everything here: no object comes from another run's cache.
-      CCACHE_DISABLE: "1"
+      # Without this the binary would need the runner's own macOS version.
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,6 +70,8 @@ jobs:
         uses: ./.github/actions/native-setup
         with:
           cache-name: release
+          # A release is compiled from scratch, from freshly verified downloads.
+          use-caches: "false"
       - name: Build
         run: |
           if [ "$(uname -m)" != "$MACHINE" ]; then
