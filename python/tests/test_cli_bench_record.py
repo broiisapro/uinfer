@@ -73,6 +73,8 @@ def test_tiny_fixture_bench_json_is_a_valid_record():
     assert record["variant"] == "f32"
     assert record["backend"] == "ref"
     assert record["threads"] == 1
+    assert record["threads_e"] == 0
+    assert record["schedule"] == "static"
     assert record["pp"] == 8
     assert record["tg"] == 8
     for key in ("pp_tps", "tg_tps"):

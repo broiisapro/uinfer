@@ -51,6 +51,9 @@ void PrintPplHelp() {
       "  --backend B      ref, neon, accelerate, avx2 or auto (default: auto)\n"
       "  --quant Q        f32 or int8 (default: f32)\n"
       "  --threads K      worker threads, 0 = performance cores (default: 0)\n"
+      "  --threads-e N    extra threads for efficiency cores (default: 0)\n"
+      "  --schedule S     static or dynamic (default: dynamic with --threads-e,\n"
+      "                   else static); never changes any result\n"
       "  --max-seq L      KV cache capacity in positions (default: 2048)\n");
 }
 
@@ -127,10 +130,10 @@ Score ScoreWindows(Qwen2Model& model, const std::vector<int32_t>& ids,
 }  // namespace
 
 int RunPpl(std::span<const std::string> arguments) {
-  const CommandLine command_line(
-      arguments,
-      {"model", "file", "ids", "ctx", "stride", "backend", "quant", "threads", "max-seq"},
-      {"json", "help"});
+  const CommandLine command_line(arguments,
+                                 {"model", "file", "ids", "ctx", "stride", "backend", "quant",
+                                  "threads", "threads-e", "schedule", "max-seq"},
+                                 {"json", "help"});
   if (command_line.Has("help")) {
     PrintPplHelp();
     return 0;
