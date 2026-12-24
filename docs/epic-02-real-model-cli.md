@@ -93,12 +93,12 @@ are emulated (#93).
 
 The reference logits are too large to commit: the repository holds only their hashes and a summary
 (`tests/fixtures/qwen-parity/goldens_summary.json`). Create them once, after downloading the model and
-before the first `uinfer-parity`. `--hidden` keeps the hidden-state records in the summary, so the
-checkout stays unchanged:
+before the first `uinfer-parity`. The script also rewrites the summary, which records the thread count and
+the Python version of the machine, so restore the committed one afterwards:
 
 ```
-uv run --project python python python/uinfer_validate/golden_logits.py --hidden \
-    --model "$UINFER_MODEL_DIR/Qwen2.5-0.5B"
+uv run --project python python python/uinfer_validate/golden_logits.py --model "$UINFER_MODEL_DIR/Qwen2.5-0.5B"
+git checkout -- tests/fixtures/qwen-parity/goldens_summary.json
 ```
 
 ```
