@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Download and verify the pinned model files listed in scripts/models.lock.
 #
-# Usage: [UINFER_MODEL_DIR=<dir>] scripts/fetch_model.sh [--with 1.5b|vibevoice-rt]
+# Usage: [UINFER_MODEL_DIR=<dir>] scripts/fetch_model.sh [--with NAME]...
+#
+# Without options: Qwen2.5-0.5B and Qwen2.5-0.5B-Instruct (2 GB). Each --with
+# adds something to them:
+#   1.5b            Qwen2.5-1.5B-Instruct (3.1 GB)
+#   wikitext-train  the WikiText-2 training text (6 MB), used for calibration
 #
 # Files land in <dir>/<repo name>/ (default ./models). Files whose sha256
 # already matches the lock are skipped, partial downloads resume, and every
@@ -11,10 +16,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCK="$SCRIPT_DIR/models.lock"
 MODEL_DIR="${UINFER_MODEL_DIR:-./models}"
-MODEL_REPOS=("Qwen/Qwen2.5-0.5B" "Qwen/Qwen2.5-0.5B-Instruct")
+# Each target is a repo of models.lock, or "repo|file" for one file of it.
+TARGETS=("Qwen/Qwen2.5-0.5B" "Qwen/Qwen2.5-0.5B-Instruct")
 
 usage() {
-  echo "usage: $0 [--with 1.5b|vibevoice-rt]" >&2
+  echo "usage: $0 [--with 1.5b|wikitext-train|vibevoice-rt]..." >&2
   exit 2
 }
 
@@ -23,7 +29,11 @@ while [ $# -gt 0 ]; do
     --with)
       shift
       case "${1:-}" in
-        1.5b | vibevoice-rt)
+        1.5b) TARGETS+=("Qwen/Qwen2.5-1.5B-Instruct") ;;
+        wikitext-train)
+          TARGETS+=("Salesforce/wikitext|wikitext-2-raw-v1/train-00000-of-00001.parquet")
+          ;;
+        vibevoice-rt)
           echo "not pinned yet" >&2
           exit 2
           ;;
@@ -32,6 +42,7 @@ while [ $# -gt 0 ]; do
       ;;
     *) usage ;;
   esac
+  shift
 done
 
 [ -f "$LOCK" ] || {
@@ -56,10 +67,11 @@ file_size() { wc -c <"$1" | tr -d ' '; }
 
 fetch_one() {
   local repo="$1" revision="$2" file="$3" want_sha="$4" want_bytes="$5"
-  local dir="$MODEL_DIR/${repo##*/}"
-  local out="$dir/$file"
-  local url="https://huggingface.co/$repo/resolve/$revision/$file"
-  mkdir -p "$dir"
+  local out="$MODEL_DIR/${repo##*/}/$file"
+  local kind=""
+  [ "$repo" = "Salesforce/wikitext" ] && kind="datasets/"
+  local url="https://huggingface.co/$kind$repo/resolve/$revision/$file"
+  mkdir -p "$(dirname "$out")"
 
   if [ -f "$out" ] && [ "$(file_size "$out")" = "$want_bytes" ] &&
     [ "$(sha256_of "$out")" = "$want_sha" ]; then
@@ -83,32 +95,25 @@ fetch_one() {
   printf 'OK   %s/%s (%s bytes)\n' "$repo" "$file" "$got_bytes"
 }
 
-revisions=()
-for repo in "${MODEL_REPOS[@]}"; do
-  revision="$(awk -F'|' -v r="$repo" '!/^#/ && NF >= 5 && $1 == r { print $2; exit }' "$LOCK")"
-  if [ -z "$revision" ]; then
-    echo "ERROR: no lock record for $repo" >&2
-    exit 1
-  fi
-  revisions+=("$revision")
-done
-
-for index in "${!MODEL_REPOS[@]}"; do
-  repo="${MODEL_REPOS[$index]}"
-  found=0
+summary=""
+for target in "${TARGETS[@]}"; do
+  repo="${target%%|*}"
+  only=""
+  [ "$repo" = "$target" ] || only="${target#*|}"
+  found=""
   while IFS='|' read -r r revision file sha bytes; do
     case "$r" in \#* | "") continue ;; esac
     [ "$r" = "$repo" ] || continue
+    [ -z "$only" ] || [ "$file" = "$only" ] || continue
     [ -n "${sha:-}" ] && [ -n "${bytes:-}" ] || continue
-    found=1
+    found="$revision"
     fetch_one "$r" "$revision" "$file" "$sha" "$bytes"
   done <"$LOCK"
-  if [ "$found" != 1 ]; then
-    echo "ERROR: no lock records for $repo" >&2
+  if [ -z "$found" ]; then
+    echo "ERROR: no lock records for $target" >&2
     exit 1
   fi
+  summary="$summary${summary:+ }OK $repo@$found"
 done
 
-printf 'OK %s@%s OK %s@%s\n' \
-  "${MODEL_REPOS[0]}" "${revisions[0]}" \
-  "${MODEL_REPOS[1]}" "${revisions[1]}"
+echo "$summary"
