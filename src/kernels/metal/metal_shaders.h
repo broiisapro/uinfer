@@ -79,8 +79,9 @@ kernel void matvec(device const float* x [[buffer(0)]], device const W1* w [[buf
 }
 
 // 8 tokens times 32 rows for one SIMD group of 32 threads. Unless Whole, the tile may
-// reach past the last token, row and column, where it computes with zeros.
-template <typename W4, typename W1, bool Scaled, bool Whole>
+// reach past the last token, row and column, where it computes with zeros. `L` holds
+// every weight exactly.
+template <typename W4, typename W1, typename L, bool Scaled, bool Whole>
 kernel void matmul(device const float* x [[buffer(0)]], device const W1* w [[buffer(1)]],
                    device const float* scale [[buffer(2)]], device const float* bias [[buffer(3)]],
                    device float* y [[buffer(4)]], constant MatmulParams& p [[buffer(5)]],
@@ -94,7 +95,8 @@ kernel void matmul(device const float* x [[buffer(0)]], device const W1* w [[buf
   const uint r0 = p.first_row + tile.x * 32;
   device const float* xt = x + ulong(t0) * p.cols;
   // First the weights [row][column], then the sums [chain][token][row].
-  threadgroup float* shared = (threadgroup float*)local;
+  threadgroup vec<L, 4>* weights = (threadgroup vec<L, 4>*)local;
+  threadgroup float* sums = (threadgroup float*)local;
   threadgroup float4* tokens = local + 32 * kSpan / 4;  // [token][column], unless Whole.
 
   // Each thread owns two times four rows of the result.
@@ -107,9 +109,9 @@ kernel void matmul(device const float* x [[buffer(0)]], device const W1* w [[buf
     for (uint i = 0; i < kSpan / 4; ++i) {
       device const W1* from = w + ulong(row) * p.cols;
       const uint j = first + i * 4;
-      local[lane * kSpan / 4 + i] = Whole          ? float4(*(device const W4*)(from + j))
-                                    : row < p.rows ? padded<W4, W1>(from, j, p.cols)
-                                                   : float4(0.0f);
+      weights[lane * kSpan / 4 + i] = vec<L, 4>(Whole          ? float4(*(device const W4*)(from + j))
+                                                : row < p.rows ? padded<W4, W1>(from, j, p.cols)
+                                                               : float4(0.0f));
     }
     if (!Whole) {
       for (uint at = lane; at < 8 * kSpan / 4; at += 32) {
@@ -133,21 +135,21 @@ kernel void matmul(device const float* x [[buffer(0)]], device const W1* w [[buf
           simdgroup_load(xm, (threadgroup const float*)tokens + j, kSpan);
         }
         for (uint b = 0; b < 4; ++b) {
-          simdgroup_float8x8 wm;
-          simdgroup_load(wm, shared + b * 8 * kSpan + j, kSpan, 0, true);
+          simdgroup_matrix<L, 8, 8> wm;
+          simdgroup_load(wm, (threadgroup const L*)weights + b * 8 * kSpan + j, kSpan, 0, true);
           simdgroup_multiply_accumulate(acc[c][b], xm, wm, acc[c][b]);
         }
       }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     for (uint c = 0; c < kChains; ++c) {
-      for (uint b = 0; b < 4; ++b) simdgroup_store(acc[c][b], shared + c * 256 + b * 8, 32);
+      for (uint b = 0; b < 4; ++b) simdgroup_store(acc[c][b], sums + c * 256 + b * 8, 32);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint i = 0; i < 2; ++i) {
-      threadgroup const float4* sums = local + lane + i * 32;
-      float4 v = (sums[0] + sums[64]) + (sums[128] + sums[192]);
+      threadgroup const float4* own = local + lane + i * 32;
+      float4 v = (own[0] + own[64]) + (own[128] + own[192]);
       uint level = 0;
       for (uint n = round % kRounds; (n & 1) != 0; n >>= 1) v = joined[level++][i] + v;
       if (level == 3) {
@@ -186,21 +188,21 @@ kernel void matmul(device const float* x [[buffer(0)]], device const W1* w [[buf
   template [[host_name("matvec_" NAME "_" #NR)]] kernel void matvec<W4, W1, SCALED, NR>(           \
       device const float*, device const W1*, device const float*, device const float*,             \
       device float*, constant MatmulParams&, uint2, uint, uint);
-#define UINFER_MATMUL(NAME, KIND, W4, W1, SCALED, WHOLE)                                           \
-  template [[host_name("matmul_" NAME "_" KIND)]] kernel void matmul<W4, W1, SCALED, WHOLE>(       \
+#define UINFER_MATMUL(NAME, KIND, W4, W1, L, SCALED, WHOLE)                                           \
+  template [[host_name("matmul_" NAME "_" KIND)]] kernel void matmul<W4, W1, L, SCALED, WHOLE>(       \
       device const float*, device const W1*, device const float*, device const float*,             \
       device float*, constant MatmulParams&, threadgroup float4*, uint2, uint);
-#define UINFER_PRODUCTS(NAME, W4, W1, SCALED)                                                      \
+#define UINFER_PRODUCTS(NAME, W4, W1, L, SCALED)                                                      \
   UINFER_MATVEC(NAME, W4, W1, SCALED, 4)                                                           \
   UINFER_MATVEC(NAME, W4, W1, SCALED, 1)                                                           \
-  UINFER_MATMUL(NAME, "whole", W4, W1, SCALED, true)                                               \
-  UINFER_MATMUL(NAME, "padded", W4, W1, SCALED, false)
+  UINFER_MATMUL(NAME, "whole", W4, W1, L, SCALED, true)                                               \
+  UINFER_MATMUL(NAME, "padded", W4, W1, L, SCALED, false)
 
-UINFER_PRODUCTS("f32", packed_float4, float, false)
-UINFER_PRODUCTS("f16", packed_half4, half, false)
-UINFER_PRODUCTS("q8", packed_char4, char, true)
+UINFER_PRODUCTS("f32", packed_float4, float, float, false)
+UINFER_PRODUCTS("f16", packed_half4, half, half, false)
+UINFER_PRODUCTS("q8", packed_char4, char, half, true)
 #if __METAL_VERSION__ >= 310
-UINFER_PRODUCTS("bf16", packed_bfloat4, bfloat, false)
+UINFER_PRODUCTS("bf16", packed_bfloat4, bfloat, bfloat, false)
 #endif
 
 struct NormParams { uint n; float eps; };
@@ -276,32 +278,42 @@ kernel void attention(device const float* q [[buffer(0)]], device const float* k
   device const float* values = v + kv_offset;
   const float to_score = 1.0f / precise::sqrt(float(p.head_dim));
 
-  float largest = -INFINITY;
-  for (uint t = lane; t < positions; t += lanes) {
-    float score = 0.0f;
+  // Four sums side by side, so that an addition need not wait for the last one.
+  const uint quads = p.head_dim / 4;
+  const auto score_of = [&](uint t) {
     device const float* key = keys + ulong(t) * p.head_dim;
-    for (uint i = 0; i < p.head_dim; ++i) score = fma(qh[i], key[i], score);
-    largest = max(largest, score * to_score);
-  }
+    float4 acc = float4(0.0f);
+    for (uint i = 0; i < quads; ++i) {
+      acc = fma(float4(((device const packed_float4*)qh)[i]),
+                float4(((device const packed_float4*)key)[i]), acc);
+    }
+    float score = (acc.x + acc.y) + (acc.z + acc.w);
+    for (uint i = quads * 4; i < p.head_dim; ++i) score = fma(qh[i], key[i], score);
+    return score * to_score;
+  };
+
+  float largest = -INFINITY;
+  for (uint t = lane; t < positions; t += lanes) largest = max(largest, score_of(t));
   largest = simd_max(largest);
 
   float total = 0.0f;
-  float sum[kMaxHeadDim];
-  for (uint i = 0; i < p.head_dim; ++i) sum[i] = 0.0f;
+  float4 sum[(kMaxHeadDim + 3) / 4];
+  const uint parts = (p.head_dim + 3) / 4;
+  for (uint i = 0; i < parts; ++i) sum[i] = float4(0.0f);
   for (uint t = lane; t < positions; t += lanes) {
-    float score = 0.0f;
-    device const float* key = keys + ulong(t) * p.head_dim;
-    for (uint i = 0; i < p.head_dim; ++i) score = fma(qh[i], key[i], score);
-    const float a = precise::exp(score * to_score - largest);
+    const float a = precise::exp(score_of(t) - largest);
     total += a;
     device const float* value = values + ulong(t) * p.head_dim;
-    for (uint i = 0; i < p.head_dim; ++i) sum[i] = fma(a, value[i], sum[i]);
+    for (uint i = 0; i < parts; ++i) {
+      sum[i] = fma(a, padded<packed_float4, float>(value, i * 4, p.head_dim), sum[i]);
+    }
   }
   total = simd_sum(total);
   device float* to = out + (ulong(token) * p.heads + head) * p.head_dim;
-  for (uint i = 0; i < p.head_dim; ++i) {
-    const float joined = simd_sum(sum[i]);
-    if (lane == 0) to[i] = joined / total;
+  for (uint i = 0; i < parts; ++i) {
+    const float4 joined = simd_sum(sum[i]);
+    if (lane != 0) continue;
+    for (uint c = 0; c < 4 && i * 4 + c < p.head_dim; ++c) to[i * 4 + c] = joined[c] / total;
   }
 }
 
