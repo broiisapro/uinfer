@@ -12,17 +12,21 @@ work is cut differently.
 | #119 | The kernels and `MetalForward` |
 | #152 | A nightly build and test on GitHub's Macs |
 | #161 | More GPU threads per product and norm, and independent calls side by side |
+| #164 | `--backend metal` in `run`, `chat`, `ppl`, `bench` and `dump-logits` |
 
-## How to build it
+## How to use it
 
 ```
 cmake --preset release-metal && cmake --build --preset release-metal
 ctest --preset release-metal -R Metal
+./build/release-metal/bin/uinfer run --model models/Qwen2.5-0.5B --backend metal --quant int8 \
+  --prompt "The capital of France is" -n 16
 ```
 
 The shaders are a string (`metal_shaders.h`) that the system compiles when a kernel is first used, so no Metal
 toolchain is needed. metal-cpp, Apple's C++ interface, is fetched only when the option is on. A build without it
-has no Metal: `metal_available()` is false and everything else throws `metal backend unavailable: …`.
+has no Metal: `metal_available()` is false, and `--backend metal` ends with `metal backend unavailable: …`
+before it reads the model.
 
 ## How it works
 
@@ -70,6 +74,12 @@ MLP's gate and up products. `Pass::independent()` marks them.
 The same change gave each product tile and each norm a SIMD group of its own. Before, one thread computed four rows
 of a product, and a single thread computed a whole norm, which left most of the GPU idle while decoding.
 
+### Inside the model (#164)
+
+`Qwen2Model` hands its calls to a `MetalSession`, which owns the `MetalForward`. The caller's `KVCache` only counts
+positions, because the keys and values are on the GPU. The session remembers `KVCache::id()`, so another cache, or a
+copy, can't continue a sequence that isn't its own; that is an error.
+
 ## Results
 
 Qwen2.5-0.5B on an M5 GPU, 200 positions, against the same weights computed in double precision (#161). The top
@@ -80,6 +90,10 @@ token was the same at all 200 positions.
 | Metal | 0.000077 | 0.000141 |
 | NEON, whole prompt at once | 0.000569 | 0.000281 |
 | NEON, one token at a time | 0.000105 | 0.000088 |
+
+**Against PyTorch,** through the whole program with `--backend metal`, f32 (#164): the largest difference of a logit was
+0.000298, with a limit of 0.01 (`METAL_MAX_ABS`). The top token was the same at every position, and greedy decoding gave
+the same tokens for all three prompts.
 
 **No speed is claimed yet.** So far it was only measured on a busy machine. A comparison with the other engines
 needs an idle one.
@@ -92,16 +106,18 @@ needs an idle one.
   `TruncateMatchesFreshRun` compare bits.
 - `MetalDevice.CallsSeeTheResultsBeforeThem` runs a long product and then a sum that reads it. Without the barrier the
   same calls gave wrong results in 20 of 20 runs (#161).
+- `MetalSession.RunsLikeAProcessorBackend` and `MetalSession.OnlyTheCacheThatStartedGoesOn` check the connection to
+  the model.
 - `macos-sanitizers.yml` builds and tests the backend every night. The job fails when no test found a usable GPU, so
   a green run means that they ran.
 
 ## Known limits
 
-- **No command uses it yet.** `--backend metal` answers that the backend is not available; only the tests call
-  `MetalForward`.
-- It has not been compared with PyTorch's logits yet. The limit for that is `METAL_MAX_ABS`, 0.01.
+- `serve`, `dump-hidden`, batches and paged caches don't support it.
+- `--backend auto` never chooses it.
+- int8 was compared with double precision, but not with PyTorch.
 - Pull requests don't build it; only the nightly job does.
-- The int4, grouped int8 and int8-dot formats don't run on it, and it runs one sequence at a time.
+- The int4, grouped int8 and int8-dot formats don't run on it, and one model holds one sequence.
 - `head_dim` can be at most 256.
 - The accuracy was measured on an M5 only.
 - The weights exist twice until the caller frees its copy.
