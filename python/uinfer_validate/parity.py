@@ -809,16 +809,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"uinfer-parity: engine not found: {args.engine}", file=sys.stderr)
         return 2
 
-    try:
-        summary, committed = load_summary(args.model, args.goldens_dir)
-    except EngineError as error:
-        print(f"uinfer-parity: {error}", file=sys.stderr)
-        return 1
+    # The hidden check has a reference of its own, and its model has no golden logits.
+    summary, committed = {}, False
+    if set(args.check) != {"hidden"}:
+        try:
+            summary, committed = load_summary(args.model, args.goldens_dir)
+        except EngineError as error:
+            print(f"uinfer-parity: {error}", file=sys.stderr)
+            return 1
     if "ppl" in args.check and not committed:
         print(f"uinfer-parity: the ppl check has no reference for {args.model.name}", file=sys.stderr)
         return 2
     prompts = load_json(PROMPTS_PATH)["prompts"]
-    dest = goldens_dir(args.model, summary, args.goldens_dir)
+    dest = goldens_dir(args.model, summary, args.goldens_dir) if summary else None
     backends = resolve_backends(args.engine, args.backends)
     if not backends:
         print("uinfer-parity: no backend to check", file=sys.stderr)

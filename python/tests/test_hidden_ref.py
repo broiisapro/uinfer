@@ -61,6 +61,8 @@ np.save(options["--out"], states)
 def workspace(tmp_path, monkeypatch) -> SimpleNamespace:
     model = tmp_path / "models" / "VibeVoice-Realtime-0.5B"
     model.mkdir(parents=True)
+    # As in the real folder: a model without golden logits.
+    (model / "config.json").write_text("{}", encoding="utf-8")
     goldens = tmp_path / "models" / "goldens" / f"{model.name}@abc"
     goldens.mkdir(parents=True)
     rng = np.random.Generator(np.random.PCG64(3))
