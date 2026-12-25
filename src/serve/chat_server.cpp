@@ -2,15 +2,10 @@
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
-#include <condition_variable>
 #include <limits>
-#include <map>
-#include <mutex>
-#include <set>
 #include <thread>
 #include <utility>
 
@@ -19,6 +14,7 @@
 #include <uinfer/error.h>
 
 #include "api.h"
+#include "connections.h"
 
 namespace uinfer::serving {
 namespace {
@@ -32,8 +28,6 @@ constexpr size_t kMaxBodyBytes = 1024 * 1024;
 // refused.
 constexpr int kExtraThreads = 32;
 constexpr int kMaxThreads = 256;
-// Connections that wait for a thread. Further ones are closed at once.
-constexpr size_t kMaxWaitingConnections = 32;
 
 // A client that sends or takes nothing for this long is given up.
 constexpr std::chrono::seconds kReadTimeout{10};
@@ -42,159 +36,7 @@ constexpr std::chrono::seconds kWriteTimeout{30};
 // How often a waiting thread looks whether its client is still there.
 constexpr std::chrono::milliseconds kDisconnectCheck{50};
 
-// What clients get to take the end of their answer when the server stops, once
-// before and once after it closes the listening socket.
-constexpr std::chrono::seconds kStopGrace{1};
-
 constexpr const char* kJson = "application/json";
-
-/// Knows the connections that are open, so that stop() can end those whose
-/// client neither sends nor reads, and that a request that arrives too slowly can
-/// be ended. It keeps a duplicate of every socket: httplib closes its own, and
-/// the number could then already belong to something else.
-class Connections {
- public:
-  /// Called for a new connection on the accepting thread, followed by adopt() on
-  /// the same thread. Returns false when there is no descriptor left.
-  bool accept(int socket) {
-    accepted_ = ::dup(socket);
-    return accepted_ >= 0;
-  }
-
-  /// Registers the last accepted connection and returns its key for remove().
-  int adopt() {
-    const std::lock_guard lock(mutex_);
-    open_.insert(accepted_);
-    return accepted_;
-  }
-
-  void remove(int key) {
-    const std::lock_guard lock(mutex_);
-    open_.erase(key);
-    deadlines_.erase(key);
-    late_.erase(key);
-    ::close(key);
-    changed_.notify_all();
-  }
-
-  /// Called on the thread that is going to serve the connection: its request has
-  /// to arrive within `timeout`. httplib's own limit starts again with every byte.
-  void expect_request(int key, std::chrono::milliseconds timeout) {
-    served_here_ = key;
-    const std::lock_guard lock(mutex_);
-    deadlines_[key] = Clock::now() + timeout;
-    changed_.notify_all();
-  }
-
-  /// Called on the same thread when the request is there. Returns false when it
-  /// was too late.
-  bool request_arrived() {
-    const std::lock_guard lock(mutex_);
-    deadlines_.erase(served_here_);
-    return !late_.contains(served_here_);
-  }
-
-  /// Whether the request served on this thread was too late.
-  bool request_was_late() {
-    const std::lock_guard lock(mutex_);
-    return late_.contains(served_here_);
-  }
-
-  /// Ends the reading of late requests until end_watch(). The thread that waits
-  /// for the rest of such a request can still answer it.
-  void watch() {
-    std::unique_lock lock(mutex_);
-    while (watching_) {
-      const auto next =
-          std::min_element(deadlines_.begin(), deadlines_.end(),
-                           [](const auto& a, const auto& b) { return a.second < b.second; });
-      if (next == deadlines_.end()) {
-        changed_.wait(lock);
-        continue;
-      }
-      if (const Clock::time_point deadline = next->second; Clock::now() < deadline) {
-        changed_.wait_until(lock, deadline);
-        continue;
-      }
-      ::shutdown(next->first, SHUT_RD);
-      late_.insert(next->first);
-      deadlines_.erase(next);
-    }
-  }
-
-  void end_watch() {
-    const std::lock_guard lock(mutex_);
-    watching_ = false;
-    changed_.notify_all();
-  }
-
-  /// Waits until all are closed, at most `timeout`.
-  void wait_until_closed(std::chrono::milliseconds timeout) {
-    std::unique_lock lock(mutex_);
-    changed_.wait_for(lock, timeout, [&] { return open_.empty(); });
-  }
-
-  /// Makes every read and write on the open connections return at once.
-  void shut_down() {
-    const std::lock_guard lock(mutex_);
-    for (const int socket : open_) {
-      ::shutdown(socket, SHUT_RDWR);
-    }
-  }
-
- private:
-  using Clock = std::chrono::steady_clock;
-
-  int accepted_ = -1;  // Used by the accepting thread only.
-  static thread_local int served_here_;
-  std::mutex mutex_;
-  std::condition_variable changed_;
-  std::set<int> open_;
-  std::map<int, Clock::time_point> deadlines_;  // Of requests still arriving.
-  std::set<int> late_;
-  bool watching_ = true;
-};
-
-thread_local int Connections::served_here_ = -1;
-
-/// httplib's thread pool, but slow clients neither keep its threads nor delay
-/// its shutdown.
-class ConnectionThreads : public httplib::TaskQueue {
- public:
-  ConnectionThreads(Connections& connections, int threads,
-                    std::chrono::milliseconds request_timeout)
-      : connections_(connections),
-        request_timeout_(request_timeout),
-        pool_(1, static_cast<size_t>(threads), kMaxWaitingConnections),
-        watcher_([this] { connections_.watch(); }) {}
-
-  bool enqueue(std::function<void()> serve) override {
-    const int key = connections_.adopt();
-    const bool accepted = pool_.enqueue([this, key, serve = std::move(serve)] {
-      connections_.expect_request(key, request_timeout_);
-      serve();
-      connections_.remove(key);
-    });
-    if (!accepted) {
-      connections_.remove(key);
-    }
-    return accepted;
-  }
-
-  void shutdown() override {
-    connections_.wait_until_closed(kStopGrace);
-    connections_.shut_down();
-    pool_.shutdown();
-    connections_.end_watch();
-    watcher_.join();
-  }
-
- private:
-  Connections& connections_;
-  const std::chrono::milliseconds request_timeout_;
-  httplib::ThreadPool pool_;
-  std::thread watcher_;
-};
 
 /// Cancels the request when the last owner goes, whatever the reason: the answer
 /// is complete, the client is gone, or an exception was thrown.
@@ -388,7 +230,7 @@ struct ChatServer::Impl {
   void set_up_http(std::chrono::milliseconds request_timeout) {
     const int threads = std::min(options.max_batch, kMaxThreads - kExtraThreads) + kExtraThreads;
     http.new_task_queue = [this, threads, request_timeout] {
-      return new ConnectionThreads(connections, threads, request_timeout);
+      return new ConnectionThreads(connections, static_cast<size_t>(threads), request_timeout);
     };
     http.set_accept_handler([this](socket_t socket) { return connections.accept(socket); });
     // httplib's default would let a second server bind the same port.
