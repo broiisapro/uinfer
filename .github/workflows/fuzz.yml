@@ -1,8 +1,8 @@
 name: fuzz
 
 # Makes up damaged files for a while and feeds them to the code that reads files
-# from outside: safetensors, config.json, tokenizer.json, .uinfer and .npy. Never
-# on pull requests; those only run the known inputs in tests/fuzz/corpus as
+# from outside: safetensors, config.json, tokenizer.json, .uinfer and .npy. The
+# chat server gets damaged requests. Never on pull requests; those only run the known inputs in tests/fuzz/corpus as
 # normal tests.
 on:
   schedule:
@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [safetensors, config, tokenizer, uinfer, npy]
+        target: [safetensors, config, tokenizer, uinfer, npy, server]
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

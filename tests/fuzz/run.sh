@@ -3,8 +3,8 @@
 #
 #   tests/fuzz/run.sh <target> [seconds]
 #
-# Targets: safetensors, config, tokenizer, uinfer, npy. The programs must be
-# built: cmake --preset linux-fuzz && cmake --build --preset linux-fuzz
+# Targets: safetensors, config, tokenizer, uinfer, npy, server. The programs must
+# be built: cmake --preset linux-fuzz && cmake --build --preset linux-fuzz
 #
 # UINFER_FUZZ_BUILD  build folder (default: build/linux-fuzz)
 # UINFER_FUZZ_OUT    where the grown corpus and the inputs that break something
