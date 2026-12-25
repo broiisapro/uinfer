@@ -227,8 +227,23 @@ low, which would make the share look better than it is.
 ## Results
 
 **Speed has not been measured on an idle machine yet**, so this record has no speed numbers, and none of the
-speed limits above has been checked. They will be added from `bench/results/`. The int8-dot and bf16
-limits also still need a run on the real model.
+speed limits above has been checked. They will be added from `bench/results/`.
+
+**The quality limits hold on the real model.** On Qwen2.5-0.5B, with reference logits from `golden_logits.py`
+(Epic 2 shows how to make them):
+
+```
+uv run --project python uinfer-parity --model ~/.cache/uinfer-models/Qwen2.5-0.5B \
+    --engine build/release/bin/uinfer --backends neon,ref --check int8-dot,bf16
+```
+
+| Check | Result (NEON) | Limit |
+|---|---|---|
+| int8-dot perplexity against f32 | 21.0176 / 20.2888 = 1.0359 | at most 1.04 |
+| bf16, largest difference of a logit from PyTorch fp32 | 0.000190735 | at most 0.05 |
+| bf16, top-1 agreement | 100% | at least 99% |
+
+int8-dot is close to its limit: rounding the activations as well costs more than int8 weights alone (1.0028).
 
 Peak memory of a short `uinfer run` with Qwen2.5-0.5B and 4 threads, measured for #140, before the matrices
 were stacked:
