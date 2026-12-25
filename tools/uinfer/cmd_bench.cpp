@@ -3,15 +3,18 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include <uinfer/cpu_info.h>
+#include <uinfer/error.h>
 #include <uinfer/kv_cache.h>
 #include <uinfer/model.h>
 
@@ -22,8 +25,10 @@
 #include <sys/utsname.h>
 #endif
 
+#include "../../src/runtime/chat_internal.h"
 #include "../../src/runtime/generate_internal.h"
 #include "cli.h"
+#include "draft.h"
 
 namespace uinfer::cli {
 namespace {
@@ -38,9 +43,18 @@ void PrintBenchHelp() {
       "\n"
       "Options:\n"
       "  --pp N           prompt tokens per repetition (default: 128)\n"
+      "  --prompts FILE   measure these prompts instead, one per line, each as a chat\n"
+      "                   message; every one generates exactly --tg tokens\n"
+      "  --tokenizer DIR  folder with tokenizer.json, for --prompts (default: next to\n"
+      "                   the weights)\n"
       "  --tg N           generated tokens per repetition (default: 128)\n"
       "  --reps R         measured repetitions (default: 5)\n"
       "  --json           print one benchmark record instead of the table\n"
+      "  --draft DIR      smaller model that guesses ahead; the main model checks its\n"
+      "                   guesses, so the output keeps the main model's distribution\n"
+      "  --draft-quant Q  weight format of the draft model (default: f32, or what a\n"
+      "                   .uinfer file holds)\n"
+      "  --spec-k K       tokens the draft model guesses per round (default: 4)\n"
       "  --backend B      ref, neon, accelerate, avx2, sme, metal or auto\n"
       "                   (default: auto)\n"
       "  --quant Q        weight format: f32, int8, int8-dot, int8-g32, int8-g64,\n"
@@ -51,6 +65,30 @@ void PrintBenchHelp() {
       "  --schedule S     static or dynamic (default: dynamic with --threads-e,\n"
       "                   else static); never changes any result\n"
       "  --max-seq L      KV cache capacity in positions (default: 2048)\n");
+}
+
+// The prompts of `file`, one per line, as token ids of a chat with one message.
+std::vector<std::vector<int32_t>> ReadPrompts(const std::filesystem::path& file,
+                                              const Tokenizer& tokenizer) {
+  std::ifstream input(file);
+  if (!input) {
+    throw Error("cannot open '" + file.string() + "'");
+  }
+  std::vector<std::vector<int32_t>> prompts;
+  std::string line;
+  while (std::getline(input, line)) {
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    if (!line.empty()) {
+      const std::vector<ChatMessage> messages = {{"user", line}};
+      prompts.push_back(tokenizer.encode(BuildChatPrompt(messages)));
+    }
+  }
+  if (prompts.empty()) {
+    throw Error("'" + file.string() + "' has no prompts");
+  }
+  return prompts;
 }
 
 struct Stats {
@@ -125,17 +163,23 @@ std::string CompilerDescription() {
 }  // namespace
 
 int RunBench(std::span<const std::string> arguments) {
-  const CommandLine command_line(arguments,
-                                 {"model", "pp", "tg", "reps", "backend", "quant", "threads",
-                                  "threads-e", "schedule", "max-seq"},
-                                 {"json", "help"});
+  const CommandLine command_line(
+      arguments,
+      {"model", "pp", "tg", "reps", "backend", "quant", "threads", "threads-e", "schedule",
+       "max-seq", "prompts", "tokenizer", "draft", "draft-quant", "spec-k"},
+      {"json", "help"});
   if (command_line.Has("help")) {
     PrintBenchHelp();
     return 0;
   }
 
   const ModelOptions options = ParseModelOptions(command_line, true);
-  const int pp =
+  const std::optional<DraftOptions> draft_options = ParseDraftOptions(command_line, options);
+  const std::optional<std::string> prompts_file = command_line.Find("prompts");
+  if (prompts_file.has_value() && command_line.Find("pp").has_value()) {
+    throw UsageError("specify at most one of '--pp' and '--prompts'");
+  }
+  int pp =
       command_line.Find("pp").has_value() ? ParseCount(*command_line.Find("pp"), "--pp", 1) : 128;
   const int tg =
       command_line.Find("tg").has_value() ? ParseCount(*command_line.Find("tg"), "--tg", 1) : 128;
@@ -150,37 +194,70 @@ int RunBench(std::span<const std::string> arguments) {
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start)
           .count();
   const int vocab = model->config().vocab;
-  std::vector<int32_t> prompt_ids(static_cast<size_t>(pp));
-  for (int index = 0; index < pp; ++index) {
-    // A deterministic, in-vocabulary token stream: the throughput does not
-    // depend on which valid ids are fed.
-    prompt_ids[static_cast<size_t>(index)] = index % vocab;
+  std::unique_ptr<Qwen2Model> draft;
+  if (draft_options.has_value()) {
+    draft = LoadModel(draft_options->model);
+  }
+
+  std::vector<std::vector<int32_t>> prompts;
+  if (prompts_file.has_value()) {
+    prompts = ReadPrompts(*prompts_file, LoadTokenizer(options));
+    size_t total = 0;
+    for (const std::vector<int32_t>& prompt : prompts) {
+      total += prompt.size();
+    }
+    // The record's prompt length is the average one.
+    pp = static_cast<int>((total + prompts.size() / 2) / prompts.size());
+  } else {
+    // A deterministic, in-vocabulary token stream: without a draft model the
+    // throughput does not depend on which valid ids are fed.
+    prompts.emplace_back(static_cast<size_t>(pp));
+    for (int index = 0; index < pp; ++index) {
+      prompts.front()[static_cast<size_t>(index)] = index % vocab;
+    }
   }
 
   GenerateOptions generate;
   generate.max_new_tokens = tg;
   generate.sampler = {.temperature = 0.0f, .top_p = 1.0f, .seed = 0};
 
-  const auto run_once = [&](KVCache& cache) {
-    const GenerateResult result = Generate(*model, cache, prompt_ids, generate);
-    const double pp_tps = result.prefill_seconds > 0.0 ? pp / result.prefill_seconds : 0.0;
-    const int decode_tokens = result.ids.empty() ? 0 : static_cast<int>(result.ids.size()) - 1;
-    const double tg_tps = result.decode_seconds > 0.0 ? decode_tokens / result.decode_seconds : 0.0;
-    return std::pair<double, double>(pp_tps, tg_tps);
+  SpecStats drafted;
+  const auto generate_one = [&](const std::vector<int32_t>& prompt) {
+    KVCache cache(model->config(), options.max_seq);
+    if (draft == nullptr) {
+      return Generate(*model, cache, prompt, generate);
+    }
+    KVCache draft_cache(draft->config(), options.max_seq);
+    SpecStats stats;
+    GenerateResult result = GenerateWithDraft(*model, *draft, cache, draft_cache, prompt, generate,
+                                              draft_options->k, stats);
+    drafted.proposed += stats.proposed;
+    drafted.accepted += stats.accepted;
+    return result;
   };
 
-  {
-    KVCache warmup(model->config(), options.max_seq);
-    run_once(warmup);
-  }
+  generate_one(prompts.front());  // warm-up
+  drafted = {};
 
   std::vector<double> pp_samples;
   std::vector<double> tg_samples;
   for (int repetition = 0; repetition < reps; ++repetition) {
-    KVCache cache(model->config(), options.max_seq);
-    const std::pair<double, double> sample = run_once(cache);
-    pp_samples.push_back(sample.first);
-    tg_samples.push_back(sample.second);
+    int64_t prompt_tokens = 0;
+    int64_t decode_tokens = 0;
+    double prefill_seconds = 0.0;
+    double decode_seconds = 0.0;
+    for (const std::vector<int32_t>& prompt : prompts) {
+      const GenerateResult result = generate_one(prompt);
+      prompt_tokens += result.prompt_tokens;
+      decode_tokens += static_cast<int64_t>(result.ids.size()) - 1;
+      prefill_seconds += result.prefill_seconds;
+      decode_seconds += result.decode_seconds;
+    }
+    const auto rate = [](int64_t tokens, double seconds) {
+      return seconds > 0.0 ? static_cast<double>(tokens) / seconds : 0.0;
+    };
+    pp_samples.push_back(rate(prompt_tokens, prefill_seconds));
+    tg_samples.push_back(rate(decode_tokens, decode_seconds));
   }
   const Stats pp_stats = Summarize(pp_samples);
   const Stats tg_stats = Summarize(tg_samples);
@@ -199,6 +276,12 @@ int RunBench(std::span<const std::string> arguments) {
     record["load_ms"] = load_ms;
     record["pp"] = pp;
     record["tg"] = tg;
+    record["prompts"] = prompts_file.has_value() ? static_cast<int>(prompts.size()) : 0;
+    record["spec_k"] = draft != nullptr ? draft_options->k : 0;
+    if (draft != nullptr) {
+      record["draft"] = quant_name(draft_options->model.quant);
+      record["acceptance_rate"] = AcceptanceRate(drafted);
+    }
     record["pp_tps"] = {
         {"median", pp_stats.median}, {"min", pp_stats.minimum}, {"max", pp_stats.maximum}};
     record["tg_tps"] = {
@@ -228,6 +311,10 @@ int RunBench(std::span<const std::string> arguments) {
               pp_stats.maximum);
   std::printf("tg tok/s: median=%.2f min=%.2f max=%.2f (first generated token excluded)\n",
               tg_stats.median, tg_stats.minimum, tg_stats.maximum);
+  if (draft != nullptr) {
+    std::printf("draft: quant=%s k=%d accepted=%.1f%%\n", quant_name(draft_options->model.quant),
+                draft_options->k, 100.0 * AcceptanceRate(drafted));
+  }
   return 0;
 }
 

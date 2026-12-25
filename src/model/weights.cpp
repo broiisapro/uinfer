@@ -8,6 +8,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -63,7 +64,33 @@ void AddExpected(ExpectedShapes& expected, std::string name, std::vector<int64_t
   expected.emplace(std::move(name), std::move(shape));
 }
 
-ExpectedShapes ExpectedTensorShapes(const ModelConfig& config) {
+// The name in the file of the tensor that a plain checkpoint calls `name`.
+std::string NameInFile(const std::string& name, const std::string& prefix) {
+  constexpr std::string_view kStandard = "model.";
+  if (prefix.empty() || name.rfind(kStandard, 0) != 0) {
+    return name;
+  }
+  return prefix + name.substr(kStandard.size());
+}
+
+// The number of consecutive layers under `prefix`, counted from 0.
+int CountLayers(const SafetensorsFile& file, const std::string& prefix) {
+  std::set<std::string> names;
+  for (const std::string& name : file.names()) {
+    names.insert(name);
+  }
+  int layers = 0;
+  for (;; ++layers) {
+    const std::string start = prefix + "layers." + std::to_string(layers) + ".";
+    const auto found = names.lower_bound(start);
+    if (found == names.end() || found->rfind(start, 0) != 0) {
+      return layers;
+    }
+  }
+}
+
+// With their names in a plain checkpoint.
+ExpectedShapes ExpectedTensorShapes(const ModelConfig& config, bool has_output_layer) {
   const int64_t hidden = config.hidden;
   const int64_t intermediate = config.intermediate;
   const int64_t q_dim = static_cast<int64_t>(config.n_heads) * config.head_dim;
@@ -87,7 +114,7 @@ ExpectedShapes ExpectedTensorShapes(const ModelConfig& config) {
     AddExpected(expected, prefix + "mlp.up_proj.weight", {intermediate, hidden});
     AddExpected(expected, prefix + "mlp.down_proj.weight", {hidden, intermediate});
   }
-  if (!config.tied_embeddings) {
+  if (has_output_layer && !config.tied_embeddings) {
     AddExpected(expected, "lm_head.weight", {config.vocab, hidden});
   }
   return expected;
@@ -106,7 +133,9 @@ void ValidateConfig(const ModelConfig& config) {
   }
 }
 
-void CheckTensorSet(const SafetensorsFile& file, const ExpectedShapes& expected) {
+// Tensors outside a non-empty `prefix` belong to other parts of the checkpoint.
+void CheckTensorSet(const SafetensorsFile& file, const ExpectedShapes& expected,
+                    const std::string& prefix) {
   std::set<std::string> missing;
   std::set<std::string> unexpected;
   for (const auto& entry : expected) {
@@ -115,7 +144,7 @@ void CheckTensorSet(const SafetensorsFile& file, const ExpectedShapes& expected)
     }
   }
   for (const std::string& name : file.names()) {
-    if (expected.find(name) == expected.end()) {
+    if (name.rfind(prefix, 0) == 0 && expected.find(name) == expected.end()) {
       unexpected.insert(name);
     }
   }
@@ -242,28 +271,49 @@ void LoadMatrix(const SafetensorsFile& file, const detail::MatrixSlot& slot,
 }  // namespace
 
 Weights detail::WeightsFromSafetensors(const SafetensorsFile& file, const ModelConfig& config,
-                                       LoadOptions::Quant quant) {
-  ValidateConfig(config);
-  const ExpectedShapes expected = ExpectedTensorShapes(config);
-  CheckTensorSet(file, expected);
-
+                                       LoadOptions::Quant quant, const std::string& tensor_prefix) {
   Weights weights;
   weights.config = config;
+  weights.has_output_layer = tensor_prefix.empty();
+  if (!tensor_prefix.empty()) {
+    weights.config.n_layers = CountLayers(file, tensor_prefix);
+    if (weights.config.n_layers == 0) {
+      throw Error("Weights::from_safetensors: no layers under the tensor prefix '" + tensor_prefix +
+                  "'");
+    }
+  }
+  ValidateConfig(weights.config);
+  const auto in_file = [&](const std::string& name) { return NameInFile(name, tensor_prefix); };
+  ExpectedShapes expected;
+  for (auto& [name, shape] : ExpectedTensorShapes(weights.config, weights.has_output_layer)) {
+    expected.emplace(in_file(name), shape);
+  }
+  const std::string final_norm = in_file("model.norm.weight");
+  const bool has_final_norm = weights.has_output_layer || file.find(final_norm) != nullptr;
+  if (!has_final_norm) {
+    expected.erase(final_norm);
+  }
+  CheckTensorSet(file, expected, tensor_prefix);
+
   SourceBuffer scratch;
   const auto load_vector = [&](const std::string& name) {
-    return LoadF32(file, name, expected.at(name), scratch);
+    return LoadF32(file, in_file(name), expected.at(in_file(name)), scratch);
   };
   const auto load_matrix = [&](const MatrixSlot& slot, LoadOptions::Quant target) {
-    LoadMatrix(file, slot, expected.at(slot.name), target, scratch);
+    MatrixSlot source = slot;
+    source.name = in_file(slot.name);
+    LoadMatrix(file, source, expected.at(source.name), target, scratch);
   };
 
-  if (!config.tied_embeddings) {
+  if (weights.has_output_layer && !config.tied_embeddings) {
     RequireTensor(file, "model.embed_tokens.weight", expected.at("model.embed_tokens.weight"));
   }
   load_matrix(EmbeddingSlot(weights), EmbeddingTarget(quant));
-  weights.final_norm = load_vector("model.norm.weight");
-  weights.layers.resize(static_cast<size_t>(config.n_layers));
-  for (int layer = 0; layer < config.n_layers; ++layer) {
+  if (has_final_norm) {
+    weights.final_norm = load_vector("model.norm.weight");
+  }
+  weights.layers.resize(static_cast<size_t>(weights.config.n_layers));
+  for (int layer = 0; layer < weights.config.n_layers; ++layer) {
     const std::string prefix = "model.layers." + std::to_string(layer) + ".";
     LayerWeights& lw = weights.layers[static_cast<size_t>(layer)];
     lw.attn_norm = load_vector(prefix + "input_layernorm.weight");

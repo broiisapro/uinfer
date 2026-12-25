@@ -20,11 +20,13 @@
 
 #include <uinfer/kernels.h>
 #include <uinfer/kv_cache.h>
+#include <uinfer/metal.h>
 #include <uinfer/model.h>
 #include <uinfer/npy.h>
 #include <uinfer/tokenizer.h>
 
 #include "../../src/runtime/generate_internal.h"
+#include "../model/split_checkpoint.h"
 #include "../thresholds.h"
 
 #ifdef UINFER_BIN_DIR
@@ -212,7 +214,7 @@ TEST(Cli, UnknownCommand) {
 TEST(Cli, HelpIsPerCommand) {
   const TempDir dir;
   for (const std::string command :
-       {"run", "chat", "bench", "dump-logits", "ppl", "info", "convert"}) {
+       {"run", "chat", "bench", "dump-logits", "dump-hidden", "ppl", "info", "convert"}) {
     EXPECT_EQ(RunWithOutput(command + " --help", dir.path() / "out", dir.path() / "err"), 0)
         << command;
     EXPECT_NE(ReadAll(dir.path() / "out").find("Usage: uinfer " + command), std::string::npos)
@@ -231,6 +233,10 @@ TEST(Cli, UnknownFlagsAndBadValuesExitTwo) {
       "run --model " + tiny + " --ids 1 --backend gpu",
       "run --model " + tiny + " --ids 1 --quant q4",
       "run --model " + tiny + " --ids 1 --threads -1",
+      "run --model " + tiny + " --ids 1 --spec-k 4",
+      "run --model " + tiny + " --ids 1 --draft-quant int8",
+      "run --model " + tiny + " --ids 1 --draft " + tiny + " --spec-k 0",
+      "bench --model " + tiny + " --pp 4 --prompts file",
       "run --model " + tiny + " --ids 1 --threads-e -1",
       "run --model " + tiny + " --ids 1 --threads-e many",
       "run --model " + tiny + " --ids 1 --threads-e 2 --schedule guided",
@@ -629,6 +635,113 @@ TEST(Cli, RunTakesTheTokenizerFromItsOwnFolder) {
       << ReadAll(without.path() / "stderr");
 }
 
+#if !UINFER_HAVE_METAL
+TEST(Cli, MetalSaysThatThisBuildHasNone) {
+  const TempDir dir;
+  for (const std::string quant : {"f32", "int8"}) {
+    EXPECT_EQ(RunWithOutput("run --model " + TinyFixtureDir().string() +
+                                " --ids 1,2 -n 1 --print-ids --backend metal --quant " + quant,
+                            dir.path() / "stdout", dir.path() / "stderr"),
+              1);
+    EXPECT_NE(ReadAll(dir.path() / "stderr").find("metal backend unavailable: "), std::string::npos)
+        << ReadAll(dir.path() / "stderr");
+  }
+}
+#endif
+
+TEST(Cli, DumpHiddenRunsOneDecoderAfterTheOther) {
+  const TempDir dir;
+  const std::filesystem::path split = dir.path() / "split";
+  uinfer::test::WriteSplitCheckpoint(TinyFixtureDir(), split);
+  const auto run = [&](const std::string& arguments) {
+    return RunWithOutput(arguments + " --backend ref --threads 1", dir.path() / "stdout",
+                         dir.path() / "stderr");
+  };
+  const std::string ids = " --ids 5,80,13,42,7";
+  const std::string first = (dir.path() / "first.npy").string();
+  const std::string second = (dir.path() / "second.npy").string();
+  const std::string whole = (dir.path() / "whole.npy").string();
+  const std::string command = "dump-hidden --model " + split.string();
+  ASSERT_EQ(
+      run(command + " --tensor-prefix " + uinfer::test::kFirstPrefix + ids + " --out " + first), 0)
+      << ReadAll(dir.path() / "stderr");
+  ASSERT_EQ(run(command + " --tensor-prefix " + uinfer::test::kSecondPrefix + " --embeddings " +
+                first + " --out " + second),
+            0)
+      << ReadAll(dir.path() / "stderr");
+  ASSERT_EQ(run("dump-hidden --model " + TinyFixtureDir().string() + ids + " --out " + whole), 0)
+      << ReadAll(dir.path() / "stderr");
+  const uinfer::NpyF32 chained = uinfer::read_npy_f32(second);
+  EXPECT_EQ(chained.shape, (std::vector<int64_t>{5, 64}));
+  EXPECT_EQ(chained.data, uinfer::read_npy_f32(whole).data);
+
+  EXPECT_EQ(run(command + " --out " + whole), 2);
+  EXPECT_EQ(run(command + ids + " --embeddings " + first + " --out " + whole), 2);
+  EXPECT_EQ(run(command + " --tensor-prefix model.none." + ids + " --out " + whole), 1);
+  EXPECT_NE(ReadAll(dir.path() / "stderr").find("model.none."), std::string::npos);
+}
+
+TEST(Cli, DumpsReplaceOnlyNpyFiles) {
+  const TempDir dir;
+  const std::filesystem::path model = MakeTinyModelDir(dir, true);
+  const std::string command = " --model " + model.string() + " --ids 1,2 --backend ref --out ";
+  const auto run = [&](const std::string& arguments) {
+    return RunWithOutput(arguments, dir.path() / "stdout", dir.path() / "stderr");
+  };
+  for (const std::string name : {"dump-logits", "dump-hidden"}) {
+    for (const std::string victim : {"model.safetensors", "config.json"}) {
+      const std::string before = ReadAll(model / victim);
+      EXPECT_EQ(run(name + command + (model / victim).string()), 1) << name << " " << victim;
+      EXPECT_NE(ReadAll(dir.path() / "stderr").find("is not replaced"), std::string::npos);
+      EXPECT_TRUE(ReadAll(model / victim) == before) << name << " " << victim;
+    }
+    const std::filesystem::path out = dir.path() / (name + ".npy");
+    std::ofstream{out};  // An empty file, as a program that wants a free name makes.
+    EXPECT_EQ(run(name + command + out.string()), 0) << ReadAll(dir.path() / "stderr");
+    EXPECT_EQ(run(name + command + out.string()), 0) << ReadAll(dir.path() / "stderr");
+  }
+
+  const std::filesystem::path hidden = dir.path() / "hidden";
+  std::filesystem::create_directory(hidden);
+  std::ofstream(hidden / "hidden_01.npy") << "notes";
+  const std::filesystem::path logits = dir.path() / "new.npy";
+  EXPECT_EQ(run("dump-logits" + command + logits.string() + " --hidden " + hidden.string()), 1);
+  EXPECT_EQ(ReadAll(hidden / "hidden_01.npy"), "notes");
+  EXPECT_FALSE(std::filesystem::exists(logits));
+
+  const std::string states = (dir.path() / "dump-hidden.npy").string();
+  EXPECT_EQ(run("dump-hidden --model " + model.string() + " --backend ref --embeddings " + states +
+                " --out " + states),
+            1);
+}
+
+TEST(Cli, DumpLogitsRunsOnMetalOrSaysWhyNot) {
+  const TempDir dir;
+  const std::string command =
+      "dump-logits --model " + TinyFixtureDir().string() + " --ids 5,80,13 --all --out ";
+  const auto run = [&](const std::string& arguments) {
+    return RunWithOutput(command + arguments, dir.path() / "stdout", dir.path() / "stderr");
+  };
+  const std::string ref = (dir.path() / "ref.npy").string();
+  const std::string metal = (dir.path() / "metal.npy").string();
+  EXPECT_EQ(run(metal + " --backend metal --hidden " + dir.path().string()), 2);
+  const int code = run(metal + " --backend metal");
+  if (!uinfer::metal_available()) {
+    EXPECT_EQ(code, 1);
+    EXPECT_NE(ReadAll(dir.path() / "stderr").find("metal backend unavailable: "),
+              std::string::npos);
+    return;
+  }
+  ASSERT_EQ(code, 0) << ReadAll(dir.path() / "stderr");
+  ASSERT_EQ(run(ref + " --backend ref"), 0) << ReadAll(dir.path() / "stderr");
+  const uinfer::NpyF32 expected = uinfer::read_npy_f32(ref);
+  const uinfer::NpyF32 actual = uinfer::read_npy_f32(metal);
+  ASSERT_EQ(actual.shape, expected.shape);
+  for (size_t i = 0; i < expected.data.size(); ++i) {
+    ASSERT_NEAR(actual.data[i], expected.data[i], 1e-3) << i;
+  }
+}
+
 TEST(Cli, ConvertedFileStopsWhereItsModelFolderStops) {
   const TempDir dir;
   const std::filesystem::path model = MakeTinyModelDir(dir, false);
@@ -834,6 +947,82 @@ TEST(Cli, BenchReportsLoadTime) {
   EXPECT_GT(record.at("load_ms").get<double>(), 0.0);
 }
 
+TEST(Cli, DraftModelKeepsTheGreedyOutput) {
+  const TempDir dir;
+  const std::string tiny = TinyFixtureDir().string();
+  const auto run = [&](const std::string& options) {
+    EXPECT_EQ(RunWithOutput("run --model " + tiny + " --ids 5,80,13,42 -n 40 --print-ids" +
+                                " --backend ref --threads 1" + options,
+                            dir.path() / "out", dir.path() / "err"),
+              0)
+        << ReadAll(dir.path() / "err");
+    return ReadAll(dir.path() / "out");
+  };
+  const std::string alone = run("");
+  EXPECT_EQ(ReadAll(dir.path() / "err").find("draft:"), std::string::npos);
+  // The model as its own draft: every guess is right.
+  EXPECT_EQ(run(" --draft " + tiny), alone);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("(100.0%)"), std::string::npos)
+      << ReadAll(dir.path() / "err");
+  EXPECT_EQ(run(" --draft " + tiny + " --draft-quant int8 --spec-k 7"), alone);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("draft: accepted "), std::string::npos);
+}
+
+TEST(Cli, WrongDraftFormatsAreNamedBeforeAModelIsLoaded) {
+  const TempDir dir;
+  const auto error_of = [&](const std::string& options) {
+    EXPECT_EQ(RunWithOutput("run --model missing --ids 1 --draft missing " + options,
+                            dir.path() / "out", dir.path() / "err"),
+              2)
+        << options;
+    return ReadAll(dir.path() / "err");
+  };
+  EXPECT_NE(error_of("--draft-quant q4").find("'--draft-quant'"), std::string::npos);
+  const std::string accelerate = error_of("--backend accelerate --draft-quant int8");
+  EXPECT_NE(accelerate.find("draft model with int8"), std::string::npos) << accelerate;
+}
+
+TEST(Cli, BenchMeasuresPromptsWithAndWithoutADraftModel) {
+  const TempDir dir;
+  const std::filesystem::path model = MakeTinyModelDir(dir, false);
+  const std::filesystem::path tokenizer =
+      std::filesystem::path(UINFER_FIXTURES_DIR) / "qwen2.5-tokenizer";
+  const std::filesystem::path prompts = dir.path() / "prompts.txt";
+  std::ofstream(prompts) << "Hello\n\nCount to three.\r\n";
+  const std::string bench = "bench --model " + model.string() +
+                            " --backend ref --threads 1 --tg 6 --reps 1 --max-seq 128 --json";
+  const auto record = [&](const std::string& options) {
+    EXPECT_EQ(RunWithOutput(bench + options, dir.path() / "out", dir.path() / "err"), 0)
+        << ReadAll(dir.path() / "err");
+    return nlohmann::json::parse(ReadAll(dir.path() / "out"));
+  };
+  const nlohmann::json plain = record(" --pp 4");
+  EXPECT_EQ(plain.at("spec_k"), 0);
+  EXPECT_EQ(plain.at("prompts"), 0);
+  EXPECT_FALSE(plain.contains("draft"));
+  const nlohmann::json drafted = record(" --pp 4 --draft " + model.string() + " --spec-k 3");
+  EXPECT_EQ(drafted.at("spec_k"), 3);
+  EXPECT_EQ(drafted.at("draft"), "f32");
+  EXPECT_EQ(drafted.at("acceptance_rate"), 1.0);
+  EXPECT_GT(drafted.at("tg_tps").at("median").get<double>(), 0.0);
+
+  // The tiny model's vocabulary is smaller than the tokenizer's, so the prompts
+  // are read and turned into ids, and the model then refuses the ids.
+  EXPECT_EQ(
+      RunWithOutput(bench + " --prompts " + prompts.string() + " --tokenizer " + tokenizer.string(),
+                    dir.path() / "out", dir.path() / "err"),
+      1);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("token id"), std::string::npos)
+      << ReadAll(dir.path() / "err");
+  std::ofstream(prompts) << "\n";
+  EXPECT_EQ(
+      RunWithOutput(bench + " --prompts " + prompts.string() + " --tokenizer " + tokenizer.string(),
+                    dir.path() / "out", dir.path() / "err"),
+      1);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("has no prompts"), std::string::npos)
+      << ReadAll(dir.path() / "err");
+}
+
 TEST(Cli, ConvertWritesEveryFormatItsHelpOffers) {
   const TempDir dir;
   ASSERT_EQ(RunWithOutput("convert --help", dir.path() / "out", dir.path() / "err"), 0);
@@ -995,6 +1184,58 @@ TEST(Cli, UinferFileProblemsAreNamed) {
   EXPECT_NE(error_of("").find("cut off"), std::string::npos);
   std::ofstream(file, std::ios::binary | std::ios::trunc) << "something else";
   EXPECT_NE(error_of("").find("neither a model folder nor a .uinfer file"), std::string::npos);
+}
+
+TEST(Cli, ServeHelpAndBadOptions) {
+  const TempDir dir;
+  EXPECT_EQ(RunWithOutput("serve --help", dir.path() / "out", dir.path() / "err"), 0);
+  EXPECT_NE(ReadAll(dir.path() / "out").find("Usage: uinfer serve"), std::string::npos);
+  EXPECT_EQ(ReadAll(dir.path() / "err"), "");
+
+  const std::string model = "serve --model " + TinyFixtureDir().string();
+  for (const std::string& arguments :
+       {std::string("serve"), model + " --port 65536", model + " --port -1", model + " --port x",
+        model + " --max-batch 0", model + " --max-seq 0", model + " --host=", model + " --temp 1",
+        model + " --backend metal"}) {
+    EXPECT_EQ(RunWithOutput(arguments, dir.path() / "out", dir.path() / "err"), 2) << arguments;
+    EXPECT_NE(ReadAll(dir.path() / "err"), "") << arguments;
+    EXPECT_EQ(ReadAll(dir.path() / "out"), "") << arguments;
+  }
+}
+
+TEST(Cli, ServePrintsItsAddressAndEndsWithZeroOnASignal) {
+  const TempDir dir;
+  const std::string model = MakeTinyModelDir(dir, true).string();
+  const std::string out = (dir.path() / "out").string();
+  const std::string err = (dir.path() / "err").string();
+  for (const std::string signal : {"INT", "TERM"}) {
+    // The shell waits for the printed line for as long as the server lives.
+    const std::string script = std::string(UINFER_BIN_DIR) + "/uinfer serve --model " + model +
+                               " --backend ref --threads 1 --port 0 >" + out + " 2>" + err +
+                               " & pid=$!; while ! grep -q listening " + out +
+                               " && kill -0 $pid; do sleep 0.05; done; kill -" + signal +
+                               " $pid; wait $pid";
+    const int status = std::system(script.c_str());
+    EXPECT_TRUE(WIFEXITED(status)) << signal;
+    EXPECT_EQ(WEXITSTATUS(status), 0) << signal << ReadAll(err);
+    EXPECT_TRUE(std::regex_match(
+        ReadAll(out), std::regex("uinfer serve: listening on http://127\\.0\\.0\\.1:[1-9]\\d*\n")))
+        << ReadAll(out);
+    EXPECT_EQ(ReadAll(err), "") << "no warning is needed for a loopback address";
+  }
+}
+
+TEST(Cli, ServeWarnsAboutAPublicAddressAndReportsAFailedBind) {
+  const TempDir dir;
+  const std::string model = MakeTinyModelDir(dir, true).string();
+  // 192.0.2.0/24 is reserved for documentation; no machine has such an address.
+  EXPECT_EQ(RunWithOutput("serve --model " + model + " --backend ref --host 192.0.2.1 --port 0",
+                          dir.path() / "out", dir.path() / "err"),
+            1);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("cannot listen on http://192.0.2.1:0"),
+            std::string::npos);
+  EXPECT_NE(ReadAll(dir.path() / "err").find("there is no authentication"), std::string::npos);
+  EXPECT_EQ(ReadAll(dir.path() / "out"), "");
 }
 
 #else

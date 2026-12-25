@@ -32,7 +32,7 @@ void PrintDumpHelp() {
       "\n"
       "Options:\n"
       "  --all            write every input position, not just the last one\n"
-      "  --hidden DIR     also write per-layer hidden states\n"
+      "  --hidden DIR     also write per-layer hidden states (not with metal)\n"
       "  --backend B      ref, neon, accelerate, avx2, sme, metal or auto\n"
       "                   (default: auto)\n"
       "  --quant Q        weight format: f32, int8, int8-dot, int8-g32, int8-g64,\n"
@@ -68,12 +68,31 @@ int RunDumpLogits(std::span<const std::string> arguments) {
   const std::filesystem::path output = command_line.Require("out");
   const bool all_positions = command_line.Has("all");
   const std::optional<std::string> hidden_option = command_line.Find("hidden");
+  RequireNpyTarget(output);
+  if (options.backend == Backend::Metal) {
+    if (hidden_option.has_value()) {
+      throw UsageError("option '--hidden' does not work with '--backend metal'");
+    }
+    const std::unique_ptr<Qwen2Model> model = LoadModel(options);
+    const int rows = all_positions ? static_cast<int>(ids.size()) : 1;
+    KVCache cache(model->config(), options.max_seq);
+    std::vector<float> logits(static_cast<size_t>(rows) * model->config().vocab);
+    model->forward(ids, 0, cache, logits, all_positions);
+    write_npy_f32(output, logits, {rows, model->config().vocab});
+    return 0;
+  }
 
   // The internal forward state is the same path Qwen2Model::forward runs and
   // exposes the residual stream, which the public forward() does not.
   std::shared_ptr<detail::ForwardState> state = detail::BuildForwardState(
       detail::LoadWeights(options.model, options.quant), ToLoadOptions(options));
   const ModelConfig& config = detail::ForwardStateConfig(*state);
+
+  if (hidden_option.has_value()) {
+    for (int layer = 0; layer <= config.n_layers; ++layer) {
+      RequireNpyTarget(HiddenPath(*hidden_option, layer));
+    }
+  }
 
   const int n = static_cast<int>(ids.size());
   const int vocab = config.vocab;
