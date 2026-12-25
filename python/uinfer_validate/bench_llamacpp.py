@@ -6,13 +6,17 @@ binaries and the GGUF files and records their sha256s in `bench/llamacpp.lock`;
 this module knows how to run `llama-bench` and how to map its JSON output into
 the PRD §9 record schema.
 
-`llama-bench -p P -n N -t K -ngl 0 -r R -o json` emits a JSON array with one
+`llama-bench -p P -n N -t K -ngl G -r R -o json` emits a JSON array with one
 entry for prompt processing (``n_prompt > 0``) and one for token generation
 (``n_gen > 0``) per (model, thread count). ``entries_to_records`` merges them
 into one record per model and thread count, deriving median/min/max from the
 per-repetition ``samples_ts`` (llama-bench's ``avg_ts`` is the mean, which is
 not what the harness reports). ``engine_version`` defaults to the tag/commit
 pinned in ``bench/llamacpp.lock``.
+
+``G`` is 0 for the CPU rows. A Metal build runs with all layers on the GPU, and
+its records say ``backend: "metal"``. A CPU-only build ignores ``-ngl``, so GPU
+layers on a build without Metal are an error, not a mislabelled number.
 
 The smoke check is: run `llama-bench` with the pinned binary and parse its
 output with ``--parse``; no benchmark number leaves this module unlabelled.
@@ -100,6 +104,16 @@ def parse_llama_bench_json(text: str) -> list[dict]:
     return data
 
 
+def entry_backend(entry: dict) -> str:
+    """``cpu`` or ``metal``, from the GPU layers asked for and the build's backends."""
+    if int(entry.get("n_gpu_layers", 0)) == 0:
+        return "cpu"
+    built_for = str(entry.get("backends", ""))
+    if not {"mtl", "metal"} & {name.strip().lower() for name in built_for.split(",")}:
+        raise ValueError(f"llama-bench was built without Metal (backends: {built_for or 'unknown'})")
+    return "metal"
+
+
 def _tps_summary(entry: dict | None) -> dict:
     if entry is None:
         return {"median": 0.0, "min": 0.0, "max": 0.0}
@@ -150,7 +164,7 @@ def entries_to_records(
                 "schema": SCHEMA,
                 "engine": ENGINE,
                 "variant": variant_from_filename(filename),
-                "backend": "cpu",
+                "backend": entry_backend(pp_entry or tg_entry or {}),
                 "threads": threads,
                 "pp": int((pp_entry or {}).get("n_prompt", 0)),
                 "tg": int((tg_entry or {}).get("n_gen", 0)),

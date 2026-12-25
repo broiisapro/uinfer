@@ -56,6 +56,8 @@ def main(argv: list[str]) -> int:
     tg_tps = value("FAKE_BENCH_TG_INT8" if quant == "int8" else "FAKE_BENCH_TG_F32", 80.0 if quant == "int8" else 30.0)
     record = {
         "schema": 1,
+        "prompts": 0,
+        "spec_k": 0,
         "engine": "uinfer",
         "variant": quant,
         "backend": options.get("backend", "neon"),

@@ -4,6 +4,7 @@ Emits a deterministic `llama-bench -o json` array (one prompt-processing entry
 and one generation entry) for the ``-m/-p/-n/-t/-r`` flags it is given.
 ``FAKE_LLAMA_PP`` (default 500) and ``FAKE_LLAMA_TG`` (default 60) set the
 per-sample tok/s; ``FAKE_LLAMA_LOG`` appends the argv for assertions.
+``FAKE_LLAMA_BACKENDS`` (default ``CPU``) is what the build says it was built for.
 """
 
 from __future__ import annotations
@@ -51,10 +52,10 @@ def main(argv: list[str]) -> int:
         "build_number": 0,
         "cpu_info": "Fake CPU",
         "gpu_info": "",
-        "backends": "CPU",
+        "backends": os.environ.get("FAKE_LLAMA_BACKENDS", "CPU"),
         "model_filename": model,
         "n_threads": threads,
-        "n_gpu_layers": 0,
+        "n_gpu_layers": int(options.get("ngl", 0)),
     }
     entries = [
         dict(base, n_prompt=prompt, n_gen=0, avg_ts=pp_tps, samples_ts=[pp_tps] * repetitions),
