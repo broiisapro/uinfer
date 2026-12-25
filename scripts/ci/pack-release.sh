@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Packs a built uinfer binary into uinfer-LABEL-PLATFORM.tar.gz, holding one
-# directory of the same name with the program, LICENSE and README.md.
+# directory of the same name with the program, LICENSE, README.md and
+# THIRD_PARTY_LICENSES, the notices of the libraries inside the program.
 #
 # Usage: pack-release.sh BINARY LABEL PLATFORM OUT_DIR
+#
+# BINARY is BUILD_DIR/bin/uinfer: BUILD_DIR/CMakeCache.txt tells where the
+# sources of the libraries are. A library this script doesn't know is an error.
 #
 # A missing LICENSE or README.md is an error, except when LABEL starts with
 # dry-run-: then it is a warning and the archive holds what exists.
@@ -41,6 +45,48 @@ trap 'rm -rf "$staging"' EXIT
 mkdir "$staging/$name"
 cp "$binary" "$staging/$name/uinfer"
 chmod 755 "$staging/$name/uinfer"
+
+# The libraries come from the build itself, so the notices belong to the exact
+# versions inside the program.
+cache="$(dirname "$binary")/../CMakeCache.txt"
+if [ ! -f "$cache" ]; then
+  echo "::error::no CMakeCache.txt in the build directory of $binary" >&2
+  exit 1
+fi
+if grep -q '^UINFER_METAL:BOOL=ON$' "$cache"; then
+  echo "::error::metal-cpp is in this build, and its license is not packed" >&2
+  exit 1
+fi
+notices="$staging/$name/THIRD_PARTY_LICENSES"
+echo "The uinfer program contains the following libraries." >"$notices"
+packed=" "
+while IFS='=' read -r entry source; do
+  library="${entry%_SOURCE_DIR:STATIC}"
+  case "$library" in
+    uinfer | gtest | gmock | googletest-distribution | benchmark) continue ;; # Not in the program.
+    nlohmann_json) license=LICENSE.MIT ;;
+    utf8proc) license=LICENSE.md ;;
+    httplib) license=LICENSE ;;
+    *)
+      echo "::error::unknown library $library: add its license to $0" >&2
+      exit 1
+      ;;
+  esac
+  if [ ! -s "$source/$license" ]; then
+    echo "::error::no license of $library at $source/$license" >&2
+    exit 1
+  fi
+  printf '\n==== %s ====\n\n' "$library" >>"$notices"
+  cat "$source/$license" >>"$notices"
+  packed+="$library "
+done < <(grep '_SOURCE_DIR:STATIC=' "$cache")
+for library in nlohmann_json utf8proc httplib; do
+  if [[ "$packed" != *" $library "* ]]; then
+    echo "::error::$library is not in $cache, so its license is missing" >&2
+    exit 1
+  fi
+done
+chmod 644 "$notices"
 
 missing=()
 for file in LICENSE README.md; do
