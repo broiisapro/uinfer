@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -76,6 +77,11 @@ struct MergeRanks {
   std::optional<std::int32_t> find(std::string_view left, std::string_view right) const;
   void add(std::string_view left, std::string_view right, std::int32_t rank);
 };
+
+// Limits of the word cache, so that a process that reads text for a long time
+// does not grow without end.
+constexpr std::size_t kMaxCachedWords = 50'000;
+constexpr std::size_t kMaxCachedWordBytes = 256;
 
 // An added token from `added_tokens` (Qwen2.5: ids 151643..151664).
 struct AddedToken {
