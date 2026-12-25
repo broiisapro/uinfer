@@ -24,12 +24,14 @@ Python (`python/`) is used only to produce goldens beforehand and to evaluate du
 | `src/kernels/sme/` | `uinfer_kernels_sme` | Experimental f32 GEMM for the SME matrix unit (only with `UINFER_SME`) |
 | `src/kernels/metal/` | `uinfer_kernels_metal` | `MetalForward`, the GPU kernels and their shader source (only with `UINFER_METAL`) |
 | `src/quant/` | `uinfer_quant` | int8 quantization per row or per group of 32, 64 or 128 columns, int4 rounding (`quantize_rows_q4_rtn`), bf16 matrices |
-| `src/model/` | `uinfer_model` | `Weights` loading/mapping, `KVCache`, RoPE tables, `Qwen2Model::forward` |
-| `src/runtime/` | `uinfer_runtime` | `ThreadPool`, `Rng`, `Sampler`, generation loop, ChatML template, `CpuInfo` |
-| `tools/uinfer/` | `uinfer` (exe) | CLI: `run`, `chat`, `bench`, `dump-logits`, `ppl`, `convert`, `info` |
+| `src/model/` | `uinfer_model` | `Weights` loading/mapping, `KVCache`, `PagedKVPool`, RoPE tables, `Qwen2Model::forward` |
+| `src/runtime/` | `uinfer_runtime` | `ThreadPool`, `Rng`, `Sampler`, generation loop, `Scheduler` (continuous batching), ChatML template, `CpuInfo` |
+| `src/spec/` | `uinfer_spec` | Speculative decoding: proposals, acceptance, rollback of both caches |
+| `src/serve/` | `uinfer_serve` | `uinfer serve`: HTTP server with an OpenAI-compatible API, one thread for the model |
+| `tools/uinfer/` | `uinfer` (exe) | CLI: `run`, `chat`, `bench`, `dump-logits`, `dump-hidden`, `ppl`, `convert`, `info`, `serve` |
 | `tests/<module>/` | `uinfer_<module>_tests` (exe) | GoogleTest, discovered by `gtest_discover_tests` |
 | `bench/micro/` | `uinfer_micro_bench` (exe) | Google Benchmark kernel microbenchmarks and a memory bandwidth test |
-| `python/uinfer_validate/` | `uinfer-parity`, `uinfer-bench`, `uinfer-report`, `uinfer-gptq` | goldens, parity, perplexity, benchmarks, report, GPTQ int4 codes |
+| `python/uinfer_validate/` | `uinfer-parity`, `uinfer-bench`, `uinfer-report`, `uinfer-gptq`, `uinfer-loadgen` | goldens, parity, perplexity, benchmarks, report, GPTQ int4 codes, server load |
 | `scripts/` | — | `fetch_model.sh`, `models.lock`, `gen_thresholds.py`, `check_no_foreign_kernels.sh`, `build_llamacpp.sh`, `profile.sh`, `ci/` (one script per CI job) |
 
 All binaries are written to `build/<preset>/bin/`. Each module adds its own sources in its own
@@ -115,7 +117,8 @@ Two more backends are off by default. No pull request builds them; Metal is buil
   and int8 entries call the NEON kernels, and the newer formats are missing.
 - Metal (`-DUINFER_METAL=ON` or the preset `release-metal`, Apple only) has no `KernelTable`, so `kernels_for`
   returns `nullptr` for it. `MetalForward` in `metal.h` runs the whole model on the GPU for one sequence, in
-  f32, bf16 or per-row int8. Only its tests use it so far; the command line does not.
+  f32, bf16 or per-row int8. `--backend metal` uses it in `run`, `chat`, `ppl`, `bench` and `dump-logits`.
+  Batches, paged caches and hidden states are errors there.
 
 The `neon` and `avx2` libraries never call Accelerate, BLAS or ggml; a CI check inspects their
 symbol tables.
@@ -161,7 +164,7 @@ CMake ≥ 3.28 + Ninja + `CMakePresets.json`. Presets (configure, build and test
 `release`, `release-metal` (sets `UINFER_METAL`), `asan` (ASan+UBSan), `tsan`, `x86_64-rosetta` (`CMAKE_OSX_ARCHITECTURES=x86_64`, AVX2 backend,
 tests run under Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` so CPUID reports AVX/AVX2), `linux-arm64`, `linux-x64`, `linux-asan`, `linux-tsan`, `openmp`. Dependencies come from `FetchContent`
 pinned to tag + commit SHA, with a SHA256 of each downloaded archive, in `cmake/Dependencies.cmake`
-(GoogleTest, Google Benchmark, nlohmann/json, utf8proc, and metal-cpp when `UINFER_METAL` is on); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedantic`, plus `-Werror` in every
+(GoogleTest, Google Benchmark, nlohmann/json, utf8proc, cpp-httplib, and metal-cpp when `UINFER_METAL` is on); no submodules, no package manager. Warnings: `-Wall -Wextra -Wpedantic`, plus `-Werror` in every
 preset (`cmake/Warnings.cmake` lists exceptions; there are none); formatting: `clang-format` from the pinned PyPI wheel.
 
 CI checks (required on `main`): `build-test`, `sanitizers`, `tsan`, `avx2-x86_64`, `linux-arm64`,
@@ -194,10 +197,10 @@ Summary:
 - `cpu_info.h` — `CpuInfo` (brand, features, P/E core counts).
 - `metal.h` — `metal_available()`, `MetalForward`; without `UINFER_METAL` the first is false and the second throws.
 - `paged_kv.h` — `BlockTable`, `PagedKVPool`: caches of several sequences in one pool of blocks. `forward_paged` and
-  `forward_batch` in `model.h` use it; no command does yet.
-- Declared ahead of their implementation: `scheduler.h` (`GenRequest`, `Scheduler`), `serve.h` (`ServeOptions`,
-  `serve`), `speculative.h` (`SpecOptions`, `SpecStats`, `speculative_generate`), and in `model.h`
-  `forward_hidden` and `forward_embeddings`.
+  `forward_batch` in `model.h` use it.
+- `scheduler.h` — `GenRequest`, `Scheduler`: requests join and leave the batch between steps.
+- `serve.h` — `ServeOptions`, `serve`.
+- `speculative.h` — `SpecOptions`, `SpecStats`, `speculative_generate`: a draft model guesses, the target checks.
 
 Interface changes go through a dedicated interface PR before any dependent work.
 
