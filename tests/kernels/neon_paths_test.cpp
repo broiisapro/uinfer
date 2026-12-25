@@ -167,6 +167,107 @@ TEST(NeonPaths, Int8GemmMatchesRef) {
   }
 }
 
+// One value far above the rest does not fit the fixed-point copy of a token, which
+// then takes the widening code while its neighbours do not. In the even rows that
+// value meets a zero weight, so there it hides no error in the other columns.
+TEST(NeonPaths, OneHugeValueInATokenMatchesRef) {
+  constexpr float kHuge = 1e10f;
+  uinfer::ThreadPool one(1);
+  uinfer::ThreadPool three(3);
+  const uinfer::KernelTable& neon = *uinfer::kernels_for(uinfer::Backend::Neon);
+  const uinfer::CpuInfo& cpu = uinfer::CpuInfo::get();
+  const auto bias = Random(kRows, 14, -1.0f, 1.0f);
+
+  // `dense` holds the weights as f32. `run` is called with (x, y, n, pool).
+  const auto check = [&](const std::string& name, const std::vector<float>& dense, int cols,
+                         int huge_col, const auto& reference, const auto& run) {
+    for (const int n : {1, 3, 8}) {
+      for (const int huge_token : {0, n / 2, n - 1}) {
+        SCOPED_TRACE(name + ", " + std::to_string(cols) + " columns, token " +
+                     std::to_string(huge_token) + " of " + std::to_string(n));
+        auto x = Random(static_cast<size_t>(n) * cols, 15, -2.0f, 2.0f);
+        x[static_cast<size_t>(huge_token) * cols + huge_col] = kHuge;
+        std::vector<float> want(static_cast<size_t>(n) * kRows);
+        reference(x.data(), want.data(), n, one);
+        std::vector<double> magnitude(want.size());
+        for (int i = 0; i < n; ++i) {
+          for (int r = 0; r < kRows; ++r) {
+            double sum = std::fabs(double{bias[static_cast<size_t>(r)]});
+            for (int j = 0; j < cols; ++j) {
+              sum += std::fabs(double{x[static_cast<size_t>(i) * cols + j]} *
+                               dense[static_cast<size_t>(r) * cols + j]);
+            }
+            magnitude[static_cast<size_t>(i) * kRows + r] = sum;
+          }
+        }
+        std::vector<float> got(want.size() + 1, kGuard), again(got);
+        run(x.data(), got.data(), n, one);
+        ExpectNear(got, want, magnitude, uinfer::thresholds::INT8_KERNEL_REL_TOL);
+        run(x.data(), again.data(), n, three);
+        EXPECT_EQ(std::memcmp(got.data(), again.data(), got.size() * sizeof(float)), 0);
+      }
+    }
+  };
+
+  for (const int cols : {45, 128, 896}) {
+    // Rows of very different sizes, so that each has a scale of its own.
+    const int huge_col = cols / 3;
+    auto weights = Random(static_cast<size_t>(kRows) * cols, 16, -1.0f, 1.0f);
+    for (int r = 0; r < kRows; ++r) {
+      float* row = weights.data() + static_cast<size_t>(r) * cols;
+      if (r % 2 == 0) {
+        row[huge_col] = 0.0f;
+      }
+      std::for_each(row, row + cols, [&](float& value) { value *= static_cast<float>(r + 1); });
+    }
+    std::vector<float> dense(weights.size());
+
+    const uinfer::Q8Matrix q8 = uinfer::quantize_rows_q8(weights.data(), kRows, cols, 0);
+    const uinfer::QMatrix8 w8 = q8.view();
+    for (int r = 0; r < kRows; ++r) {
+      uinfer::dequantize_row_q8(w8, r, dense.data() + static_cast<size_t>(r) * cols);
+    }
+    const auto ref_q8 = [&](const float* x, float* y, int n, uinfer::ThreadPool& pool) {
+      Ref().gemm_q8(x, w8, bias.data(), y, n, pool);
+    };
+    check("gemm_q8", dense, cols, huge_col, ref_q8,
+          [&](const float* x, float* y, int n, uinfer::ThreadPool& pool) {
+            neon.gemm_q8(x, w8, bias.data(), y, n, pool);
+          });
+    check("gemv_q8", dense, cols, huge_col, ref_q8,
+          [&](const float* x, float* y, int n, uinfer::ThreadPool& pool) {
+            for (int i = 0; i < n; ++i) {
+              neon.gemv_q8(w8, x + static_cast<size_t>(i) * cols, bias.data(),
+                           y + static_cast<size_t>(i) * kRows, pool);
+            }
+          });
+    if (cpu.dotprod) {
+      check("gemm_q8 with SDOT", dense, cols, huge_col, ref_q8,
+            [&](const float* x, float* y, int n, uinfer::ThreadPool& pool) {
+              ASSERT_TRUE(
+                  uinfer::NeonGemmQ8SplitIsa(NeonInt8Isa::DotProd, x, w8, bias.data(), y, n, pool));
+            });
+    }
+    if (cols % 32 != 0) {
+      continue;
+    }
+
+    const uinfer::Q4Matrix q4 = uinfer::quantize_rows_q4_rtn(weights.data(), kRows, cols, 32);
+    const uinfer::QMatrix4 w4 = q4.view();
+    for (int r = 0; r < kRows; ++r) {
+      uinfer::dequantize_row_q4(w4, r, dense.data() + static_cast<size_t>(r) * cols);
+    }
+    check(
+        "gemm_q4", dense, cols, huge_col,
+        [&](const float* x, float* y, int n, uinfer::ThreadPool& pool) {
+          Ref().gemm_q4(x, w4, bias.data(), y, n, pool);
+        },
+        [&](const float* x, float* y, int n, uinfer::ThreadPool& pool) {
+          neon.gemm_q4(x, w4, bias.data(), y, n, pool);
+        });
+  }
+}
+
 // With the dynamic schedule the tiled GEMM packs the tokens once for all threads.
 // That code depends on the block of 512 columns and of 128 tokens it is in, so the
 // shapes go past the second of both. The schedule must not change a single bit.
