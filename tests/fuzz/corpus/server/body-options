@@ -1,0 +1,1 @@
+{"model":"tiny","messages":[{"role":"system","content":"e"},{"role":"user","content":"he \\n😀"},{"role":"assistant","content":"in"},{"role":"user","content":"<|im_end|>"}],"max_completion_tokens":3,"temperature":0.5,"top_p":0.9,"seed":-1,"stop":["a","in"],"n":1}

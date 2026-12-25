@@ -41,7 +41,8 @@ INSTANTIATE_TEST_SUITE_P(Targets, FuzzCorpus,
                                          Target{"config", uinfer_fuzz::fuzz_config},
                                          Target{"tokenizer", uinfer_fuzz::fuzz_tokenizer},
                                          Target{"uinfer", uinfer_fuzz::fuzz_uinfer},
-                                         Target{"npy", uinfer_fuzz::fuzz_npy}),
+                                         Target{"npy", uinfer_fuzz::fuzz_npy},
+                                         Target{"server", uinfer_fuzz::fuzz_server}),
                          [](const auto& info) { return std::string(info.param.name); });
 
 }  // namespace

@@ -40,6 +40,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from uinfer_validate.bench_runner import DEFAULT_RESULTS_DIR, GATE_THREADS, mix_label  # noqa: E402
+from uinfer_validate.bench_spec import is_spec  # noqa: E402
 from uinfer_validate.thresholds import ROOFLINE_FRACTION_INT8_T4  # noqa: E402
 
 DEFAULT_PNG = REPO_ROOT / "docs" / "img" / "roofline.png"
@@ -160,13 +161,15 @@ def decode_points(
     points: dict[str, dict] = {}
     skipped: list[str] = []
     for record in records:
-        if record["engine"] != "uinfer":
+        if record["engine"] != "uinfer" or is_spec(record):
             continue
         # "threads" is the total, performance and efficiency cores together.
         threads = record["threads"]
         label = f"{record['variant']} {record['backend']} t{threads}{mix_label(record)}"
         size = weight_bytes_per_token(config, record["variant"])
-        if size is None:
+        if record["backend"] == "metal":
+            skipped.append(f"{label}: the bandwidth is the CPU's")
+        elif size is None:
             skipped.append(f"{label}: no byte count for this format")
         elif threads not in bandwidth:
             skipped.append(f"{label}: no bandwidth for {threads} threads")

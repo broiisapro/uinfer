@@ -15,7 +15,8 @@
 // reader and, when the reader accepts it, checks what the header promises about
 // the result. A reader may only refuse an input with uinfer::Error: any other
 // exception, a sanitizer report, a hang or a failed Check is a bug. The functions
-// return whether the reader accepted the input.
+// return whether the reader accepted the input. For the chat server, which reads
+// from a connection, the input is a request; see server.cpp.
 //
 // The functions run in two ways: driven by libFuzzer (libfuzzer_main.cpp,
 // preset linux-fuzz) and once per known input as normal tests (corpus_test.cpp).
@@ -28,6 +29,7 @@ bool fuzz_config(Input input);
 bool fuzz_tokenizer(Input input);
 bool fuzz_uinfer(Input input);
 bool fuzz_npy(Input input);
+bool fuzz_server(Input input);
 
 // The input as a file, because the readers take a path. There is one such file
 // per process and name; it holds the bytes of the latest call.

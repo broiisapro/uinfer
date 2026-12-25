@@ -1,9 +1,11 @@
 #include "../../src/serve/chat_server.h"
 
 #include <arpa/inet.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -51,7 +53,8 @@ struct TestServer {
 
   explicit TestServer(uinfer::ServeOptions options = {},
                       std::function<void(const Engine&)> before_step = {}, int text_tokens = 509,
-                      std::chrono::milliseconds request_timeout = std::chrono::seconds(30))
+                      std::chrono::milliseconds request_timeout = std::chrono::seconds(30),
+                      bool started = true)
       : tokenizer(uinfer::test::TinyTokenizer(text_tokens)) {
     options.port = 0;
     server = std::make_unique<ChatServer>(options, *model, tokenizer, "tiny",
@@ -59,7 +62,9 @@ struct TestServer {
     if (!server->bind()) {
       throw std::runtime_error("cannot bind a free port");
     }
-    server->start();
+    if (started) {
+      server->start();
+    }
   }
 
   const Engine& engine() const { return server->engine(); }
@@ -180,6 +185,19 @@ class RawClient {
 
   /// Tells the server that nothing more will come. The answer can still be read.
   void end_sending() { ::shutdown(socket_, SHUT_WR); }
+
+  /// The index of the first client that has something to read or was closed, or
+  /// the number of clients when that takes too long.
+  static size_t first_to_hear(const std::vector<std::unique_ptr<RawClient>>& clients) {
+    std::vector<pollfd> sockets;
+    for (const std::unique_ptr<RawClient>& client : clients) {
+      sockets.push_back({client->socket_, POLLIN, 0});
+    }
+    ::poll(sockets.data(), static_cast<nfds_t>(sockets.size()), 60'000);
+    const auto first = std::find_if(sockets.begin(), sockets.end(),
+                                    [](const pollfd& socket) { return socket.revents != 0; });
+    return static_cast<size_t>(first - sockets.begin());
+  }
 
   /// Everything the server sends until it closes the connection.
   std::string receive_all() {
@@ -561,6 +579,40 @@ TEST(ChatServer, StopDoesNotWaitForAClientThatNeverFinishes) {
   slow.join();
 }
 
+// One thread for the sequence in the batch, 32 more, and 32 places to wait. All of
+// them count, however slowly the threads start.
+TEST(ChatServer, ABurstIsServedUpToTheLimitOfConnections) {
+  constexpr size_t kRoom = 1 + 32 + 32;
+  uinfer::ServeOptions options;
+  options.max_batch = 1;
+  options.kv_blocks = 1024;
+  // Nobody is answered, and so makes room, before the burst is over.
+  std::atomic<bool> over{false};
+  const TestServer server(
+      options, [&](const Engine&) { EXPECT_TRUE(WaitUntil([&] { return over.load(); })); }, 509,
+      std::chrono::seconds(30), false);
+  const std::string body = ChatBody("Go", 1).dump();
+  std::vector<std::unique_ptr<RawClient>> clients;
+  for (size_t i = 0; i < kRoom + 1; ++i) {
+    clients.push_back(std::make_unique<RawClient>(server.server->port()));
+    clients.back()->send_chat(body, body.size());
+  }
+  // All are there before the server takes the first one, which leaves its threads
+  // hardly any time to start in between.
+  server.server->start();
+  // Connections are taken in order, so the last one is the one too many. The first
+  // to hear anything is one that was refused.
+  EXPECT_EQ(RawClient::first_to_hear(clients), kRoom);
+  over = true;
+  EXPECT_EQ(clients.back()->receive_all(), "");
+  for (size_t i = 0; i < kRoom; ++i) {
+    const std::string answer = clients[i]->receive_all();
+    EXPECT_TRUE(answer.starts_with("HTTP/1.1 200 ")) << "client " << i << ": " << answer;
+  }
+  // They have made room again.
+  EXPECT_TRUE(server.client().Get("/v1/models"));
+}
+
 // More clients than the server has threads, and each sends a byte often enough for
 // the read timeout.
 TEST(ChatServer, SlowRequestsDoNotKeepTheThreads) {
@@ -584,7 +636,7 @@ TEST(ChatServer, SlowRequestsDoNotKeepTheThreads) {
     }
   });
   const httplib::Result models = server.client().Get("/v1/models");
-  EXPECT_TRUE(models && models->status == 200);
+  EXPECT_TRUE(models && models->status == 200) << httplib::to_string(models.error());
   // Each is closed while it is still sending.
   for (const std::unique_ptr<RawClient>& client : clients) {
     client->receive_all();
