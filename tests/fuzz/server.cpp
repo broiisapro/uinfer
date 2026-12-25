@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -81,6 +82,17 @@ size_t Number(std::string_view text, int base) {
   return value;
 }
 
+/// Repeats a call that a signal interrupted: libFuzzer's timer sends one every few
+/// seconds.
+template <typename Call>
+ssize_t Uninterrupted(const Call& call) {
+  ssize_t result = 0;
+  do {
+    result = call();
+  } while (result < 0 && errno == EINTR);
+  return result;
+}
+
 /// Sends the bytes and returns everything the server answers. `complete` says
 /// that no more bytes are expected; otherwise the client closes its side, or the
 /// server would wait for them.
@@ -93,12 +105,22 @@ std::string Exchange(int port, std::string_view bytes, bool complete) {
   address.sin_family = AF_INET;
   address.sin_port = htons(static_cast<uint16_t>(port));
   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  Check(::connect(client, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0,
-        "the server still accepts connections");
+  int failure = ::connect(client, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0
+                    ? 0
+                    : errno;
+  if (failure == EINTR) {  // It goes on by itself and must not be called again.
+    pollfd connected{client, POLLOUT, 0};
+    Uninterrupted([&] { return ::poll(&connected, 1, 20000); });
+    socklen_t size = sizeof(failure);
+    ::getsockopt(client, SOL_SOCKET, SO_ERROR, &failure, &size);
+    failure = connected.revents == 0 ? ETIMEDOUT : failure;
+  }
+  Check(failure == 0, "the server still accepts connections");
   // The server may answer and close before it has everything: not an error. httplib
   // ignores SIGPIPE for the whole process.
   while (!bytes.empty()) {
-    const ssize_t sent = ::send(client, bytes.data(), bytes.size(), 0);
+    const ssize_t sent =
+        Uninterrupted([&] { return ::send(client, bytes.data(), bytes.size(), 0); });
     if (sent <= 0) {
       break;
     }
@@ -110,7 +132,8 @@ std::string Exchange(int port, std::string_view bytes, bool complete) {
   std::string answer;
   char buffer[4096];
   ssize_t received = 0;
-  while ((received = ::recv(client, buffer, sizeof(buffer), 0)) > 0) {
+  while ((received = Uninterrupted([&] { return ::recv(client, buffer, sizeof(buffer), 0); })) >
+         0) {
     answer.append(buffer, static_cast<size_t>(received));
   }
   // A server that closes before it has read everything resets the connection, and
