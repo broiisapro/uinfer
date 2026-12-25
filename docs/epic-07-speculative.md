@@ -65,7 +65,8 @@ Qwen2.5-1.5B-Instruct with the 0.5B as draft, both `int8-dot`, two guesses per r
 1.5B alone for three prompts. 163 of 215 guesses were accepted, 76%.
 
 **No speedup is claimed yet.** The limit is `SPEC_SPEEDUP_MIN`: with the best k, decoding has to be at least 1.3 times
-as fast as the main model alone. It has not been measured on an idle machine.
+as fast as the main model alone. `uinfer-bench --suite spec --check-gates` measures it for k from 2 to 8 over eight chat
+prompts (#172). It has not run on an idle machine.
 
 ## Known limits
 

@@ -95,8 +95,8 @@ token was the same at all 200 positions.
 0.000298, with a limit of 0.01 (`METAL_MAX_ABS`). The top token was the same at every position, and greedy decoding gave
 the same tokens for all three prompts. With int8 the perplexity was 1.0028 times that of f32, as on the CPU.
 
-**No speed is claimed yet.** So far it was only measured on a busy machine. A comparison with the other engines
-needs an idle one.
+**No speed is claimed yet.** So far it was only measured on a busy machine. `uinfer-bench --suite metal`
+compares it with llama.cpp and PyTorch on the same GPU (#172). That needs an idle machine.
 
 ## How it is checked
 
