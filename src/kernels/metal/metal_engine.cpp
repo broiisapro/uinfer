@@ -31,6 +31,14 @@ const char* TypeName(WeightType type) {
   return "?";
 }
 
+// The tile of the matmul kernels, their local memory, and from how many tokens on a
+// tile that is not full beats one token at a time.
+constexpr uint32_t kMatmulTokens = 8;
+constexpr uint32_t kMatmulRows = 32;
+constexpr uint32_t kMatmulCols = 64;
+constexpr uint32_t kMatmulLocalBytes = (kMatmulRows + kMatmulTokens) * kMatmulCols * 4;
+constexpr uint32_t kMatmulMinTokens = 5;
+
 }  // namespace
 
 Engine* Engine::get() {
@@ -52,6 +60,7 @@ Engine& require_engine() {
 
 Engine::Engine(NS::SharedPtr<MTL::Device> device) : device_(std::move(device)) {
   queue_ = NS::TransferPtr(device_->newCommandQueue());
+  has_matrices_ = device_->supportsFamily(MTL::GPUFamilyApple7);
 }
 
 MTL::ComputePipelineState* Engine::pipeline(const std::string& name) {
@@ -149,13 +158,15 @@ void Engine::Pass::run(const char* kernel, MTL::Size grid) {
   encoder_->dispatchThreads(grid, MTL::Size(width, std::min<NS::UInteger>(height, 4), 1));
 }
 
-void Engine::Pass::matmul_part(const char* tile, const Matrix& w, MatmulParams params,
+void Engine::Pass::matmul_part(const char* kernel, const Matrix& w, MatmulParams params,
                                uint32_t token_tiles, uint32_t row_tiles) {
   if (token_tiles == 0 || row_tiles == 0) {
     return;
   }
   encoder_->setBytes(&params, sizeof(params), 5);
-  run_groups((std::string("matmul_") + TypeName(w.type) + "_" + tile).c_str(),
+  const std::string name = kernel;
+  const size_t split = name.find('_');
+  run_groups((name.substr(0, split) + "_" + TypeName(w.type) + name.substr(split)).c_str(),
              MTL::Size(row_tiles, token_tiles, 1));
 }
 
@@ -169,14 +180,27 @@ void Engine::Pass::matmul(const Matrix& w, MTL::Buffer* x, size_t x_offset, MTL:
   encoder_->setBuffer(bias != nullptr ? bias : x, 0, 3);
   encoder_->setBuffer(y, 0, 4);
   MatmulParams params = {tokens, w.rows, w.cols, 0, 0, bias != nullptr ? 1u : 0u};
-  // Whole 4x4 tiles, then the last tokens, then the last rows of every token. They
-  // write different elements, so they need no barrier.
-  matmul_part("4x4", w, params, tokens / 4, w.rows / 4);
-  params.first_token = tokens / 4 * 4;
-  matmul_part("1x4", w, params, tokens % 4, w.rows / 4);
-  params.first_token = 0;
+  // The parts write different elements, so they need no barrier.
+  uint32_t left = tokens;
+  if (engine_.has_matrices_) {
+    encoder_->setThreadgroupMemoryLength(kMatmulLocalBytes, 0);
+    const uint32_t row_tiles = (w.rows + kMatmulRows - 1) / kMatmulRows;
+    uint32_t tiles = tokens / kMatmulTokens;
+    if (w.rows % kMatmulRows == 0 && w.cols % kMatmulCols == 0) {
+      matmul_part("matmul_whole", w, params, tiles, row_tiles);
+    } else {
+      matmul_part("matmul_padded", w, params, tiles, row_tiles);
+    }
+    params.first_token = tiles * kMatmulTokens;
+    left = tokens - params.first_token;
+    if (left >= kMatmulMinTokens) {
+      matmul_part("matmul_padded", w, params, 1, row_tiles);
+      left = 0;
+    }
+  }
+  matmul_part("matvec_4", w, params, left, w.rows / 4);
   params.first_row = w.rows / 4 * 4;
-  matmul_part("1x1", w, params, tokens, w.rows % 4);
+  matmul_part("matvec_1", w, params, left, w.rows % 4);
 }
 
 void Engine::Pass::rmsnorm(MTL::Buffer* x, MTL::Buffer* w, MTL::Buffer* y, uint32_t tokens,

@@ -87,7 +87,7 @@ class Engine {
     void run(const char* kernel, MTL::Size grid);
     // `groups` threadgroups of one SIMD group each.
     void run_groups(const char* kernel, MTL::Size groups);
-    void matmul_part(const char* tile, const Matrix& w, MatmulParams params, uint32_t token_tiles,
+    void matmul_part(const char* kernel, const Matrix& w, MatmulParams params, uint32_t token_tiles,
                      uint32_t row_tiles);
 
     Engine& engine_;
@@ -102,6 +102,9 @@ class Engine {
   MTL::ComputePipelineState* pipeline(const std::string& name);
 
   NS::SharedPtr<MTL::Device> device_;
+  // Whether the device multiplies 8x8 matrices. Without that, products take one
+  // token at a time and give the same results.
+  bool has_matrices_ = false;
   NS::SharedPtr<MTL::CommandQueue> queue_;
   NS::SharedPtr<MTL::Library> library_;
   std::mutex mutex_;
