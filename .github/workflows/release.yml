@@ -132,6 +132,7 @@ jobs:
           tar -xzf "download/$NAME.tar.gz" -C unpacked
           cd "unpacked/$NAME"
           ls -l
+          grep '^====' THIRD_PARTY_LICENSES
           if [ "$RUNNER_OS" = Linux ]; then
             libraries="$(ldd ./uinfer)"
             echo "$libraries"
