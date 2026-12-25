@@ -7,6 +7,7 @@
 
 #include <uinfer/cpu_info.h>
 #include <uinfer/kernels.h>
+#include <uinfer/metal.h>
 #include <uinfer/model.h>
 
 #include "../../src/model/weight_format.h"
@@ -23,10 +24,16 @@ std::vector<std::string> AvailableBackends() {
       backends.emplace_back(backend_name(backend));
     }
   }
+  if (metal_available()) {
+    backends.emplace_back(backend_name(Backend::Metal));
+  }
   return backends;
 }
 
 std::vector<std::string> FormatNames(const std::string& backend) {
+  if (backend == backend_name(Backend::Metal)) {
+    return {"f32", "int8", "bf16"};  // It has no kernel table to look at.
+  }
   std::vector<std::string> formats;
   const KernelTable* table = kernels_for(*parse_backend(backend));
   for (const LoadOptions::Quant quant : detail::AllQuants()) {
