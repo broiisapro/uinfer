@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <string>
 #include <vector>
 
 #include "uinfer/kernels.h"
@@ -36,12 +37,14 @@ LoadOptions::Quant ReadUinferQuant(const std::filesystem::path& file);
 
 /// Throws Error when `model` can never provide weights as `quant`, whatever the
 /// backend: int4 from a model folder, or a `.uinfer` file that holds another
-/// format.
-void RequireSource(const std::filesystem::path& model, LoadOptions::Quant quant);
+/// format, or one combined with a tensor prefix.
+void RequireSource(const std::filesystem::path& model, LoadOptions::Quant quant,
+                   const std::string& tensor_prefix = {});
 
 /// Loads the weights of `model`, stored the way `quant` needs. `model` is a
 /// `.uinfer` file, or a folder with config.json and model.safetensors, whose
 /// weights are converted while loading. Calls RequireSource() first.
-Weights LoadWeights(const std::filesystem::path& model, LoadOptions::Quant quant);
+Weights LoadWeights(const std::filesystem::path& model, LoadOptions::Quant quant,
+                    const std::string& tensor_prefix = {});
 
 }  // namespace uinfer::detail

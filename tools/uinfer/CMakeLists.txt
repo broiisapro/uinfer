@@ -13,7 +13,8 @@ else()
     uinfer_kernels_ref
     uinfer_quant
     uinfer_model
-    uinfer_runtime)
+    uinfer_runtime
+    uinfer_spec)
   if(UINFER_HAVE_NEON)
     list(APPEND UINFER_CLI_LIBRARIES uinfer_kernels_neon)
   endif()
@@ -22,6 +23,9 @@ else()
   endif()
   if(UINFER_HAVE_AVX2)
     list(APPEND UINFER_CLI_LIBRARIES uinfer_kernels_avx2)
+  endif()
+  if(UINFER_HAVE_SERVE)
+    list(APPEND UINFER_CLI_LIBRARIES uinfer_serve)
   endif()
   target_link_libraries(uinfer PRIVATE
     "-Wl,--start-group" ${UINFER_CLI_LIBRARIES} "-Wl,--end-group")

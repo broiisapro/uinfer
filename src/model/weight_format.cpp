@@ -16,6 +16,7 @@
 #include <uinfer/format.h>
 #include <uinfer/safetensors.h>
 
+#include "../io/config_json.h"
 #include "weight_matrix.h"
 
 namespace uinfer::detail {
@@ -136,8 +137,13 @@ Quant ReadUinferQuant(const std::filesystem::path& file) {
   return *quant;
 }
 
-void RequireSource(const std::filesystem::path& model, Quant quant) {
+void RequireSource(const std::filesystem::path& model, Quant quant,
+                   const std::string& tensor_prefix) {
   if (IsUinferFile(model)) {
+    if (!tensor_prefix.empty()) {
+      throw Error("'" + model.string() +
+                  "': a tensor prefix works only with a folder of safetensors weights");
+    }
     const Quant stored = ReadUinferQuant(model);
     if (!SameStorage(stored, quant)) {
       throw Error("'" + model.string() + "' holds " + quant_name(stored) +
@@ -160,16 +166,41 @@ void RequireSource(const std::filesystem::path& model, Quant quant) {
   }
 }
 
-Weights LoadWeights(const std::filesystem::path& model, Quant quant) {
-  RequireSource(model, quant);
+namespace {
+
+// The architecture of the decoder that a tensor prefix picks out of a larger
+// checkpoint.
+ModelConfig ReadDecoderConfig(const std::filesystem::path& file) {
+  std::ifstream input(file);
+  if (!input) {
+    throw Error("cannot open '" + file.string() + "'");
+  }
+  const nlohmann::json document = nlohmann::json::parse(input, nullptr, false);
+  if (document.is_object() && document.contains("decoder_config") &&
+      document["decoder_config"].is_object()) {
+    return ParseModelConfig(document["decoder_config"], file.string() + ": decoder_config");
+  }
+  return ModelConfig::from_json(file);
+}
+
+}  // namespace
+
+Weights LoadWeights(const std::filesystem::path& model, Quant quant,
+                    const std::string& tensor_prefix) {
+  RequireSource(model, quant, tensor_prefix);
   if (IsUinferFile(model)) {
     Weights weights = read_uinfer(model);
     weights.quant = quant;
     return weights;
   }
+  const std::filesystem::path weights_file = model / "model.safetensors";
+  if (!tensor_prefix.empty()) {
+    return WeightsFromSafetensors(SafetensorsFile::open(weights_file),
+                                  ReadDecoderConfig(model / "config.json"), quant, tensor_prefix);
+  }
   const ModelConfig config = ModelConfig::from_json(model / "config.json");
   RequireTiedEmbeddings(config);
-  const SafetensorsFile file = SafetensorsFile::open(model / "model.safetensors");
+  const SafetensorsFile file = SafetensorsFile::open(weights_file);
   return WeightsFromSafetensors(file, config, quant);
 }
 

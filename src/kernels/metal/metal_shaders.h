@@ -10,15 +10,26 @@ using namespace metal;
 
 struct MatmulParams { uint tokens, rows, cols, first_token, first_row, has_bias; };
 
+// The sum of `value` over the threads of a SIMD group, joined pairwise in an order
+// that is fixed by the thread index. simd_sum() does not promise one.
+template <typename T>
+T ordered_sum(T value, uint lanes) {
+  for (uint step = lanes / 2; step > 0; step /= 2) value += simd_shuffle_down(value, ushort(step));
+  return value;  // Complete in thread 0 only.
+}
+
 // Y[t, r] = X[t] . W[r] (* scale[r]) + bias[r] for a tile of NT tokens x NR rows.
-// Every output adds in the same order (four chains in steps of four columns, the
-// chains joined pairwise, then the last columns), whatever the tile, so cutting
-// the work differently never changes a result.
+// One SIMD group computes a tile: each of its threads takes every lanes-th group of
+// four columns, which gives short loops and keeps the device busy with few rows.
+// Every output adds in the same order, whatever the tile, so cutting the work
+// differently never changes a result.
 template <typename W4, typename W1, bool Scaled, uint NT, uint NR>
 kernel void matmul(device const float* x [[buffer(0)]], device const W1* w [[buffer(1)]],
                    device const float* scale [[buffer(2)]], device const float* bias [[buffer(3)]],
                    device float* y [[buffer(4)]], constant MatmulParams& p [[buffer(5)]],
-                   uint2 tile [[thread_position_in_grid]]) {
+                   uint2 tile [[threadgroup_position_in_grid]],
+                   uint lane [[thread_index_in_simdgroup]],
+                   uint lanes [[threads_per_simdgroup]]) {
   const uint t0 = p.first_token + tile.y * NT;
   const uint r0 = p.first_row + tile.x * NR;
   device const float* xt[NT];
@@ -30,7 +41,7 @@ kernel void matmul(device const float* x [[buffer(0)]], device const W1* w [[buf
   }
   for (uint r = 0; r < NR; ++r) wr[r] = w + ulong(r0 + r) * p.cols;
   const uint whole = p.cols / 4 * 4;
-  for (uint j = 0; j < whole; j += 4) {
+  for (uint j = lane * 4; j < whole; j += lanes * 4) {
     float4 wv[NR];
     for (uint r = 0; r < NR; ++r) wv[r] = float4(*(device const W4*)(wr[r] + j));
     for (uint t = 0; t < NT; ++t) {
@@ -40,7 +51,8 @@ kernel void matmul(device const float* x [[buffer(0)]], device const W1* w [[buf
   }
   for (uint t = 0; t < NT; ++t) {
     for (uint r = 0; r < NR; ++r) {
-      const float4 a = acc[t][r];
+      const float4 a = ordered_sum(acc[t][r], lanes);
+      if (lane != 0) continue;
       float sum = (a.x + a.y) + (a.z + a.w);
       for (uint j = whole; j < p.cols; ++j) sum = fma(float(wr[r][j]), xt[t][j], sum);
       if (Scaled) sum *= scale[r0 + r];
@@ -53,13 +65,13 @@ kernel void matmul(device const float* x [[buffer(0)]], device const W1* w [[buf
 #define UINFER_MATMUL(NAME, W4, W1, SCALED)                                                        \
   template [[host_name("matmul_" NAME "_4x4")]] kernel void matmul<W4, W1, SCALED, 4, 4>(          \
       device const float*, device const W1*, device const float*, device const float*,             \
-      device float*, constant MatmulParams&, uint2);                                               \
+      device float*, constant MatmulParams&, uint2, uint, uint);                                               \
   template [[host_name("matmul_" NAME "_1x4")]] kernel void matmul<W4, W1, SCALED, 1, 4>(          \
       device const float*, device const W1*, device const float*, device const float*,             \
-      device float*, constant MatmulParams&, uint2);                                               \
+      device float*, constant MatmulParams&, uint2, uint, uint);                                               \
   template [[host_name("matmul_" NAME "_1x1")]] kernel void matmul<W4, W1, SCALED, 1, 1>(          \
       device const float*, device const W1*, device const float*, device const float*,             \
-      device float*, constant MatmulParams&, uint2);
+      device float*, constant MatmulParams&, uint2, uint, uint);
 
 UINFER_MATMUL("f32", packed_float4, float, false)
 UINFER_MATMUL("f16", packed_half4, half, false)
@@ -70,30 +82,28 @@ UINFER_MATMUL("bf16", packed_bfloat4, bfloat, false)
 
 struct NormParams { uint n; float eps; };
 
-// One token per thread: y = x / sqrt(mean(x^2) + eps) * w.
+// One token per SIMD group: y = x / sqrt(mean(x^2) + eps) * w.
 kernel void rmsnorm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
                     device float* y [[buffer(2)]], constant NormParams& p [[buffer(3)]],
-                    uint token [[thread_position_in_grid]]) {
+                    uint token [[threadgroup_position_in_grid]],
+                    uint lane [[thread_index_in_simdgroup]],
+                    uint lanes [[threads_per_simdgroup]]) {
   device const float* in = x + ulong(token) * p.n;
   device float* out = y + ulong(token) * p.n;
   // Scaled by the largest element, so squares neither overflow nor vanish.
   float largest = 0.0f;
-  for (uint i = 0; i < p.n; ++i) largest = max(largest, abs(in[i]));
+  for (uint i = lane; i < p.n; i += lanes) largest = max(largest, abs(in[i]));
+  largest = simd_max(largest);
   if (largest == 0.0f) {
     // Zeros, or NaN, which max() skips and the product keeps.
-    for (uint i = 0; i < p.n; ++i) out[i] = in[i] * w[i];
+    for (uint i = lane; i < p.n; i += lanes) out[i] = in[i] * w[i];
     return;
   }
-  float4 acc = float4(0.0f);
-  const uint whole = p.n / 4 * 4;
-  for (uint i = 0; i < whole; i += 4) {
-    const float4 v = float4(*(device const packed_float4*)(in + i)) / largest;
-    acc = fma(v, v, acc);
-  }
-  float sum = (acc.x + acc.y) + (acc.z + acc.w);
-  for (uint i = whole; i < p.n; ++i) sum = fma(in[i] / largest, in[i] / largest, sum);
+  float sum = 0.0f;
+  for (uint i = lane; i < p.n; i += lanes) sum = fma(in[i] / largest, in[i] / largest, sum);
+  sum = simd_broadcast_first(ordered_sum(sum, lanes));
   const float norm = precise::sqrt(sum / float(p.n) + p.eps / largest / largest);
-  for (uint i = 0; i < p.n; ++i) out[i] = in[i] / largest / norm * w[i];
+  for (uint i = lane; i < p.n; i += lanes) out[i] = in[i] / largest / norm * w[i];
 }
 
 struct RopeParams { uint heads, head_dim, first_pos, rotate, head_stride, pos_stride; };

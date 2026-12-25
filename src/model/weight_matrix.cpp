@@ -68,7 +68,8 @@ bool AllFinite(std::span<const float> values) {
 }  // namespace
 
 MatrixSlot EmbeddingSlot(Weights& weights) {
-  return {weights.config.tied_embeddings ? "model.embed_tokens.weight" : "lm_head.weight",
+  const bool is_input = weights.config.tied_embeddings || !weights.has_output_layer;
+  return {is_input ? "model.embed_tokens.weight" : "lm_head.weight",
           weights.config.vocab,
           weights.config.hidden,
           &weights.embed,
