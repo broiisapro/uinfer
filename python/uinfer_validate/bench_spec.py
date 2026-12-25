@@ -11,7 +11,7 @@ contract::
 
 ``FILE`` has one user message per line; the engine applies the chat template.
 The record is the usual one, with the average prompt length as ``pp``, plus
-``spec_k`` (0 without a draft), ``prompts`` (how many ran) and, with a draft,
+``spec_k`` (0 without a draft), ``prompts`` (how many ran, 0 in other suites) and, with a draft,
 ``acceptance_rate`` (accepted over proposed draft tokens, 0 to 1) and ``draft``
 (its weight format). Printed per k, and for the best k with
 ``--check-gates``::
@@ -61,8 +61,12 @@ def parse_ks(text: str) -> tuple[int, ...]:
 
 
 def is_spec(record: dict) -> bool:
-    """Whether a record comes from this suite, the target-only one included."""
-    return "spec_k" in record
+    """Whether a record comes from this suite, the target-only one included.
+
+    Every record of the engine has ``spec_k`` and ``prompts``; outside this suite
+    both are 0.
+    """
+    return record.get("prompts", 0) > 0
 
 
 def check_record(record: dict, k: int) -> None:
