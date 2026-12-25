@@ -67,7 +67,7 @@ class CommandLine {
 std::string QuantChoices();
 
 /// Parses a --quant value; throws UsageError listing the choices.
-LoadOptions::Quant ParseQuantOption(std::string_view text);
+LoadOptions::Quant ParseQuantOption(std::string_view text, const char* option = "--quant");
 
 /// Parses --model/--tokenizer/--backend/--quant/--threads/--threads-e/--schedule/
 /// --max-seq. Without --quant, a .uinfer model selects the format it holds.

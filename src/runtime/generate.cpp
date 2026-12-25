@@ -58,15 +58,16 @@ GenerateResult Generate(Qwen2Model& model, KVCache& cache, std::span<const int32
   const int pos0 = cache.size();
   int next_position = pos0 + static_cast<int>(prompt.size());
 
-  const Clock::time_point prefill_start = Clock::now();
+  Clock::time_point start = Clock::now();
   model.forward(prompt, pos0, cache, logits, false);
-  result.prefill_seconds = SecondsSince(prefill_start, Clock::now());
 
   while (true) {
     if (options.logits != nullptr) {
       options.logits->push_back(logits);
     }
     const int32_t token = sampler.sample(logits);
+    (result.ids.empty() ? result.prefill_seconds : result.decode_seconds) +=
+        SecondsSince(start, Clock::now());
     result.ids.push_back(token);
     if (IsStopToken(token, options.stop_ids)) {
       break;
@@ -77,9 +78,8 @@ GenerateResult Generate(Qwen2Model& model, KVCache& cache, std::span<const int32
     if (static_cast<int>(result.ids.size()) >= options.max_new_tokens) {
       break;
     }
-    const Clock::time_point decode_start = Clock::now();
+    start = Clock::now();
     model.forward(std::span<const int32_t>(&token, 1), next_position, cache, logits, false);
-    result.decode_seconds += SecondsSince(decode_start, Clock::now());
     ++next_position;
   }
   return result;

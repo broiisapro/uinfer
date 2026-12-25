@@ -33,10 +33,10 @@ struct GenerateResult {
   std::vector<int32_t> ids;
   /// Number of prompt tokens prefilled.
   int prompt_tokens = 0;
-  /// Wall time of the single prefill forward pass, seconds.
+  /// Seconds until the first token was chosen: the prefill pass and the choice.
   double prefill_seconds = 0.0;
-  /// Summed wall time of the decode forward passes, seconds. The pass that
-  /// produced the first generated token is the prefill and is not counted.
+  /// Seconds for all later tokens, choosing them included. Time spent in
+  /// `on_token` is not counted.
   double decode_seconds = 0.0;
 };
 
