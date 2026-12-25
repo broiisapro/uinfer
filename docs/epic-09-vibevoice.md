@@ -71,7 +71,7 @@ exact: the official code differs from its own float64 result by 0.00148. The dif
 ## Known limits
 
 - The speech parts are missing: the diffusion head, the audio decoder and the voices.
-- The comparison covers text positions only, up to 64 tokens, in f32.
+- The comparison covers text positions only, in prompts of 16, 64 and 256 tokens, in f32.
 - Metal gives no hidden states.
 - Microsoft's model card limits the model to research. The weights are downloaded only with
   `--with vibevoice-rt` and are not part of this repository.
