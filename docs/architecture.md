@@ -171,7 +171,7 @@ CI checks (required on `main`): `build-test`, `sanitizers`, `tsan`, `avx2-x86_64
 `python`, `lint`, all on GitHub's hosted runners, and `required`, which is green only when the other
 seven succeeded. Benchmarks and real-model downloads never run in required CI; three
 separate, optional workflows run every night and by hand. `model-parity` compares with PyTorch. `fuzz` feeds
-damaged files to every reader. `macos-sanitizers` runs the sanitizers on macOS, where Accelerate and the
+damaged files to every reader and damaged requests to the server. `macos-sanitizers` runs the sanitizers on macOS, where Accelerate and the
 thread scheduling classes exist, tests the Metal backend, and builds the presets that no pull request uses.
 
 ### 10. Interface contracts

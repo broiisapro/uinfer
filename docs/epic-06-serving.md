@@ -63,6 +63,8 @@ Both keep web pages from using it through a browser. A request must arrive withi
   afterwards.
 - `Scheduler.SurvivesEveryFailedAllocation`: each allocation fails once, in turn, and all tokens are still right.
 - `ChatServer.*` covers leaving clients, slow clients, a full pool and what a web page could send.
+- A nightly fuzz job sends damaged requests to the server (#168). The first ten-minute run on GitHub sent 44,178 without
+  a finding.
 - `python/tests/test_serve.py` uses the official OpenAI client.
 
 ## Results
