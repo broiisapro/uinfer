@@ -12,6 +12,7 @@ from uinfer_validate import report
 
 def make_record(engine: str, variant: str, backend: str, threads: int, pp: float, tg: float) -> dict:
     return {
+        **({"prompts": 0, "spec_k": 0} if engine == "uinfer" else {}),
         "schema": 1,
         "engine": engine,
         "variant": variant,

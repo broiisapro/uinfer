@@ -20,9 +20,11 @@ When the records hold both engines, ``latest.md`` and the README block also stat
 the int8 decode speed as a percent of llama.cpp Q8_0, computed by the same
 function as the ``INFO`` line of ``uinfer-bench``.
 
+Records of ``uinfer-bench --suite spec`` also get a table of their own: they are
+of another model and only mean something next to its speed without a draft.
 Records of the serving load generator (engine ``uinfer-serve``) are measured
-through HTTP by several clients at once, so they get a table of their own and
-stay out of the main table and the chart. Without other records no chart is
+through HTTP by several clients at once and are kept apart as well. Neither kind
+is in the main table or the chart. Without other records no chart is
 written.
 
 Numbers are only ever read from the JSONL records; nothing is typed by hand.
@@ -40,6 +42,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+from uinfer_validate import bench_spec  # noqa: E402
 from uinfer_validate.bench_runner import (  # noqa: E402
     GATE_THREADS,
     mix_label,
@@ -67,6 +70,9 @@ SERVE_HEADER = (
     "Between tokens p50 ms | Between tokens p95 ms |"
 )
 SERVE_RULE = "|---|---|---|---|---|---|"
+
+SPEC_HEADER = "| Weights | Draft tokens per step (k) | Accepted | tg128 tok/s (median) | Speedup |"
+SPEC_RULE = "|---|---|---|---|---|"
 
 
 def newest_results(directory: Path) -> Path | None:
@@ -107,11 +113,24 @@ def render_table(records: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def split_serving(records: list[dict]) -> tuple[list[dict], list[dict]]:
-    """The records of the engines, and those of the serving load generator."""
-    engines = [record for record in records if record["engine"] != SERVE_ENGINE]
+def split_records(records: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    """The ordinary records, the speculative ones and the serving ones."""
     serving = [record for record in records if record["engine"] == SERVE_ENGINE]
-    return engines, serving
+    spec = [record for record in records if bench_spec.is_spec(record)]
+    ordinary = [record for record in records if record not in serving and record not in spec]
+    return ordinary, spec, serving
+
+
+def render_spec_table(records: list[dict]) -> str:
+    lines = [SPEC_HEADER, SPEC_RULE]
+    for record in records:
+        k = record["spec_k"]
+        accepted = f"{record['acceptance_rate'] * 100:.1f}%" if k else "n/a"
+        lines.append(
+            f"| {record['variant']} | {k or '0 (target alone)'} | {accepted} | {record['tg_tps']['median']:.1f} | "
+            f"{bench_spec.speedup(record, records):.2f} |"
+        )
+    return "\n".join(lines)
 
 
 def render_serving_table(records: list[dict]) -> str:
@@ -145,10 +164,11 @@ def llamacpp_line(records: list[dict]) -> str | None:
 
 def render_results(records: list[dict]) -> str:
     """The tables that have rows, with the llama.cpp comparison when there is one."""
-    engines, serving = split_serving(records)
+    ordinary, spec, serving = split_records(records)
     parts = [
-        render_table(engines) if engines else None,
-        llamacpp_line(engines),
+        render_table(ordinary) if ordinary else None,
+        llamacpp_line(ordinary),
+        render_spec_table(spec) if spec else None,
         render_serving_table(serving) if serving else None,
     ]
     return "\n\n".join(part for part in parts if part)
@@ -284,9 +304,9 @@ def main(argv: list[str] | None = None) -> int:
     args.latest.parent.mkdir(parents=True, exist_ok=True)
     args.latest.write_text(render_markdown(records, source), encoding="utf-8")
     written = str(args.latest)
-    engines, _ = split_serving(records)
-    if engines:
-        render_png(engines, args.png)
+    ordinary, _, _ = split_records(records)
+    if ordinary:
+        render_png(ordinary, args.png)
         written += f" and {args.png}"
     print(f"uinfer-report: wrote {written}")
     if args.readme:

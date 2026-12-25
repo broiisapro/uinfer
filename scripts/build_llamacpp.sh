@@ -3,9 +3,10 @@
 # snapshot to GGUF (FR-1.27). Everything lands in the gitignored
 # third_party_bench/ directory; nothing here is linked into uinfer.
 #
-# Usage: scripts/build_llamacpp.sh [--model DIR] [--verify-only]
+# Usage: scripts/build_llamacpp.sh [--model DIR] [--metal] [--verify-only]
 #
 #   --model DIR     HF snapshot to convert (default: ${UINFER_MODEL_DIR:-./models}/Qwen2.5-0.5B)
+#   --metal         also build the Metal variant, for uinfer-bench --suite metal
 #   --verify-only   do not clone, build or convert; just verify what the lock pins
 #
 # The tag, commit and build flags are hand-pinned in bench/llamacpp.lock; this
@@ -13,6 +14,7 @@
 #
 #   third_party_bench/llama.cpp/build-cpu          (CPU-only, Metal/BLAS off)
 #   third_party_bench/llama.cpp/build-cpu-kleidiai (same + -DGGML_CPU_KLEIDIAI=ON, labelled)
+#   third_party_bench/llama.cpp/build-metal        (same + -DGGML_METAL=ON, with --metal)
 #
 # and converts the snapshot to third_party_bench/gguf/Qwen2.5-0.5B-{f32,q8_0}.gguf
 # with convert_hf_to_gguf.py inside a throwaway uv venv under third_party_bench/
@@ -28,15 +30,17 @@ BENCH_DIR="${UINFER_BENCH_DIR:-$REPO_ROOT/third_party_bench}"
 SRC="$BENCH_DIR/llama.cpp"
 BUILD_CPU="$SRC/build-cpu"
 BUILD_KLEIDIAI="$SRC/build-cpu-kleidiai"
+BUILD_METAL="$SRC/build-metal"
 VENV="$BENCH_DIR/venv-convert"
 GGUF_DIR="$BENCH_DIR/gguf"
 BUILD_JOBS="${UINFER_BUILD_JOBS:-4}"
 
 MODEL_DIR="${UINFER_MODEL_DIR:-$REPO_ROOT/models}"
 VERIFY_ONLY=0
+METAL=0
 
 usage() {
-  echo "usage: $0 [--model DIR] [--verify-only]" >&2
+  echo "usage: $0 [--model DIR] [--metal] [--verify-only]" >&2
   exit 2
 }
 
@@ -47,6 +51,7 @@ while [ $# -gt 0 ]; do
       MODEL_DIR="${1:-}"
       [ -n "$MODEL_DIR" ] || usage
       ;;
+    --metal) METAL=1 ;;
     --verify-only) VERIFY_ONLY=1 ;;
     *) usage ;;
   esac
@@ -91,7 +96,8 @@ TAG="$(lock_get tag)"
 COMMIT="$(lock_get commit)"
 CPU_FLAGS="$(lock_get cpu_build_flags)"
 KLEIDIAI_FLAGS="$(lock_get kleidiai_build_flags)"
-for field in REPO TAG COMMIT CPU_FLAGS; do
+METAL_FLAGS="$(lock_get metal_build_flags)"
+for field in REPO TAG COMMIT CPU_FLAGS METAL_FLAGS; do
   [ -n "${!field}" ] || {
     echo "ERROR: bench/llamacpp.lock is missing $field" >&2
     exit 1
@@ -180,7 +186,11 @@ verify_only() {
   else
     echo "OK llama.cpp $TAG @ $COMMIT"
   fi
-  for binary in "$BUILD_CPU/bin/llama-bench" "$BUILD_CPU/bin/llama-perplexity"; do
+  local binaries=("$BUILD_CPU/bin/llama-bench" "$BUILD_CPU/bin/llama-perplexity")
+  if [ "$METAL" = 1 ]; then
+    binaries+=("$BUILD_METAL/bin/llama-bench")
+  fi
+  for binary in "${binaries[@]}"; do
     [ -x "$binary" ] && echo "OK $binary" || {
       echo "MISSING $binary"
       status=1
@@ -235,11 +245,19 @@ fi
 lock_set kleidiai_status "$KLEIDIAI_STATUS"
 echo "KleidiAI variant: $KLEIDIAI_STATUS"
 
+if [ "$METAL" = 1 ]; then
+  # Later flags win over the CPU build's -DGGML_METAL=OFF.
+  build_variant "$BUILD_METAL" "metal" $METAL_FLAGS
+fi
+
 convert f32 "$F32_GGUF" f32_gguf_sha256
 convert q8_0 "$Q8_0_GGUF" q8_0_gguf_sha256
 
 echo "build_llamacpp: done"
 echo "  llama-bench:      $BUILD_CPU/bin/llama-bench"
 echo "  kleidiai bench:   $BUILD_KLEIDIAI/bin/llama-bench ($KLEIDIAI_STATUS)"
+if [ "$METAL" = 1 ]; then
+  echo "  metal bench:      $BUILD_METAL/bin/llama-bench"
+fi
 echo "  f32 gguf:         $F32_GGUF ($(lock_get f32_gguf_sha256))"
 echo "  q8_0 gguf:        $Q8_0_GGUF ($(lock_get q8_0_gguf_sha256))"
