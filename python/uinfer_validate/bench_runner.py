@@ -650,6 +650,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--check-gates", action="store_true", help="evaluate the gates and exit 1 on failure")
     parser.add_argument("--phase", type=int, choices=(1, 2, 3), default=1, help="rows to run and gates to check (default: %(default)s)")
     parser.add_argument("--draft", type=Path, default=None, help="draft model for --suite spec (default: %s next to --model)" % bench_spec.DRAFT_NAME)
+    parser.add_argument("--spec-k", type=bench_spec.parse_ks, default=None, help="draft tokens per step to measure in --suite spec (default: 2,3,4,5,6,7,8)")
+    parser.add_argument("--spec-quant", choices=bench_spec.QUANTS, default=None, help="weight format of both models in --suite spec (default: %s)" % bench_spec.QUANTS[0])
     parser.add_argument("--pp128-baseline", type=Path, default=None, help="Phase 1 results JSONL for the pp128 speedup gate")
     parser.add_argument("--int4-model", type=Path, default=None, help="GPTQ .uinfer file for --phase 3 (default: model-int4.uinfer in --model)")
     parser.add_argument("--bandwidth", type=Path, default=None, help="bandwidth microbenchmark JSON for the roofline gate")
@@ -682,8 +684,8 @@ def main(argv: list[str] | None = None) -> int:
     if spec and (engines != ["uinfer"] or args.phase != 1):
         print("uinfer-bench: --suite spec has only the uinfer engine and no phases", file=sys.stderr)
         return 2
-    if args.draft is not None and not spec:
-        print("uinfer-bench: --draft needs --suite spec", file=sys.stderr)
+    if not spec and any(option is not None for option in (args.draft, args.spec_k, args.spec_quant)):
+        print("uinfer-bench: --draft, --spec-k and --spec-quant need --suite spec", file=sys.stderr)
         return 2
     if metal and (args.check_gates or args.phase != 1):
         print("uinfer-bench: --suite metal has no gates and no phases", file=sys.stderr)
@@ -731,7 +733,10 @@ def main(argv: list[str] | None = None) -> int:
             if index > 0 and gap > 0:
                 time.sleep(gap)
             if spec:
-                records += bench_spec.run(args.engine, args.model, draft, repetitions)
+                records += bench_spec.run(
+                    args.engine, args.model, draft, repetitions,
+                    args.spec_k or bench_spec.SPEC_KS, args.spec_quant or bench_spec.QUANTS[0],
+                )
                 for record in records:
                     validate_record(record)
             elif engine == "uinfer":

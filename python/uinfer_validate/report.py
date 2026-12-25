@@ -71,8 +71,8 @@ SERVE_HEADER = (
 )
 SERVE_RULE = "|---|---|---|---|---|---|"
 
-SPEC_HEADER = "| Draft tokens per step (k) | Accepted | tg128 tok/s (median) | Speedup |"
-SPEC_RULE = "|---|---|---|---|"
+SPEC_HEADER = "| Weights | Draft tokens per step (k) | Accepted | tg128 tok/s (median) | Speedup |"
+SPEC_RULE = "|---|---|---|---|---|"
 
 
 def newest_results(directory: Path) -> Path | None:
@@ -127,7 +127,7 @@ def render_spec_table(records: list[dict]) -> str:
         k = record["spec_k"]
         accepted = f"{record['acceptance_rate'] * 100:.1f}%" if k else "n/a"
         lines.append(
-            f"| {k or '0 (target alone)'} | {accepted} | {record['tg_tps']['median']:.1f} | "
+            f"| {record['variant']} | {k or '0 (target alone)'} | {accepted} | {record['tg_tps']['median']:.1f} | "
             f"{bench_spec.speedup(record, records):.2f} |"
         )
     return "\n".join(lines)

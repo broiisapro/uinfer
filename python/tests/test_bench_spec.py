@@ -37,7 +37,7 @@ if os.environ.get("DROP"):
     del record[os.environ["DROP"]]
 print(json.dumps(record))
 '''
-SPEEDUPS = {2: 1.1, 3: 1.2, 4: 1.45, 5: 1.4, 6: 1.3, 7: 1.0, 8: 0.9}
+SPEEDUPS = {1: 1.05, 2: 1.1, 3: 1.2, 4: 1.45, 5: 1.4, 6: 1.3, 7: 1.0, 8: 0.9}
 
 
 @pytest.fixture()
@@ -129,6 +129,34 @@ def test_every_prompt_must_have_run(workspace, capsys, monkeypatch, count):
     assert f"prompts={count}, expected 8" in capsys.readouterr().err
 
 
+def test_the_numbers_of_tokens_and_the_format_can_be_chosen(workspace, capsys):
+    assert run(workspace, "--spec-k", "1,3", "--spec-quant", "int8-dot", "--check-gates") == 1
+    records = records_in(workspace)
+    assert [(record["spec_k"], record["variant"]) for record in records] == [
+        (0, "int8-dot"), (1, "int8-dot"), (3, "int8-dot"),
+    ]
+    assert [record.get("draft") for record in records] == [None, "int8-dot", "int8-dot"]
+    assert "GATE FAIL spec_speedup_best_k=1.20 (>=1.30) k=3" in capsys.readouterr().out
+    assert "| int8-dot | 3 | 75.0% | 48.0 | 1.20 |" in report.render_results(records)
+
+
+@pytest.mark.parametrize("value", ["", "0", "2,x", "-1", "2,,3"])
+def test_spec_k_takes_positive_numbers_only(workspace, capsys, value):
+    with pytest.raises(SystemExit) as stopped:
+        run(workspace, f"--spec-k={value}")
+    assert stopped.value.code == 2
+    assert "--spec-k" in capsys.readouterr().err
+    assert not workspace.log.exists()
+
+
+@pytest.mark.parametrize("option", [("--spec-k", "2"), ("--spec-quant", "int8")])
+def test_other_suites_do_not_take_the_spec_options(workspace, capsys, option):
+    assert bench_runner.main([
+        "--suite", "quick", "--model", str(workspace.target), "--engine", str(workspace.engine), *option,
+    ]) == 2
+    assert "--suite spec" in capsys.readouterr().err
+
+
 def test_missing_draft_is_a_usage_error(workspace, capsys):
     assert run(workspace, "--draft", str(workspace.draft / "nope")) == 2
     assert "draft model" in capsys.readouterr().err
@@ -149,8 +177,8 @@ def test_spec_rows_never_stand_in_for_the_ordinary_ones(workspace):
     assert bench_runner.find_record(records, "int8", "neon", 4) is None
     text = report.render_results(records)
     assert report.TABLE_HEADER not in text
-    assert "| 0 (target alone) | n/a | 40.0 | 1.00 |" in text
-    assert "| 4 | 75.0% | 58.0 | 1.45 |" in text
+    assert "| int8 | 0 (target alone) | n/a | 40.0 | 1.00 |" in text
+    assert "| int8 | 4 | 75.0% | 58.0 | 1.45 |" in text
 
 
 def test_each_run_in_a_file_is_compared_with_its_own_baseline():

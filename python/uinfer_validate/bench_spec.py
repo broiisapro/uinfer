@@ -2,10 +2,12 @@
 
 A small draft model proposes ``k`` tokens and the target model checks them in one
 pass. This suite measures what that gains on fixed chat prompts, for k from 2 to
-8, against the target model decoding the same prompts alone. Engine contract::
+8 (``--spec-k``), against the target model decoding the same prompts alone. Both
+models use the same weight format Q (``--spec-quant``, default int8). Engine
+contract::
 
-    uinfer bench --model TARGET [--draft DRAFT --draft-quant int8 --spec-k K] --prompts FILE
-                 --backend neon --quant int8 --threads 4 --tg 128 --reps R --json
+    uinfer bench --model TARGET [--draft DRAFT --draft-quant Q --spec-k K] --prompts FILE
+                 --backend neon --quant Q --threads 4 --tg 128 --reps R --json
 
 ``FILE`` has one user message per line; the engine applies the chat template.
 The record is the usual one, with the average prompt length as ``pp``, plus
@@ -20,18 +22,21 @@ The record is the usual one, with the average prompt length as ``pp``, plus
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 from uinfer_validate.thresholds import SPEC_SPEEDUP_MIN
 
 DRAFT_NAME = "Qwen2.5-0.5B-Instruct"
-QUANT, BACKEND, THREADS = "int8", "neon", 4
+QUANTS = ("int8", "int8-dot")
+BACKEND, THREADS = "neon", 4
 TG = 128
-SPEC_KS = range(2, 9)
+SPEC_KS = tuple(range(2, 9))
 
 # Explanations, lists, code and rewriting: how often a draft is right depends on
 # the kind of text, so the set stays the same for every k and every run.
@@ -45,6 +50,14 @@ PROMPTS = (
     "Rewrite this politely: send me the report now, I am tired of waiting.",
     "Give me step-by-step instructions for making a tomato soup.",
 )
+
+
+def parse_ks(text: str) -> tuple[int, ...]:
+    """The ``--spec-k`` list: numbers of draft tokens, at least 1 each."""
+    parts = text.split(",")
+    if not all(part.strip().isdecimal() and int(part) > 0 for part in parts):
+        raise argparse.ArgumentTypeError(f"expected positive numbers like 2,4,8, got {text!r}")
+    return tuple(int(part) for part in parts)
 
 
 def is_spec(record: dict) -> bool:
@@ -63,17 +76,25 @@ def check_record(record: dict, k: int) -> None:
             raise ValueError(f"uinfer bench reported acceptance_rate={rate}, expected 0 to 1")
 
 
-def run(engine: Path, target: Path, draft: Path, repetitions: int, timeout: float = 3600.0) -> list[dict]:
+def run(
+    engine: Path,
+    target: Path,
+    draft: Path,
+    repetitions: int,
+    ks: Sequence[int] = SPEC_KS,
+    quant: str = QUANTS[0],
+    timeout: float = 3600.0,
+) -> list[dict]:
     """The target alone, then with the draft for every k."""
     records = []
     with tempfile.TemporaryDirectory(prefix="uinfer-spec-") as tmp:
         prompts = Path(tmp) / "prompts.txt"
         prompts.write_text("".join(f"{prompt}\n" for prompt in PROMPTS), encoding="utf-8")
-        for k in (0, *SPEC_KS):
+        for k in (0, *ks):
             command = [
                 str(engine), "bench", "--model", str(target),
-                *(["--draft", str(draft), "--draft-quant", QUANT, "--spec-k", str(k)] if k else []),
-                "--prompts", str(prompts), "--backend", BACKEND, "--quant", QUANT,
+                *(["--draft", str(draft), "--draft-quant", quant, "--spec-k", str(k)] if k else []),
+                "--prompts", str(prompts), "--backend", BACKEND, "--quant", quant,
                 "--threads", str(THREADS), "--tg", str(TG), "--reps", str(repetitions), "--json",
             ]
             result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
