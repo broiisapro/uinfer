@@ -103,8 +103,9 @@ Buffer Engine::make_buffer(const void* data, size_t bytes) {
 Engine::Pass::Pass(Engine& engine)
     : engine_(engine), pool_(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())) {
   commands_ = engine_.queue_->commandBuffer();
-  // The default encoder is serial: each dispatch sees the results of the last.
-  encoder_ = commands_ != nullptr ? commands_->computeCommandEncoder() : nullptr;
+  // The device may overlap what a concurrent encoder gets; begin() adds the barriers.
+  encoder_ = commands_ != nullptr ? commands_->computeCommandEncoder(MTL::DispatchTypeConcurrent)
+                                  : nullptr;
   if (encoder_ == nullptr) {
     throw Error("metal: the device gives no command buffer");
   }
@@ -126,6 +127,19 @@ void Engine::Pass::finish() {
   }
 }
 
+void Engine::Pass::begin() {
+  if (!independent_) {
+    encoder_->memoryBarrier(MTL::BarrierScopeBuffers);
+  }
+  independent_ = false;
+}
+
+void Engine::Pass::run_groups(const char* kernel, MTL::Size groups) {
+  MTL::ComputePipelineState* state = engine_.pipeline(kernel);
+  encoder_->setComputePipelineState(state);
+  encoder_->dispatchThreadgroups(groups, MTL::Size(state->threadExecutionWidth(), 1, 1));
+}
+
 void Engine::Pass::run(const char* kernel, MTL::Size grid) {
   MTL::ComputePipelineState* state = engine_.pipeline(kernel);
   encoder_->setComputePipelineState(state);
@@ -141,12 +155,13 @@ void Engine::Pass::matmul_part(const char* tile, const Matrix& w, MatmulParams p
     return;
   }
   encoder_->setBytes(&params, sizeof(params), 5);
-  run((std::string("matmul_") + TypeName(w.type) + "_" + tile).c_str(),
-      MTL::Size(row_tiles, token_tiles, 1));
+  run_groups((std::string("matmul_") + TypeName(w.type) + "_" + tile).c_str(),
+             MTL::Size(row_tiles, token_tiles, 1));
 }
 
 void Engine::Pass::matmul(const Matrix& w, MTL::Buffer* x, size_t x_offset, MTL::Buffer* bias,
                           MTL::Buffer* y, uint32_t tokens) {
+  begin();
   encoder_->setBuffer(x, x_offset * sizeof(float), 0);
   encoder_->setBuffer(w.w.get(), 0, 1);
   // Every slot needs a buffer; the kernels do not read the ones that are unused.
@@ -154,7 +169,8 @@ void Engine::Pass::matmul(const Matrix& w, MTL::Buffer* x, size_t x_offset, MTL:
   encoder_->setBuffer(bias != nullptr ? bias : x, 0, 3);
   encoder_->setBuffer(y, 0, 4);
   MatmulParams params = {tokens, w.rows, w.cols, 0, 0, bias != nullptr ? 1u : 0u};
-  // Whole 4x4 tiles, then the last tokens, then the last rows of every token.
+  // Whole 4x4 tiles, then the last tokens, then the last rows of every token. They
+  // write different elements, so they need no barrier.
   matmul_part("4x4", w, params, tokens / 4, w.rows / 4);
   params.first_token = tokens / 4 * 4;
   matmul_part("1x4", w, params, tokens % 4, w.rows / 4);
@@ -165,15 +181,17 @@ void Engine::Pass::matmul(const Matrix& w, MTL::Buffer* x, size_t x_offset, MTL:
 
 void Engine::Pass::rmsnorm(MTL::Buffer* x, MTL::Buffer* w, MTL::Buffer* y, uint32_t tokens,
                            const NormParams& params) {
+  begin();
   encoder_->setBuffer(x, 0, 0);
   encoder_->setBuffer(w, 0, 1);
   encoder_->setBuffer(y, 0, 2);
   encoder_->setBytes(&params, sizeof(params), 3);
-  run("rmsnorm", MTL::Size(tokens, 1, 1));
+  run_groups("rmsnorm", MTL::Size(tokens, 1, 1));
 }
 
 void Engine::Pass::rope(MTL::Buffer* v, MTL::Buffer* out, size_t out_offset, MTL::Buffer* cos,
                         MTL::Buffer* sin, uint32_t tokens, const RopeParams& params) {
+  begin();
   encoder_->setBuffer(v, 0, 0);
   encoder_->setBuffer(out, out_offset * sizeof(float), 1);
   encoder_->setBuffer(cos, 0, 2);
@@ -184,18 +202,17 @@ void Engine::Pass::rope(MTL::Buffer* v, MTL::Buffer* out, size_t out_offset, MTL
 
 void Engine::Pass::attention(MTL::Buffer* q, MTL::Buffer* k, MTL::Buffer* v, size_t kv_offset,
                              MTL::Buffer* out, uint32_t tokens, const AttentionParams& params) {
-  MTL::ComputePipelineState* state = engine_.pipeline("attention");
-  encoder_->setComputePipelineState(state);
+  begin();
   encoder_->setBuffer(q, 0, 0);
   encoder_->setBuffer(k, kv_offset * sizeof(float), 1);
   encoder_->setBuffer(v, kv_offset * sizeof(float), 2);
   encoder_->setBuffer(out, 0, 3);
   encoder_->setBytes(&params, sizeof(params), 4);
-  encoder_->dispatchThreadgroups(MTL::Size(params.heads, tokens, 1),
-                                 MTL::Size(state->threadExecutionWidth(), 1, 1));
+  run_groups("attention", MTL::Size(params.heads, tokens, 1));
 }
 
 void Engine::Pass::silu_mul(MTL::Buffer* gate, MTL::Buffer* up, MTL::Buffer* out, size_t n) {
+  begin();
   encoder_->setBuffer(gate, 0, 0);
   encoder_->setBuffer(up, 0, 1);
   encoder_->setBuffer(out, 0, 2);
@@ -203,6 +220,7 @@ void Engine::Pass::silu_mul(MTL::Buffer* gate, MTL::Buffer* up, MTL::Buffer* out
 }
 
 void Engine::Pass::add(MTL::Buffer* x, MTL::Buffer* y, size_t n) {
+  begin();
   encoder_->setBuffer(x, 0, 0);
   encoder_->setBuffer(y, 0, 1);
   run("add", MTL::Size(n, 1, 1));
