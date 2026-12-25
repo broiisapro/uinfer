@@ -1,10 +1,14 @@
-set(UINFER_FUZZ_TARGETS safetensors config tokenizer uinfer npy)
+set(UINFER_FUZZ_TARGETS safetensors config tokenizer uinfer npy server)
 
-add_library(uinfer_fuzz_targets STATIC input_file.cpp)
+add_library(uinfer_fuzz_targets STATIC
+  input_file.cpp ../serve/support.cpp ../model/fixture.cpp)
 foreach(target ${UINFER_FUZZ_TARGETS})
   target_sources(uinfer_fuzz_targets PRIVATE ${target}.cpp)
 endforeach()
-target_link_libraries(uinfer_fuzz_targets PUBLIC uinfer_build_config uinfer_io uinfer_tokenizer)
+target_link_libraries(uinfer_fuzz_targets PUBLIC
+  uinfer_build_config uinfer_io uinfer_tokenizer uinfer_serve uinfer::uinfer)
+target_compile_definitions(uinfer_fuzz_targets PRIVATE
+  UINFER_FIXTURES_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures")
 uinfer_set_warnings(uinfer_fuzz_targets)
 
 uinfer_add_test(uinfer_fuzz_corpus_tests SOURCES corpus_test.cpp LIBS uinfer_fuzz_targets)

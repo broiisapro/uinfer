@@ -1,0 +1,6 @@
+POST /v1/chat/completions HTTP/1.1
+Host: 127.0.0.1:8080
+Content-Type: application/json; charset=utf-8
+Content-Length: 60
+
+{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}
