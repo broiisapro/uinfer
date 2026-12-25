@@ -158,6 +158,44 @@ def main() -> None:
 
     write("tokenizer", "small", compact(tokenizer()))
 
+    # Starting with a brace: the body of a chat request. Otherwise a whole request.
+    hello = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}
+    write("server", "body", compact(hello))
+    write(
+        "server",
+        "body-stream",
+        compact(hello | {"stream": True, "stream_options": {"include_usage": True}}),
+    )
+    write(
+        "server",
+        "body-options",
+        compact(
+            {
+                "model": "tiny",
+                "messages": [
+                    {"role": "system", "content": "e"},
+                    {"role": "user", "content": "he \\n😀"},
+                    {"role": "assistant", "content": "in"},
+                    {"role": "user", "content": "<|im_end|>"},
+                ],
+                "max_completion_tokens": 3,
+                "temperature": 0.5,
+                "top_p": 0.9,
+                "seed": -1,
+                "stop": ["a", "in"],
+                "n": 1,
+            }
+        ),
+    )
+    write("server", "models", b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    text = compact(hello)
+    head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n"
+    head += b"Content-Type: application/json; charset=utf-8\r\n"
+    write("server", "post", head + b"Content-Length: %d\r\n\r\n" % len(text) + text)
+    text = compact(hello | {"stream": True})
+    chunk = b"%x\r\n" % len(text) + text + b"\r\n0\r\n\r\n"
+    write("server", "post-chunked", head + b"Transfer-Encoding: chunked\r\n\r\n" + chunk)
+
 
 if __name__ == "__main__":
     main()
