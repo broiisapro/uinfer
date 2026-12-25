@@ -26,6 +26,7 @@ Python (`python/`) is used only to produce goldens beforehand and to evaluate du
 | `src/quant/` | `uinfer_quant` | int8 quantization per row or per group of 32, 64 or 128 columns, int4 rounding (`quantize_rows_q4_rtn`), bf16 matrices |
 | `src/model/` | `uinfer_model` | `Weights` loading/mapping, `KVCache`, `PagedKVPool`, RoPE tables, `Qwen2Model::forward` |
 | `src/runtime/` | `uinfer_runtime` | `ThreadPool`, `Rng`, `Sampler`, generation loop, `Scheduler` (continuous batching), ChatML template, `CpuInfo` |
+| `src/spec/` | `uinfer_spec` | Speculative decoding: proposals, acceptance, rollback of both caches |
 | `src/serve/` | `uinfer_serve` | `uinfer serve`: HTTP server with an OpenAI-compatible API, one thread for the model |
 | `tools/uinfer/` | `uinfer` (exe) | CLI: `run`, `chat`, `bench`, `dump-logits`, `dump-hidden`, `ppl`, `convert`, `info`, `serve` |
 | `tests/<module>/` | `uinfer_<module>_tests` (exe) | GoogleTest, discovered by `gtest_discover_tests` |
@@ -199,7 +200,7 @@ Summary:
   `forward_batch` in `model.h` use it.
 - `scheduler.h` — `GenRequest`, `Scheduler`: requests join and leave the batch between steps.
 - `serve.h` — `ServeOptions`, `serve`.
-- Declared ahead of its implementation: `speculative.h` (`SpecOptions`, `SpecStats`, `speculative_generate`).
+- `speculative.h` — `SpecOptions`, `SpecStats`, `speculative_generate`: a draft model guesses, the target checks.
 
 Interface changes go through a dedicated interface PR before any dependent work.
 
